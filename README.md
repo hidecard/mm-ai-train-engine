@@ -1,6 +1,6 @@
 # Mm AI Train Engine
 
-Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL/text/images with custom output — no framework, no API key. Tensor + autodiff + MLP + tiny GPT (Transformer) + small CNN (conv2d) + AdamW, cross-platform.
+Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL/SQLite/text/PDF/images with custom output — no framework, no API key. Tensor + autodiff + MLP + tiny GPT (Transformer) + small CNN (conv2d) + AdamW, cross-platform.
 
 **Std only, zero external crates** for the engine and CLI: tensor core,
 reverse-mode autodiff (backpropagation), layers, losses, optimizers,
@@ -31,9 +31,10 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   (`.pgm`/`.ppm`) တွေကနေ small CNN train ပြီး `predict-image` နဲ့
   ခန့်မှန်းလို့ရပါတယ်။ Dataset မရှိသေးရင် `demo-image` က synthetic
   shapes (circle/square/triangle) နဲ့ စမ်းပြပေးပါတယ်။
-- SQL ဆိုရင် feature/label column တွေကို SELECT လုပ်ပြီး CSV/JSONL export
-  ထုတ်ပြီးမှ train ရပါမယ်။ PDF ဆိုရင် text extract လုပ်ပြီး JSONL ပြောင်းပြီးမှ
-  `train-text` နဲ့ train ရပါမယ်။
+- **SQLite + PDF (v0.4)** — SQLite `.db` file ကို တိုက်ရိုက် train လို့ရပြီး
+  (`tables` နဲ့ table/column ကြည့်လို့ရ)၊ PDF ကနေ text extract လုပ်ပြီး
+  `train-text` နဲ့ တန်း� train လို့ရပါတယ်။ App မှာလည်း CSV/model JSON file
+  ကို device storage ကနေ ရွေးထည့်လို့ရပါပြီ။
 
 ## CLI tool: `mm-ai-train`
 
@@ -214,9 +215,10 @@ model file and applied automatically at predict/bot time.
 ## Flutter app (Train page + Bot page)
 
 In [`app/`](app/) — one codebase for Android / Windows / macOS / Linux,
-zero external pub dependencies.
+one pub dependency (`file_picker`, for picking CSV/model files).
 
-- **Train page** — load the bundled sample CSV or paste your own CSV,
+- **Train page** — pick a CSV file from device storage, load the bundled
+  sample CSV, or paste your own CSV,
   preview rows/columns, pick the label column, task
   (classification/regression), custom class names / output name, hidden
   units, epochs, learning rate. Training really runs on-device (pure Dart
@@ -226,7 +228,7 @@ zero external pub dependencies.
   the active model/task/classes, asks each feature by name one by one
   (validates numbers, re-asks on bad input), answers with the class name +
   probability bars or the named regression value, then offers the next
-  round. Import your own exported model JSON by pasting it.
+  round. Import your own exported model JSON by picking the file or pasting it.
 - Light/dark follows the system; phone uses a bottom navigation bar,
   desktop/wide uses a navigation rail; switching pages keeps state.
 
@@ -278,23 +280,44 @@ grayscale (BT.601 luma), pixels normalized to 0..1, bilinear-resized to
 `--size`. Train with `train-image`, predict with `predict-image`. No
 PNG/JPEG support — convert first, we don't pretend otherwise.
 
-### SQL — export first (honest pipeline, no fake parser)
+### SQLite — supported now (v0.4, direct reader)
 
-1. `SELECT` exactly the feature columns and the label/target column.
-2. Export as CSV or JSONL (every SQL tool can do this).
-3. Train with the loaders above.
+Train directly from a SQLite database file with our own std-only parser
+(b-tree pages, records, overflow pages — no SQLite library). Feature
+columns must be numeric (integer/real, or numeric text); the label column
+can be text or numeric. NULL/blob feature values are clear errors.
 
-A direct SQLite reader is a later stage; it will feed the same `Dataset`.
+```sh
+mm-ai-train tables --data data.db
+# data.db: 2 table(s)
+#   samples (120 rows): x1, x2, label
+#   prices (60 rows): size, rooms, price
+mm-ai-train train --data data.db --table samples --label label --out model.bin
+mm-ai-train train --data data.db --table prices --target price --out price.bin
+```
 
-### PDF — extract text first, then train-text
+`--table` is optional when the database has exactly one table. Other SQL
+databases (MySQL/Postgres/...): `SELECT` the feature/label columns and
+export CSV/JSONL, then train with the loaders above. WAL sidecar files
+are not read — checkpoint/close the database first so data is in the
+main file. UTF-16 databases and WITHOUT ROWID tables give clear errors.
 
-1. Extract text (OCR first if scanned/image PDF).
-2. Clean and chunk it.
-3. Write `.txt`, or JSONL — for Q&A behaviour as
-   `{"question": .., "answer": ..}` pairs; a raw PDF alone does not teach
-   question answering.
-4. Train with `mm-ai-train train-text`. No built-in PDF parser — we don't
-   pretend otherwise.
+### PDF — supported now (v0.4, text extraction)
+
+Extract text from simple PDFs with our own parser + DEFLATE decoder
+(FlateDecode streams, Tj/TJ text operators), then train on it:
+
+```sh
+mm-ai-train extract-pdf --input notes.pdf --out notes.txt
+# extracted 82 characters from notes.pdf -> notes.txt
+mm-ai-train train-text --data notes.pdf --out text-model.bin
+```
+
+Honest limits: no OCR (scanned/image PDFs error clearly), no ToUnicode
+CMap or custom font encodings (subsetted-font glyphs can garble), no
+decryption, layout is approximate. For Q&A behaviour, turn extracted text
+into `{"question": .., "answer": ..}` JSONL pairs — a raw PDF alone does
+not teach question answering.
 
 ## Engine architecture (Rust library)
 
@@ -309,10 +332,13 @@ A direct SQLite reader is a later stage; it will feed the same `Dataset`.
 | `src/optim.rs` | SGD with momentum, AdamW. |
 | `src/data.rs` | `Dataset` + `DataLoader` (mini-batches, seeded shuffle). |
 | `src/formats.rs` | CSV + JSONL loaders, own std-only parsers. |
+| `src/sqlite.rs` | SQLite database reader: header, table b-tree, records, overflow pages, schema parsing. |
+| `src/inflate.rs` | DEFLATE/zlib decoder (stored + fixed/dynamic Huffman), own implementation. |
+| `src/pdf.rs` | PDF text extraction: FlateDecode streams, Tj/TJ operators, literal/hex strings. |
 | `src/checkpoint.rs` | Binary (MMT1 MLP / MMG1 text / MMI1 image) + JSON model files with metadata; platform-independent little-endian layout. |
 | `src/train.rs` | Epoch helpers: forward → loss → backward → optimizer step. |
 | `src/rng.rs` | Deterministic xorshift64* RNG. Same seed ⇒ same run. |
-| `src/bin/mm-ai-train.rs` | The CLI tool: train / train-text / generate / chat / train-image / predict-image / demo-image / predict / inspect / export / bot / demo. |
+| `src/bin/mm-ai-train.rs` | The CLI tool: train / train-text / generate / chat / train-image / predict-image / demo-image / tables / extract-pdf / predict / inspect / export / bot / demo. |
 | `app/lib/` | Flutter app: pure-Dart model inference + trainer + two-page UI. |
 
 Errors are values: fallible operations return `Result` with clear messages
@@ -349,13 +375,20 @@ cd app && flutter analyze && flutter test
 - **CLI end-to-end tests**: train with custom classes to a custom path →
   inspect shows the output spec → export JSON → predict/bot from JSON gives
   the same prediction as binary; regression output name; mismatch errors.
+- **SQLite/PDF tests**: real SQLite fixture (interior b-tree pages,
+  overflow text, NULL/blob/unicode values, generated columns, defaults)
+  parsed and trained end-to-end via CLI (`tables` → `train` → `predict`);
+  DEFLATE vectors from zlib (stored/fixed/dynamic Huffman, corrupt-data
+  errors); PDF extraction (uncompressed + FlateDecode streams, escapes,
+  hex strings, Myanmar UTF-8, no-text/encrypted errors) and
+  `extract-pdf` / `train-text --data file.pdf` CLI end-to-end.
 - **App tests**: Dart trainer loss/accuracy, CSV errors, widget navigation
   (phone + desktop), and inference test vectors — Dart probabilities for the
   bundled sample model match the Rust CLI outputs to 1e-5. A Dart-trained
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.3)
+## Honest limitations (v0.4)
 
 - CPU only, single-threaded, `f32`; bias-row broadcasting only;
   MLP + tiny GPT + small CNN models. Images are small grayscale
@@ -367,6 +400,9 @@ cd app && flutter analyze && flutter test
   training. Kernels are correctness-first, not BLAS-class.
 - Android is via the Flutter app; the Rust core is not yet FFI-linked into
   the app (the app trainer is pure Dart, mirroring the engine).
+- SQLite reader: main database file only (no WAL/journal), UTF-8 only,
+  WITHOUT ROWID tables unsupported. PDF extraction: no OCR, no ToUnicode
+  CMap/custom font encodings, no decryption, approximate layout.
 
 ## Roadmap (in order)
 
@@ -375,8 +411,10 @@ cd app && flutter analyze && flutter test
 2. ~~Conv2d for image models~~ — done in v0.3
    (small CNN, PGM/PPM folder-per-class, `train-image` / `predict-image` /
    `demo-image`)
-3. Rust core FFI inside the Flutter app (incl. text model in app);
-   file picker; SQL direct reader; PDF import pipeline
+3. ~~File picker; SQL direct reader; PDF import pipeline~~ — done in v0.4
+   (app CSV/model file picking, SQLite `train`/`tables`, PDF
+   `extract-pdf` + `train-text --data file.pdf`).
+   Rust core FFI inside the Flutter app (incl. text model in app) remains.
 4. Telegram/web bot wrapper (needs a bot token; text chat exists since v0.2)
 5. GPU backend, f16/mixed precision, safetensors/ONNX export, KV cache
 6. GUI wrapper for the CLI; iOS app

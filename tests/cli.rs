@@ -342,3 +342,171 @@ fn cli_train_text_chat_generate_export_round_trip() {
     assert!(!ok, "predict on text model should fail: {out}");
     assert!(out.contains("generate"), "{out}");
 }
+
+// ------------------------------------------------------- sqlite + pdf CLI
+
+fn decode_base64(text: &str) -> Vec<u8> {
+    let mut table = [255u8; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .enumerate()
+    {
+        table[*c as usize] = i as u8;
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for &c in text.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        acc = (acc << 6) | table[c as usize] as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// Real SQLite file (python3 sqlite3, page_size=512):
+/// CREATE TABLE samples (x1 REAL, x2 REAL, label TEXT); 60 rows,
+/// cat around (-2,-2), dog around (2,2).
+const SAMPLES_DB_BASE64: &str = "
+U1FMaXRlIGZvcm1hdCAzAAIAAQEAQCAgAAAAAgAAAAYAAAAAAAAAAAAAAAEAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAACAC52iQ0AAAABAbEAAbEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE0BBhcbGwFzdGFibGVzYW1w
+bGVzc2FtcGxlcwJDUkVBVEUgVEFCTEUgc2FtcGxlcyAoeDEgUkVBTCwgeDIgUkVBTCwgbGFiZWwgVEVYVCkFAAAAAwHxAAAAAAYB
++wH2AfEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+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
+";
+
+#[test]
+fn cli_sqlite_tables_train_predict() {
+    let dir = temp_dir("sqlite");
+    let db_path = dir.join("data.db");
+    std::fs::write(&db_path, decode_base64(SAMPLES_DB_BASE64)).unwrap();
+    let db = db_path.to_str().unwrap();
+
+    let (ok, out) = run(&["tables", "--data", db]);
+    assert!(ok, "tables failed: {out}");
+    assert!(out.contains("samples (60 rows): x1, x2, label"), "{out}");
+
+    let model = dir.join("sql-model.bin");
+    let (ok, out) = run(&[
+        "train",
+        "--data",
+        db,
+        "--table",
+        "samples",
+        "--label",
+        "label",
+        "--epochs",
+        "60",
+        "--hidden",
+        "8",
+        "--out",
+        model.to_str().unwrap(),
+    ]);
+    assert!(ok, "sqlite train failed: {out}");
+    assert!(out.contains("final train accuracy: 100.0%"), "{out}");
+
+    let (ok, out) = run(&[
+        "predict",
+        "--model",
+        model.to_str().unwrap(),
+        "--input",
+        "-2,-2",
+    ]);
+    assert!(ok, "predict failed: {out}");
+    assert!(out.contains("prediction: cat"), "{out}");
+
+    // Missing table name is a clear error listing tables.
+    let (ok, out) = run(&["train", "--data", db, "--table", "nope", "--label", "label"]);
+    assert!(!ok && out.contains("samples"), "{out}");
+}
+
+#[test]
+fn cli_extract_pdf_and_train_text_pdf() {
+    let dir = temp_dir("pdf");
+    let content = "BT /F1 24 Tf 72 720 Td (Mm AI Train Engine) Tj T* \
+                   (PDF text extraction works.) Tj ET";
+    let pdf = format!(
+        "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n\
+         2 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n%%EOF\n",
+        content.len(),
+        content
+    );
+    let pdf_path = dir.join("notes.pdf");
+    std::fs::write(&pdf_path, pdf).unwrap();
+    let pdf_arg = pdf_path.to_str().unwrap();
+
+    let txt_path = dir.join("notes.txt");
+    let (ok, out) = run(&[
+        "extract-pdf",
+        "--input",
+        pdf_arg,
+        "--out",
+        txt_path.to_str().unwrap(),
+    ]);
+    assert!(ok, "extract-pdf failed: {out}");
+    let text = std::fs::read_to_string(&txt_path).unwrap();
+    assert!(text.contains("Mm AI Train Engine"), "{text}");
+    assert!(text.contains("PDF text extraction works."), "{text}");
+
+    let model = dir.join("pdf-model.bin");
+    let (ok, out) = run(&[
+        "train-text",
+        "--data",
+        pdf_arg,
+        "--epochs",
+        "3",
+        "--layers",
+        "1",
+        "--heads",
+        "2",
+        "--d-model",
+        "32",
+        "--out",
+        model.to_str().unwrap(),
+    ]);
+    assert!(ok, "train-text pdf failed: {out}");
+    assert!(out.contains("extracted"), "{out}");
+    assert!(model.exists());
+}

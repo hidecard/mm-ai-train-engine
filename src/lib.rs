@@ -25,6 +25,9 @@
 //! - [`data`] — [`data::Dataset`] + [`data::DataLoader`] (batching, seeded
 //!   shuffle).
 //! - [`formats`] — CSV and JSONL file loaders (own std-only parsers).
+//! - [`sqlite`] — SQLite database file reader (b-tree, records, overflow).
+//! - [`inflate`] — DEFLATE/zlib decoder (own implementation).
+//! - [`pdf`] — PDF text extraction (FlateDecode streams, Tj/TJ operators).
 //! - [`checkpoint`] — own documented binary format, validated load.
 //! - [`train`] — epoch helpers: forward -> loss -> backward -> step.
 //! - [`rng`] — deterministic xorshift64* RNG (init, shuffle, synthetic data).
@@ -67,9 +70,12 @@ pub mod error;
 pub mod formats;
 pub mod gpt;
 pub mod image;
+pub mod inflate;
 pub mod nn;
 pub mod optim;
+pub mod pdf;
 pub mod rng;
+pub mod sqlite;
 pub mod tape;
 pub mod tokenizer;
 pub mod train;

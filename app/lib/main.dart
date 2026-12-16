@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'model.dart';
+import 'pick_file.dart';
 import 'trainer.dart';
 
 void main() {
@@ -40,7 +41,10 @@ void main() {
 }
 
 class MmApp extends StatelessWidget {
-  const MmApp({super.key});
+  const MmApp({super.key, this.pickTextFile = pickTextFileWithFilePicker});
+
+  /// Injectable so widget tests can fake picking (no platform channel).
+  final TextFilePicker pickTextFile;
 
   @override
   Widget build(BuildContext context) {
@@ -56,13 +60,16 @@ class MmApp extends StatelessWidget {
         useMaterial3: true,
       ),
       themeMode: ThemeMode.system,
-      home: const HomePage(),
+      home: HomePage(pickTextFile: pickTextFile),
     );
   }
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage(
+      {super.key, this.pickTextFile = pickTextFileWithFilePicker});
+
+  final TextFilePicker pickTextFile;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -104,11 +111,12 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final pages = [
-      TrainPage(onUseInBot: _useInBot),
+      TrainPage(onUseInBot: _useInBot, pickTextFile: widget.pickTextFile),
       BotPage(
         model: _activeModel,
         modelName: _activeModelName,
         loadError: _loadError,
+        pickTextFile: widget.pickTextFile,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -156,8 +164,13 @@ class _HomePageState extends State<HomePage> {
 // ---------------------------------------------------------------- Train page
 
 class TrainPage extends StatefulWidget {
-  const TrainPage({super.key, required this.onUseInBot});
+  const TrainPage({
+    super.key,
+    required this.onUseInBot,
+    this.pickTextFile = pickTextFileWithFilePicker,
+  });
   final void Function(MmModel model, String name) onUseInBot;
+  final TextFilePicker pickTextFile;
 
   @override
   State<TrainPage> createState() => _TrainPageState();
@@ -173,6 +186,7 @@ class _TrainPageState extends State<TrainPage> {
   final _modelNameController = TextEditingController(text: 'My model');
 
   CsvTable? _table;
+  String? _pickedCsvName;
   String? _parseError;
   String? _labelColumn;
   bool _classification = true;
@@ -220,6 +234,25 @@ class _TrainPageState extends State<TrainPage> {
     final text = await rootBundle.loadString('assets/sample.csv');
     _csvController.text = text;
     _classesController.text = 'alpha,beta,gamma';
+    setState(() => _pickedCsvName = null);
+    _parse();
+  }
+
+  Future<void> _pickCsv() async {
+    final PickedTextFile? picked;
+    try {
+      picked = await widget.pickTextFile(extensions: const ['csv', 'txt']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not pick CSV file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    _csvController.text = file.text;
+    setState(() => _pickedCsvName = file.name);
     _parse();
   }
 
@@ -324,14 +357,26 @@ class _TrainPageState extends State<TrainPage> {
         const Text('CSV data ထည့်ပြီး model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
             'Trains on-device — no network, no API key.'),
         const SizedBox(height: 12),
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             FilledButton.tonalIcon(
               onPressed: _loadSample,
               icon: const Icon(Icons.dataset),
               label: const Text('Load sample CSV'),
             ),
-            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: _pickCsv,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Pick CSV file'),
+            ),
+            if (_pickedCsvName != null)
+              Chip(
+                avatar: const Icon(Icons.description, size: 18),
+                label: Text(_pickedCsvName!),
+              ),
             if (_table != null)
               Text(
                   '${_table!.rows.length} rows × ${_table!.header.length} columns'),
@@ -556,11 +601,13 @@ class BotPage extends StatefulWidget {
     required this.modelName,
     required this.loadError,
     required this.onImportModel,
+    this.pickTextFile = pickTextFileWithFilePicker,
   });
   final MmModel? model;
   final String modelName;
   final String? loadError;
   final void Function(MmModel model, String name) onImportModel;
+  final TextFilePicker pickTextFile;
 
   @override
   State<BotPage> createState() => _BotPageState();
@@ -572,6 +619,7 @@ class _BotPageState extends State<BotPage> {
   final List<_Message> _messages = [];
   final List<double> _answers = [];
   MmModel? _greetedModel;
+  String? _pickedModelFileName;
 
   @override
   void initState() {
@@ -729,7 +777,33 @@ class _BotPageState extends State<BotPage> {
     if (result == null || result.trim().isEmpty) return;
     try {
       final model = MmModel.fromJsonString(result);
+      setState(() => _pickedModelFileName = null);
       widget.onImportModel(model, 'Imported model');
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Import failed: $e')));
+      }
+    }
+  }
+
+  Future<void> _pickModelJson() async {
+    final PickedTextFile? picked;
+    try {
+      picked = await widget.pickTextFile(extensions: const ['json']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not pick model file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    try {
+      final model = MmModel.fromJsonString(file.text);
+      setState(() => _pickedModelFileName = file.name);
+      widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -749,19 +823,34 @@ class _BotPageState extends State<BotPage> {
           subtitle: Text(model == null
               ? (widget.loadError ?? 'Loading model…')
               : '${model.taskName} · ${model.outputSpec} · features: ${model.featureNames.join(', ')}'),
-          trailing: Wrap(
-            spacing: 4,
+          trailing: IconButton(
+            tooltip: 'Restart chat',
+            icon: const Icon(Icons.refresh),
+            onPressed: model == null ? null : _restart,
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              IconButton(
-                tooltip: 'Import model JSON',
-                icon: const Icon(Icons.upload_file),
+              OutlinedButton.icon(
+                onPressed: _pickModelJson,
+                icon: const Icon(Icons.folder_open),
+                label: const Text('Pick model JSON'),
+              ),
+              TextButton.icon(
                 onPressed: _importJson,
+                icon: const Icon(Icons.content_paste),
+                label: const Text('Paste model JSON'),
               ),
-              IconButton(
-                tooltip: 'Restart chat',
-                icon: const Icon(Icons.refresh),
-                onPressed: model == null ? null : _restart,
-              ),
+              if (_pickedModelFileName != null)
+                Chip(
+                  avatar: const Icon(Icons.description, size: 18),
+                  label: Text(_pickedModelFileName!),
+                ),
             ],
           ),
         ),

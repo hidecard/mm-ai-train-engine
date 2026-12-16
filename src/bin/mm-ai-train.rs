@@ -22,7 +22,9 @@ use mm_ai_train_engine::gpt::{Gpt, GptConfig};
 use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
+use mm_ai_train_engine::pdf;
 use mm_ai_train_engine::rng::Rng;
+use mm_ai_train_engine::sqlite::{Database, Value};
 use mm_ai_train_engine::tokenizer::{Tokenizer, EOS_ID};
 use mm_ai_train_engine::train::{accuracy, train_epoch_classification, train_epoch_regression};
 
@@ -34,7 +36,9 @@ USAGE:
     mm-ai-train <command> [options]
 
 COMMANDS:
-    train     Train a model from a CSV/JSONL file   (model train လုပ်ရန်)
+    train     Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
+    tables    List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
+    extract-pdf Extract text from a PDF file       (PDF ကနေ text ထုတ်ရန်)
     train-text Train a tiny GPT on text/Q&A data    (text model train လုပ်ရန်)
     generate  Generate text from a text model       (text ဆက်ရေးရန်)
     chat      Chat with a Q&A text model            (chat bot အနေနဲ့ စမ်းရန်)
@@ -51,14 +55,16 @@ Run `mm-ai-train <command> --help` for command options.
 ";
 
 const TRAIN_HELP: &str = "\
-mm-ai-train train — train a model from CSV/JSONL data
-CSV/JSONL file ကနေ model train ပြီး model file သိမ်းပေးပါတယ်။
+mm-ai-train train — train a model from CSV/JSONL/SQLite data
+CSV/JSONL/SQLite file ကနေ model train ပြီး model file သိမ်းပေးပါတယ်။
 
 USAGE:
-    mm-ai-train train --data <file.csv|file.jsonl> --label <column> [options]
+    mm-ai-train train --data <file.csv|file.jsonl|file.db> --label <column> [options]
 
 OPTIONS:
-    --data <path>        Training file (.csv or .jsonl) [required]
+    --data <path>        Training file (.csv, .jsonl or SQLite .db) [required]
+    --table <name>       Table name for SQLite data (see `mm-ai-train tables`;
+                         optional if the database has exactly one table)
     --label <column>     Label column for CSV classification (string or numeric)
     --target <columns>   Target column(s) for CSV regression, comma-separated
     --features <cols>    Feature columns, comma-separated
@@ -83,6 +89,8 @@ OPTIONS:
 
 EXAMPLE:
     mm-ai-train train --data examples/sample.csv --label label --epochs 100 --hidden 16,8 --out model.bin
+    mm-ai-train tables --data data.db
+    mm-ai-train train --data data.db --table samples --label label --out model.bin
 ";
 
 const PREDICT_HELP: &str = "\
@@ -155,15 +163,16 @@ mm-ai-train train-text — train a tiny GPT language model on text
 Text / Q&A data နဲ့ tiny GPT model train ပေးပါတယ်။
 
 USAGE:
-    mm-ai-train train-text --data <file.txt|file.jsonl> --out <model.bin> [options]
+    mm-ai-train train-text --data <file.txt|file.jsonl|file.pdf> --out <model.bin> [options]
 
 DATA:
     .txt    raw text (English, Myanmar, any UTF-8)
     .jsonl  one record per line: {\"text\": \"...\"} or
             {\"question\": \"...\", \"answer\": \"...\"} (Q&A template, for chat)
+    .pdf    text is extracted first (simple PDFs; no OCR for scanned pages)
 
 OPTIONS:
-    --data <path>     Training file (.txt or .jsonl) [required]
+    --data <path>     Training file (.txt, .jsonl or .pdf) [required]
     --out <path>      Model file to write [default: text-model.bin]
                       .json extension writes human-readable JSON
     --epochs <n>      Training epochs [default: 30]
@@ -279,6 +288,34 @@ OPTIONS:
     --out <path>  Also save the trained model to this file
 ";
 
+const TABLES_HELP: &str = "\
+mm-ai-train tables — list tables and columns in a SQLite database file
+SQLite database file ထဲက table နဲ့ column တွေ ပြပေးပါတယ်။
+
+USAGE:
+    mm-ai-train tables --data <file.db>
+
+EXAMPLE:
+    mm-ai-train tables --data data.db
+    mm-ai-train train --data data.db --table samples --label label
+";
+
+const EXTRACT_PDF_HELP: &str = "\
+mm-ai-train extract-pdf — extract text from a PDF file
+PDF file ကနေ text ထုတ်ပေးပါတယ်။ Scanned/image PDF တွေတော့ OCR မပါလို့ မရပါဘူး။
+
+USAGE:
+    mm-ai-train extract-pdf --input <file.pdf> [--out <file.txt>]
+
+OPTIONS:
+    --input <path>  PDF file [required]
+    --out <path>    Write text to this file (default: print to terminal)
+
+EXAMPLE:
+    mm-ai-train extract-pdf --input notes.pdf --out notes.txt
+    mm-ai-train train-text --data notes.pdf --out text-model.bin
+";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -300,6 +337,14 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
     match command.as_str() {
         "--help" | "-h" | "help" => {
             print!("{MAIN_HELP}");
+            Ok(())
+        }
+        "tables" if wants_help => {
+            print!("{TABLES_HELP}");
+            Ok(())
+        }
+        "extract-pdf" if wants_help => {
+            print!("{EXTRACT_PDF_HELP}");
             Ok(())
         }
         "train" if wants_help => {
@@ -351,6 +396,8 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             Ok(())
         }
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
+        "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
+        "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
         "generate" => cmd_generate(rest).map_err(|e| e.to_string()),
         "chat" => cmd_chat(rest).map_err(|e| e.to_string()),
@@ -436,6 +483,7 @@ fn cmd_train(args: &[String]) -> Result<()> {
         args,
         &[
             "data",
+            "table",
             "label",
             "target",
             "features",
@@ -500,9 +548,11 @@ fn cmd_train(args: &[String]) -> Result<()> {
     let (mut dataset, feature_names, label_name, mut class_names) = match extension.as_str() {
         "csv" => load_csv(&data_path, &options, regression)?,
         "jsonl" | "ndjson" => load_jsonl(&data_path, regression)?,
+        "db" | "sqlite" | "sqlite3" => load_sqlite(&data_path, &options, regression)?,
         _ => {
             return Err(to_engine_error(format!(
-                "unsupported data file {data_path:?}: use .csv or .jsonl"
+                "unsupported data file {data_path:?}: use .csv, .jsonl or a SQLite .db \
+                 (see `mm-ai-train tables --data {data_path}`)"
             )))
         }
     };
@@ -518,7 +568,7 @@ fn cmd_train(args: &[String]) -> Result<()> {
         output_names = match options.get("output-name") {
             Some(raw) => split_list(raw),
             None => {
-                if extension == "csv" {
+                if extension == "csv" || matches!(extension.as_str(), "db" | "sqlite" | "sqlite3") {
                     split_list(&label_name)
                 } else {
                     (0..dataset.target_dim())
@@ -738,6 +788,247 @@ fn load_jsonl(path: &str, regression: bool) -> Result<(Dataset, Vec<String>, Str
         let class_names = (0..num_classes).map(|i| i.to_string()).collect();
         Ok((dataset, features, "label".to_string(), class_names))
     }
+}
+
+// ------------------------------------------------------------------ sqlite
+
+fn sqlite_number(value: &Value, column: &str, row: usize) -> Result<f32> {
+    match value {
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Real(x) => Ok(*x as f32),
+        Value::Text(text) => text.trim().parse::<f32>().map_err(|_| {
+            to_engine_error(format!(
+                "sqlite row {}: column {column:?} value {text:?} is not numeric",
+                row + 1
+            ))
+        }),
+        Value::Null => Err(to_engine_error(format!(
+            "sqlite row {}: column {column:?} is NULL (fill or filter it first)",
+            row + 1
+        ))),
+        Value::Blob(_) => Err(to_engine_error(format!(
+            "sqlite row {}: column {column:?} is a BLOB, not numeric",
+            row + 1
+        ))),
+    }
+}
+
+fn load_sqlite(
+    path: &str,
+    options: &HashMap<String, String>,
+    regression: bool,
+) -> Result<(Dataset, Vec<String>, String, Vec<String>)> {
+    let db = Database::open(path)?;
+    let tables = db.tables()?;
+    if tables.is_empty() {
+        return Err(to_engine_error(format!(
+            "{path}: no tables found in SQLite database"
+        )));
+    }
+    let table_name = match options.get("table") {
+        Some(name) => name.clone(),
+        None if tables.len() == 1 => tables[0].name.clone(),
+        None => {
+            return Err(to_engine_error(format!(
+                "--table is required: {path} has {} tables ({})",
+                tables.len(),
+                tables
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+        }
+    };
+    let (columns, rows) = db.read_table(&table_name)?;
+    if rows.is_empty() {
+        return Err(to_engine_error(format!(
+            "sqlite table {table_name:?} has no rows"
+        )));
+    }
+    let column_index = |name: &str| -> Result<usize> {
+        columns
+            .iter()
+            .position(|c| c == name)
+            .or_else(|| columns.iter().position(|c| c.eq_ignore_ascii_case(name)))
+            .ok_or_else(|| {
+                to_engine_error(format!(
+                    "sqlite table {table_name:?} has no column {name:?} (columns: {})",
+                    columns.join(", ")
+                ))
+            })
+    };
+    println!("sqlite table: {table_name} ({} rows)", rows.len());
+
+    if regression {
+        let targets = split_list(required(options, "target").map_err(to_engine_error)?);
+        let features = match options.get("features") {
+            Some(raw) => split_list(raw),
+            None => columns
+                .iter()
+                .filter(|c| !targets.contains(c))
+                .cloned()
+                .collect(),
+        };
+        if features.is_empty() {
+            return Err(to_engine_error(
+                "no feature columns left (use --features to choose)".into(),
+            ));
+        }
+        let feature_idx: Vec<usize> = features
+            .iter()
+            .map(|f| column_index(f))
+            .collect::<Result<_>>()?;
+        let target_idx: Vec<usize> = targets
+            .iter()
+            .map(|t| column_index(t))
+            .collect::<Result<_>>()?;
+        let mut inputs = Vec::with_capacity(rows.len());
+        let mut target_rows = Vec::with_capacity(rows.len());
+        for (r, row) in rows.iter().enumerate() {
+            inputs.push(
+                feature_idx
+                    .iter()
+                    .zip(&features)
+                    .map(|(&i, name)| sqlite_number(&row[i], name, r))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            target_rows.push(
+                target_idx
+                    .iter()
+                    .zip(&targets)
+                    .map(|(&i, name)| sqlite_number(&row[i], name, r))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
+        Ok((
+            Dataset::regression(inputs, target_rows)?,
+            features,
+            targets.join(","),
+            Vec::new(),
+        ))
+    } else {
+        let label = required(options, "label")
+            .map_err(to_engine_error)?
+            .to_string();
+        let features = match options.get("features") {
+            Some(raw) => split_list(raw),
+            None => columns.iter().filter(|c| **c != label).cloned().collect(),
+        };
+        if features.is_empty() {
+            return Err(to_engine_error(
+                "no feature columns left (use --features to choose)".into(),
+            ));
+        }
+        let feature_idx: Vec<usize> = features
+            .iter()
+            .map(|f| column_index(f))
+            .collect::<Result<_>>()?;
+        let label_idx = column_index(&label)?;
+        let mut inputs = Vec::with_capacity(rows.len());
+        let mut class_names: Vec<String> = Vec::new();
+        let mut labels = Vec::with_capacity(rows.len());
+        for (r, row) in rows.iter().enumerate() {
+            inputs.push(
+                feature_idx
+                    .iter()
+                    .zip(&features)
+                    .map(|(&i, name)| sqlite_number(&row[i], name, r))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            let raw = match &row[label_idx] {
+                Value::Text(text) => text.trim().to_string(),
+                Value::Integer(n) => n.to_string(),
+                Value::Real(x) if x.fract() == 0.0 => format!("{}", *x as i64),
+                Value::Real(x) => x.to_string(),
+                Value::Null => {
+                    return Err(to_engine_error(format!(
+                        "sqlite row {}: label column {label:?} is NULL",
+                        r + 1
+                    )))
+                }
+                Value::Blob(_) => {
+                    return Err(to_engine_error(format!(
+                        "sqlite row {}: label column {label:?} is a BLOB",
+                        r + 1
+                    )))
+                }
+            };
+            if raw.is_empty() {
+                return Err(to_engine_error(format!(
+                    "sqlite row {}: empty label in column {label:?}",
+                    r + 1
+                )));
+            }
+            let id = match class_names.iter().position(|c| *c == raw) {
+                Some(id) => id,
+                None => {
+                    class_names.push(raw);
+                    class_names.len() - 1
+                }
+            };
+            labels.push(id);
+        }
+        if class_names.len() < 2 {
+            return Err(to_engine_error(format!(
+                "sqlite label column {label:?} has only {} class(es), need at least 2",
+                class_names.len()
+            )));
+        }
+        Ok((
+            Dataset::classification(inputs, labels)?,
+            features,
+            label,
+            class_names,
+        ))
+    }
+}
+
+fn cmd_tables(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["data"]).map_err(to_engine_error)?;
+    let data_path = required(&options, "data").map_err(to_engine_error)?;
+    let db = Database::open(data_path)?;
+    let tables = db.tables()?;
+    if tables.is_empty() {
+        println!("{data_path}: no tables found");
+        return Ok(());
+    }
+    println!("{data_path}: {} table(s)", tables.len());
+    for table in &tables {
+        let rows = db
+            .read_table(&table.name)
+            .map(|(_, rows)| rows.len().to_string())
+            .unwrap_or_else(|e| format!("unreadable ({e})"));
+        println!(
+            "  {} ({} rows): {}",
+            table.name,
+            rows,
+            table.columns.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_extract_pdf(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["input", "out"]).map_err(to_engine_error)?;
+    let input = required(&options, "input").map_err(to_engine_error)?;
+    let text = pdf::extract_text_from_file(input)?;
+    match options.get("out") {
+        Some(out) => {
+            if let Some(parent) = Path::new(out).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(out, &text)?;
+            println!(
+                "extracted {} characters from {input} -> {out}",
+                text.chars().count()
+            );
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
 }
 
 fn standardization_stats(inputs: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
@@ -1422,9 +1713,17 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             vec![text]
         }
         "jsonl" | "ndjson" => formats::text_documents_from_jsonl(&data_path)?,
+        "pdf" => {
+            let text = pdf::extract_text_from_file(&data_path)?;
+            println!(
+                "extracted {} characters of text from PDF",
+                text.chars().count()
+            );
+            vec![text]
+        }
         _ => {
             return Err(to_engine_error(format!(
-                "unsupported data file {data_path:?}: use .txt or .jsonl \
+                "unsupported data file {data_path:?}: use .txt, .jsonl or .pdf \
                  ({{\"text\": ..}} / {{\"question\": .., \"answer\": ..}})"
             )))
         }

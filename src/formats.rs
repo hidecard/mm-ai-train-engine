@@ -14,11 +14,10 @@
 //!   [`text_documents_from_jsonl_str`] for the tiny GPT (`train-text`);
 //!   the numeric loaders reject them with a pointer to that command.
 //!
-//! SQL and PDF are intentionally **not** parsed here. The honest pipeline
-//! is: SQL `SELECT` the feature/label columns and export CSV/JSONL, then
-//! train; PDF → extract text (OCR if scanned) → clean/chunk → JSONL
-//! (`{"text": ..}` / `{"question": .., "answer": ..}`), then `train-text`.
-//! See README.
+//! SQLite databases are read by [`crate::sqlite`] and PDF text is
+//! extracted by [`crate::pdf`] (both feed the same training paths).
+//! Other SQL databases: `SELECT` the feature/label columns and export
+//! CSV/JSONL, then train. See README.
 
 use std::path::Path;
 

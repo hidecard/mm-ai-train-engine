@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: mm-ai-train-windows-x64
+            archive: mm-ai-train-windows-x64.zip
+          - os: macos-latest
+            artifact: mm-ai-train-macos-arm64
+            archive: mm-ai-train-macos-arm64.tar.gz
+          - os: ubuntu-latest
+            artifact: mm-ai-train-linux-x64
+            archive: mm-ai-train-linux-x64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build
+        run: |
+          cargo test
+          cargo build --release
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ -f target/release/mm-ai-train.exe ]; then
+            cp target/release/mm-ai-train.exe dist/
+          else
+            cp target/release/mm-ai-train dist/
+          fi
+          cp README.md LICENSE dist/
+          cp -r examples dist/
+          cd dist
+          if [[ "${{ matrix.archive }}" == *.zip ]]; then
+            python -m zipfile -c "../${{ matrix.archive }}" .
+          else
+            tar -czf "../${{ matrix.archive }}" .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.archive }}
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

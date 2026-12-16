@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test
+      - name: Release build
+        run: cargo build --release
+      - name: CLI smoke (train -> inspect -> predict -> export -> bot -> demo)
+        shell: bash
+        run: |
+          BIN=target/release/mm-ai-train
+          if [ -f "$BIN.exe" ]; then BIN="$BIN.exe"; fi
+          "$BIN" train --data examples/sample.csv --label label --classes "alpha,beta,gamma" --epochs 60 --hidden 16,8 --out smoke-model.bin
+          "$BIN" inspect --model smoke-model.bin
+          "$BIN" predict --model smoke-model.bin --input "-2,-2"
+          "$BIN" export --model smoke-model.bin --out smoke-model.json
+          "$BIN" predict --model smoke-model.json --input "2,-1" --format json
+          printf -- "-2\n-2\nquit\n" | "$BIN" bot --model smoke-model.json
+          "$BIN" demo
+
+  flutter:
+    name: Flutter app (analyze + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      - run: flutter build apk --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mm-ai-train-android-apk
+          path: app/build/app/outputs/flutter-apk/app-debug.apk

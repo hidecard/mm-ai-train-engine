@@ -1,0 +1,8 @@
+# Zero external pub dependencies: no flutter_lints include.
+analyzer:
+  language:
+    strict-casts: true
+linter:
+  rules:
+    - avoid_print
+    - prefer_const_constructors

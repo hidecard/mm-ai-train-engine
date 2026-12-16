@@ -1,0 +1,266 @@
+# Mm AI Train Engine
+
+Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL with custom output — no framework, no API key. Tensor + autodiff + MLP + AdamW, cross-platform.
+
+**Std only, zero external crates** for the engine and CLI: tensor core,
+reverse-mode autodiff (backpropagation), layers, losses, optimizers,
+dataloader, RNG, CSV/JSONL parsers and checkpoint format are all implemented
+in this repo. Plus a Flutter app with a **Train page** and a **Bot page**.
+
+## မြန်မာ အကျဉ်းချုပ်
+
+**Mm AI Train Engine** ဆိုတာ Rust နဲ့ အစကနေ ကိုယ်တိုင်ရေးထားတဲ့ AI training
+engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသုံးပါဘူး၊ API key
+မလိုပါဘူး၊ offline အလုပ်လုပ်ပါတယ်။
+
+- **CLI tool `mm-ai-train`** — CSV/JSONL data ထည့်ပြီး model train, predict,
+  inspect, export (bin ↔ json), bot အနေနဲ့ terminal မှာ စမ်းလို့ရပါတယ်။
+  Model output ကို ကိုယ်တိုင် သတ်မှတ်လို့ရတယ် — class နာမည်တွေ
+  (`--classes "cat,dog,bird"`)၊ regression output နာမည် (`--output-name price`)၊
+  save လုပ်မယ့် file နာမည်/နေရာ (`--out my-model.json`) အကုန် ကိုယ်တိုင် ရွေးလို့ရပါတယ်။
+- **Flutter app** — Train page နဲ့ Bot page နှစ်ခုပါပါတယ်။ Train page မှာ CSV
+  ထည့်ပြီး device ပေါ်မှာပဲ တကယ် train လို့ရပြီး၊ Bot page မှာ train ပြီးသား
+  model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။
+- **Cross-platform** — Windows / macOS / Linux မှာ CLI run လို့ရပြီး၊ app က
+  Android / Windows / macOS / Linux ရပါတယ်။
+- SQL ဆိုရင် feature/label column တွေကို SELECT လုပ်ပြီး CSV/JSONL export
+  ထုတ်ပြီးမှ train ရပါမယ်။ PDF/text ကနေ သင်ဖို့က tokenizer + Transformer
+  အဆင့် လိုပါသေးတယ် — roadmap မှာ ရှိပါတယ်၊ အတု မလုပ်ထားပါဘူး။
+
+## CLI tool: `mm-ai-train`
+
+Build it (Windows / macOS / Linux, same commands):
+
+```sh
+cargo build --release
+# binary: target/release/mm-ai-train   (mm-ai-train.exe on Windows)
+```
+
+Train from the bundled sample, with your own class names and save path:
+
+```sh
+mm-ai-train train --data examples/sample.csv --label label \
+  --classes "alpha,beta,gamma" --epochs 60 --hidden 16,8 \
+  --out my-model.bin
+```
+
+```text
+data: examples/sample.csv (90 samples)
+features: x1, x2
+task: classification (label: label, classes: alpha, beta, gamma)
+model: MLP [2, 16, 8, 3] activation=relu
+parameters: 211
+epoch 1/60  loss 1.530443
+...
+epoch 60/60  loss 0.002825
+final train accuracy: 100.0%
+saved model to my-model.bin
+```
+
+Inspect, predict, export, and chat with it as a bot:
+
+```sh
+mm-ai-train inspect --model my-model.bin
+mm-ai-train predict --model my-model.bin --input "-2,-2"
+# input [-2,-2] -> prediction: alpha (probabilities: alpha=0.9999, beta=0.0000, gamma=0.0001)
+
+mm-ai-train export --model my-model.bin --out my-model.json
+mm-ai-train predict --model my-model.json --input "-2,-2" --format json --predict-out preds.json
+mm-ai-train bot --model my-model.json
+```
+
+```text
+Mm AI Train Engine bot
+မင်္ဂလာပါ! Train ပြီးသား model ကို bot အနေနဲ့ စမ်းနိုင်ပါပြီ။
+model: my-model.json
+task: classification, classes: alpha, beta, gamma
+features: x1, x2
+Type each feature value when asked, or all values comma-separated. Type quit to exit.
+x1: -2
+x2: -2
+prediction: alpha (probabilities: alpha=0.9999, beta=0.0000, gamma=0.0001)
+x1: quit
+bye!
+```
+
+Regression with a named output:
+
+```sh
+mm-ai-train train --data houses.csv --target price --output-name price \
+  --epochs 80 --hidden 16 --out price-model.json
+mm-ai-train predict --model price-model.json --input "100,3"
+# input [100,3] -> prediction: price=293.4783
+```
+
+Other commands: `mm-ai-train demo` (XOR end-to-end),
+`mm-ai-train <command> --help` for every command.
+
+### You define the output, you choose the save target
+
+- `--task classification|regression` — softmax + cross-entropy, or linear + MSE.
+- `--classes "cat,dog,bird"` — custom class names; output dimension is derived
+  from them and validated against the data labels (mismatches are clear
+  errors). String labels in CSV are supported directly too.
+- `--output-name price` — regression output name(s), stored in the model and
+  shown by `predict` / `inspect` / `bot`. Multi-output regression works via
+  multiple `--target` columns.
+- `--out <any path>` — any filename/folder (parent folders are created).
+  `.json` writes human-readable JSON (weights + metadata); anything else
+  writes the binary format. Both load in `predict` / `inspect` / `bot`.
+- `export` converts bin ↔ JSON; the exported file is self-contained
+  (weights + architecture + feature names + normalization + output spec).
+- `predict --format text|json|csv` and `--predict-out <file>` save
+  predictions to a file you choose.
+
+Feature (and regression target) standardization stats are stored inside the
+model file and applied automatically at predict/bot time.
+
+## Flutter app (Train page + Bot page)
+
+In [`app/`](app/) — one codebase for Android / Windows / macOS / Linux,
+zero external pub dependencies.
+
+- **Train page** — load the bundled sample CSV or paste your own CSV,
+  preview rows/columns, pick the label column, task
+  (classification/regression), custom class names / output name, hidden
+  units, epochs, learning rate. Training really runs on-device (pure Dart
+  MLP + Adam) with live epoch loss/accuracy and a loss sparkline, Stop
+  button, then **Use in Bot** or **Export model JSON** (copy to clipboard).
+- **Bot page** — chat bubbles; the bot greets in Myanmar + English, shows
+  the active model/task/classes, asks each feature by name one by one
+  (validates numbers, re-asks on bad input), answers with the class name +
+  probability bars or the named regression value, then offers the next
+  round. Import your own exported model JSON by pasting it.
+- Light/dark follows the system; phone uses a bottom navigation bar,
+  desktop/wide uses a navigation rail; switching pages keeps state.
+
+Flow: **Train → Export → Bot**. The exported JSON is the same format as the
+Rust CLI, so a model trained in the app loads with
+`mm-ai-train bot --model app-model.json`, and a CLI-trained model imports
+into the app. (Verified both ways — see Verification.)
+
+```sh
+cd app
+flutter pub get
+flutter run            # or: flutter build apk / windows / macos / linux
+```
+
+## Data formats
+
+### CSV — supported now
+
+Header row required; choose feature columns and a label/target column by
+name. Quoted fields and CRLF (Windows) line endings are supported; bad rows
+fail with line + column in the error. String class labels work.
+
+```sh
+mm-ai-train train --data data.csv --label label --out model.bin
+mm-ai-train train --data data.csv --target price --output-name price --out model.json
+```
+
+### JSONL — supported now (numeric records)
+
+One JSON object per line: `{"features": [..], "label": n}` for
+classification, `{"features": [..], "target": [..]}` for regression.
+
+```sh
+mm-ai-train train --data examples/sample.jsonl --epochs 60 --out model.bin
+```
+
+Text records (`{"text": ..}`, `{"question": .., "answer": ..}`) are rejected
+with a clear error for now: learning from text needs a tokenizer plus the
+Transformer language-model stage (roadmap), not the current MLP.
+
+### SQL — export first (honest pipeline, no fake parser)
+
+1. `SELECT` exactly the feature columns and the label/target column.
+2. Export as CSV or JSONL (every SQL tool can do this).
+3. Train with the loaders above.
+
+A direct SQLite reader is a later stage; it will feed the same `Dataset`.
+
+### PDF — extract text first, needs the language-model stage
+
+1. Extract text (OCR first if scanned/image PDF).
+2. Clean and chunk it.
+3. Write JSONL — for Q&A behaviour as `{"question": .., "answer": ..}`
+   pairs; a raw PDF alone does not teach question answering.
+4. Train once the tokenizer + Transformer stage exists. Until then PDF text
+   cannot train this engine, and we don't pretend otherwise.
+
+## Engine architecture (Rust library)
+
+| Module | What it does |
+|---|---|
+| `src/tape.rs` | Tensor core + reverse-mode autodiff (arena tape, backprop sweep). Ops: add/sub with bias-row broadcasting, mul, matmul, transpose, relu/tanh/sigmoid, sum/mean, scale, MSE, softmax cross-entropy. |
+| `src/nn.rs` | `Param`, `Linear` (`y = x@W + b`), `Mlp` builder, He/Xavier init. |
+| `src/optim.rs` | SGD with momentum, AdamW. |
+| `src/data.rs` | `Dataset` + `DataLoader` (mini-batches, seeded shuffle). |
+| `src/formats.rs` | CSV + JSONL loaders, own std-only parsers. |
+| `src/checkpoint.rs` | Binary (MMT1) + JSON model files with metadata; platform-independent little-endian layout. |
+| `src/train.rs` | Epoch helpers: forward → loss → backward → optimizer step. |
+| `src/rng.rs` | Deterministic xorshift64* RNG. Same seed ⇒ same run. |
+| `src/bin/mm-ai-train.rs` | The CLI tool: train / predict / inspect / export / bot / demo. |
+| `app/lib/` | Flutter app: pure-Dart model inference + trainer + two-page UI. |
+
+Errors are values: fallible operations return `Result` with clear messages
+instead of panicking on bad input. Cross-platform by construction: std-only,
+`std::path`, CRLF-tolerant parsers, little-endian checkpoint format. CI
+builds and tests on Windows, macOS and Linux, plus Flutter analyze/test and
+an Android APK build; tagging `v*` publishes release archives
+(`mm-ai-train-windows-x64.zip`, `mm-ai-train-macos-arm64.tar.gz`,
+`mm-ai-train-linux-x64.tar.gz` + `SHA256SUMS`).
+
+## Verification
+
+```sh
+cargo test             # unit + gradient checks + training + CLI end-to-end
+cargo run --release    # library demo: XOR + 3-class blobs + CSV training
+cd app && flutter analyze && flutter test
+```
+
+- **Gradient checks**: analytic vs numerical (finite-difference) gradients
+  for matmul, add-broadcast, sub/scale, mul, relu, tanh/sigmoid/transpose,
+  MSE, softmax cross-entropy, and a full MLP graph.
+- **CLI end-to-end tests**: train with custom classes to a custom path →
+  inspect shows the output spec → export JSON → predict/bot from JSON gives
+  the same prediction as binary; regression output name; mismatch errors.
+- **App tests**: Dart trainer loss/accuracy, CSV errors, widget navigation
+  (phone + desktop), and inference test vectors — Dart probabilities for the
+  bundled sample model match the Rust CLI outputs to 1e-5. A Dart-trained
+  exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
+  to prove format compatibility the other way.
+
+## Honest limitations (v0.1)
+
+- CPU only, single-threaded, `f32`; 2D-focused tensors, bias-row
+  broadcasting only; MLP models only (no embedding/attention/conv yet).
+- App regression training is single-output (CLI supports multi-output).
+- No LR schedules, gradient clipping, mixed precision, or distributed
+  training. Kernels are correctness-first, not BLAS-class.
+- Android is via the Flutter app; the Rust core is not yet FFI-linked into
+  the app (the app trainer is pure Dart, mirroring the engine).
+
+## Roadmap (in order)
+
+1. Embedding + attention / Transformer block (unlocks text JSONL, PDF Q&A)
+2. Conv2d for image models
+3. Rust core FFI inside the Flutter app; file picker; SQL direct reader;
+   PDF import pipeline
+4. Telegram/web bot wrapper (needs a bot token; text chat needs step 1)
+5. GPU backend, f16/mixed precision, safetensors/ONNX export
+6. GUI wrapper for the CLI; iOS app
+
+## Repo layout
+
+```text
+src/            Rust engine library + mm-ai-train CLI (src/bin/)
+tests/          gradient checks, training, formats, CLI end-to-end
+examples/       sample.csv / sample.jsonl — try the CLI immediately
+app/            Flutter app (Train page + Bot page), assets/sample_model.json
+.github/        CI matrix (Windows/macOS/Linux + Flutter + Android), releases
+```
+
+## License
+
+MIT — Copyright (c) 2026 Arkar Yan. See [LICENSE](LICENSE).

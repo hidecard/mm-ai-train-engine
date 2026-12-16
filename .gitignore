@@ -1,0 +1,7 @@
+/target
+*.bin
+*.ckpt
+model.json
+predictions.json
+predictions.csv
+smoke-model.*

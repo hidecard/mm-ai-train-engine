@@ -1,0 +1,13 @@
+[package]
+name = "mm-ai-train-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT"
+description = "Mm AI Train Engine — free offline AI training engine and CLI tool written from scratch in pure Rust. Train models from CSV/JSONL with custom output, no framework, no API key."
+
+# Zero external crates by design. Everything is implemented on top of std.
+[dependencies]
+
+[profile.release]
+opt-level = 3

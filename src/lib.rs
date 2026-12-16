@@ -1,0 +1,62 @@
+//! # Mm AI Train Engine
+//!
+//! A from-scratch AI **training** engine in pure Rust — std only, zero
+//! external crates. No Burn, no Candle, no ndarray: the tensor core,
+//! reverse-mode autodiff, layers, losses, optimizers, dataloader, RNG and
+//! checkpoint format are all implemented in this crate.
+//!
+//! ## Architecture
+//!
+//! - [`tape`] — dense f32 tensors on an arena tape + backpropagation.
+//!   Ops: add/sub (with bias-row broadcasting), mul, matmul, transpose,
+//!   relu/tanh/sigmoid, sum/mean, scale, MSE, softmax cross-entropy.
+//! - [`nn`] — [`nn::Param`], [`nn::Linear`] (`y = x@W + b`), [`nn::Mlp`]
+//!   builder with He/Xavier init.
+//! - [`optim`] — SGD with momentum, AdamW.
+//! - [`data`] — [`data::Dataset`] + [`data::DataLoader`] (batching, seeded
+//!   shuffle).
+//! - [`formats`] — CSV and JSONL file loaders (own std-only parsers).
+//! - [`checkpoint`] — own documented binary format, validated load.
+//! - [`train`] — epoch helpers: forward -> loss -> backward -> step.
+//! - [`rng`] — deterministic xorshift64* RNG (init, shuffle, synthetic data).
+//!
+//! ## Example
+//!
+//! ```rust
+//! use mm_ai_train_engine::data::{DataLoader, Dataset};
+//! use mm_ai_train_engine::nn::{Activation, Mlp};
+//! use mm_ai_train_engine::optim::AdamW;
+//! use mm_ai_train_engine::rng::Rng;
+//! use mm_ai_train_engine::train::train_epoch_regression;
+//!
+//! // XOR: the classic problem a single linear layer cannot solve.
+//! let dataset = Dataset::regression(
+//!     vec![vec![0.0, 0.0], vec![0.0, 1.0], vec![1.0, 0.0], vec![1.0, 1.0]],
+//!     vec![vec![0.0], vec![1.0], vec![1.0], vec![0.0]],
+//! )
+//! .unwrap();
+//! let mut loader = DataLoader::new(dataset, 4, false, 42).unwrap();
+//! let mut model = Mlp::new(&[2, 16, 1], Activation::Tanh, &mut Rng::new(42)).unwrap();
+//! let mut optimizer = AdamW::new(0.05);
+//!
+//! let mut loss = f64::MAX;
+//! for _ in 0..300 {
+//!     loss = train_epoch_regression(&mut model, &mut loader, &mut optimizer).unwrap();
+//! }
+//! assert!(loss < 0.05, "final XOR loss {loss}");
+//! let preds = model.predict(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], 4).unwrap();
+//! assert!(preds[0] < 0.5 && preds[1] > 0.5 && preds[2] > 0.5 && preds[3] < 0.5);
+//! ```
+//!
+//! Errors are values: every fallible operation returns [`error::Result`]
+//! with a descriptive [`error::Error`] instead of panicking on bad input.
+
+pub mod checkpoint;
+pub mod data;
+pub mod error;
+pub mod formats;
+pub mod nn;
+pub mod optim;
+pub mod rng;
+pub mod tape;
+pub mod train;

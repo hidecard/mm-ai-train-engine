@@ -1,0 +1,1098 @@
+//! `mm-ai-train` — CLI tool for the from-scratch Rust training engine.
+//!
+//! Subcommands: `train`, `predict`, `inspect`, `demo`.
+//! (Placeholder name — rename the binary file to rename the tool.)
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use mm_ai_train_engine::checkpoint::{load_model_any, save_model_any, ModelFile};
+use mm_ai_train_engine::data::{DataLoader, Dataset};
+use mm_ai_train_engine::error::Result;
+use mm_ai_train_engine::formats;
+use mm_ai_train_engine::nn::{Activation, Mlp};
+use mm_ai_train_engine::optim::AdamW;
+use mm_ai_train_engine::rng::Rng;
+use mm_ai_train_engine::train::{accuracy, train_epoch_classification, train_epoch_regression};
+
+const MAIN_HELP: &str = "\
+Mm AI Train Engine — free offline AI training tool (pure Rust, from scratch)
+AI model ကို CSV/JSONL data နဲ့ ကိုယ်တိုင် train လို့ရတဲ့ tool ပါ။
+
+USAGE:
+    mm-ai-train <command> [options]
+
+COMMANDS:
+    train     Train a model from a CSV/JSONL file   (model train လုပ်ရန်)
+    predict   Predict with a trained model          (ခန့်မှန်းရန်)
+    inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
+    export    Convert model file bin <-> json       (model file export လုပ်ရန်)
+    bot       Interactive prediction bot            (bot အနေနဲ့ စမ်းရန်)
+    demo      XOR end-to-end demo                   (စမ်းသပ် demo)
+
+Run `mm-ai-train <command> --help` for command options.
+";
+
+const TRAIN_HELP: &str = "\
+mm-ai-train train — train a model from CSV/JSONL data
+CSV/JSONL file ကနေ model train ပြီး model file သိမ်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train train --data <file.csv|file.jsonl> --label <column> [options]
+
+OPTIONS:
+    --data <path>        Training file (.csv or .jsonl) [required]
+    --label <column>     Label column for CSV classification (string or numeric)
+    --target <columns>   Target column(s) for CSV regression, comma-separated
+    --features <cols>    Feature columns, comma-separated
+                         (default: all CSV columns except label/target)
+    --task <kind>        classification | regression
+                         (default: regression if --target given, else classification)
+    --epochs <n>         Training epochs [default: 100]
+    --hidden <sizes>     Hidden layers, e.g. 16,8 [default: 32]
+    --activation <name>  relu | tanh | sigmoid [default: relu]
+    --lr <rate>          Learning rate [default: 0.01]
+    --batch <n>          Batch size [default: 32]
+    --seed <n>           Random seed [default: 42]
+    --classes <names>    Custom class names for classification, comma-separated,
+                         e.g. \"cat,dog,bird\" (output dim = number of classes;
+                         validated against the data labels)
+    --output-name <names> Regression output name(s), comma-separated, e.g. \"price\"
+                         (stored in the model, shown by predict/inspect/bot)
+    --out <path>         Model file to write, any name/path [default: model.bin]
+                         .json extension writes human-readable JSON weights+metadata;
+                         anything else writes the binary format. Parent folders
+                         are created if needed.
+
+EXAMPLE:
+    mm-ai-train train --data examples/sample.csv --label label --epochs 100 --hidden 16,8 --out model.bin
+";
+
+const PREDICT_HELP: &str = "\
+mm-ai-train predict — predict with a trained model
+Train ပြီးသား model နဲ့ အဖြေခန့်မှန်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train predict --model <model.bin> (--input \"1.2,3.4\" | --data <file.csv>)
+
+OPTIONS:
+    --model <path>   Model file from `mm-ai-train train` [required]
+    --input <values> One row of feature values, comma-separated,
+                     in the model's feature order
+    --data <path>    CSV file with the model's feature columns
+                     (label column may be present; it is ignored)
+    --format <kind>  text | json | csv [default: text, or by --predict-out extension]
+    --predict-out <path>  Also save predictions to this file (any path;
+                     .json/.csv extension picks the format unless --format given)
+
+EXAMPLE:
+    mm-ai-train predict --model model.bin --input \"1.2,3.4\"
+";
+
+const INSPECT_HELP: &str = "\
+mm-ai-train inspect — show a trained model's metadata
+Model ရဲ့ architecture, feature, class, training result တွေ ပြပေးပါတယ်။
+
+USAGE:
+    mm-ai-train inspect --model <model.bin>
+";
+
+const DEMO_HELP: &str = "\
+mm-ai-train demo — XOR end-to-end demo (no files needed)
+File မလိုဘဲ XOR problem ကို train ပြတဲ့ demo ပါ။
+
+USAGE:
+    mm-ai-train demo
+";
+
+const EXPORT_HELP: &str = "mm-ai-train export — convert a model file between binary and JSON
+Model file ကို bin ကနေ json (သို့) json ကနေ bin ပြောင်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train export --model <in.bin|in.json> --out <out.json|out.bin>
+
+The exported file is self-contained: weights + architecture + feature
+names + normalization + output spec (classes / output names). predict,
+inspect and bot can load either format.
+
+EXAMPLE:
+    mm-ai-train export --model my-model.bin --out my-model.json
+";
+
+const BOT_HELP: &str = "mm-ai-train bot — interactive prediction bot from a trained model
+Train ပြီးသား model ကို bot အနေနဲ့ terminal မှာ စမ်းလို့ရပါတယ်။
+
+USAGE:
+    mm-ai-train bot --model <model.bin|model.json>
+
+The bot asks for each feature by name, one by one, and replies with the
+prediction. You can also type all values comma-separated in feature order
+at the first prompt. Type quit / exit (or EOF) to leave. No network, no API.
+
+EXAMPLE:
+    mm-ai-train bot --model my-model.json
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> std::result::Result<(), String> {
+    let Some(command) = args.first() else {
+        print!("{MAIN_HELP}");
+        return Ok(());
+    };
+    let rest = &args[1..];
+    let wants_help = rest.iter().any(|a| a == "--help" || a == "-h");
+    match command.as_str() {
+        "--help" | "-h" | "help" => {
+            print!("{MAIN_HELP}");
+            Ok(())
+        }
+        "train" if wants_help => {
+            print!("{TRAIN_HELP}");
+            Ok(())
+        }
+        "predict" if wants_help => {
+            print!("{PREDICT_HELP}");
+            Ok(())
+        }
+        "inspect" if wants_help => {
+            print!("{INSPECT_HELP}");
+            Ok(())
+        }
+        "export" if wants_help => {
+            print!("{EXPORT_HELP}");
+            Ok(())
+        }
+        "bot" if wants_help => {
+            print!("{BOT_HELP}");
+            Ok(())
+        }
+        "demo" if wants_help => {
+            print!("{DEMO_HELP}");
+            Ok(())
+        }
+        "train" => cmd_train(rest).map_err(|e| e.to_string()),
+        "predict" => cmd_predict(rest).map_err(|e| e.to_string()),
+        "inspect" => cmd_inspect(rest).map_err(|e| e.to_string()),
+        "export" => cmd_export(rest).map_err(|e| e.to_string()),
+        "bot" => cmd_bot(rest).map_err(|e| e.to_string()),
+        "demo" => cmd_demo().map_err(|e| e.to_string()),
+        other => Err(format!("unknown command {other:?}\n\n{MAIN_HELP}")),
+    }
+}
+
+/// Parse `--key value` and `--key=value` options; reject unknown keys.
+fn parse_options(
+    args: &[String],
+    allowed: &[&str],
+) -> std::result::Result<HashMap<String, String>, String> {
+    let mut options = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let Some(stripped) = arg.strip_prefix("--") else {
+            return Err(format!(
+                "unexpected argument {arg:?} (options start with --)"
+            ));
+        };
+        let (key, value) = match stripped.split_once('=') {
+            Some((key, value)) => (key.to_string(), value.to_string()),
+            None => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("option --{stripped} needs a value"))?;
+                i += 1;
+                (stripped.to_string(), value.clone())
+            }
+        };
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown option --{key}"));
+        }
+        options.insert(key, value);
+        i += 1;
+    }
+    Ok(options)
+}
+
+fn required<'a>(
+    options: &'a HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<&'a str, String> {
+    options
+        .get(key)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("missing required option --{key}"))
+}
+
+fn parse_or<T: std::str::FromStr>(
+    options: &HashMap<String, String>,
+    key: &str,
+    default: T,
+) -> std::result::Result<T, String> {
+    match options.get(key) {
+        Some(raw) => raw
+            .parse::<T>()
+            .map_err(|_| format!("option --{key} value {raw:?} is not valid")),
+        None => Ok(default),
+    }
+}
+
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+// ------------------------------------------------------------------- train
+
+fn cmd_train(args: &[String]) -> Result<()> {
+    let options = parse_options(
+        args,
+        &[
+            "data",
+            "label",
+            "target",
+            "features",
+            "task",
+            "epochs",
+            "hidden",
+            "activation",
+            "lr",
+            "batch",
+            "seed",
+            "out",
+            "classes",
+            "output-name",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let epochs: usize = parse_or(&options, "epochs", 100).map_err(to_engine_error)?;
+    let lr: f32 = parse_or(&options, "lr", 0.01).map_err(to_engine_error)?;
+    let batch: usize = parse_or(&options, "batch", 32).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let out_path = options
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "model.bin".to_string());
+    let hidden: Vec<usize> = split_list(options.get("hidden").map(|s| s.as_str()).unwrap_or("32"))
+        .iter()
+        .map(|s| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("--hidden value {s:?} is not a positive size"))
+        })
+        .collect::<std::result::Result<_, _>>()
+        .map_err(to_engine_error)?;
+    let activation = Activation::from_name(
+        options
+            .get("activation")
+            .map(|s| s.as_str())
+            .unwrap_or("relu"),
+    )
+    .ok_or_else(|| to_engine_error("unknown --activation (use relu, tanh or sigmoid)".into()))?;
+
+    let extension = Path::new(&data_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let regression = match options.get("task").map(|s| s.as_str()) {
+        Some("regression") => true,
+        Some("classification") => false,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "unknown --task {other:?} (use classification or regression)"
+            )))
+        }
+        None => options.contains_key("target"),
+    };
+
+    let (mut dataset, feature_names, label_name, mut class_names) = match extension.as_str() {
+        "csv" => load_csv(&data_path, &options, regression)?,
+        "jsonl" | "ndjson" => load_jsonl(&data_path, regression)?,
+        _ => {
+            return Err(to_engine_error(format!(
+                "unsupported data file {data_path:?}: use .csv or .jsonl"
+            )))
+        }
+    };
+
+    // User-defined output specification.
+    let mut output_names: Vec<String> = Vec::new();
+    if regression {
+        if options.contains_key("classes") {
+            return Err(to_engine_error(
+                "--classes is for classification; use --output-name for regression".into(),
+            ));
+        }
+        output_names = match options.get("output-name") {
+            Some(raw) => split_list(raw),
+            None => {
+                if extension == "csv" {
+                    split_list(&label_name)
+                } else {
+                    (0..dataset.target_dim())
+                        .map(|i| {
+                            if i == 0 {
+                                "output".to_string()
+                            } else {
+                                format!("output{}", i + 1)
+                            }
+                        })
+                        .collect()
+                }
+            }
+        };
+        if output_names.len() != dataset.target_dim() {
+            return Err(to_engine_error(format!(
+                "--output-name has {} name(s) but the data has {} target value(s)",
+                output_names.len(),
+                dataset.target_dim()
+            )));
+        }
+    } else if let Some(raw_classes) = options.get("classes") {
+        let custom = split_list(raw_classes);
+        if custom.len() < 2 {
+            return Err(to_engine_error(
+                "--classes needs at least 2 class names".into(),
+            ));
+        }
+        let numeric_labels = class_names
+            .iter()
+            .enumerate()
+            .all(|(i, name)| name.parse::<usize>() == Ok(i));
+        if numeric_labels {
+            let max_label = dataset.labels().iter().max().copied().unwrap_or(0);
+            if max_label >= custom.len() {
+                return Err(to_engine_error(format!(
+                    "data has label {max_label} but --classes defines only {} classes {:?}",
+                    custom.len(),
+                    custom
+                )));
+            }
+            class_names = custom;
+        } else {
+            // String labels in data: every data class must be named in
+            // --classes; remap ids to the user's order.
+            let mut remap = Vec::with_capacity(class_names.len());
+            for name in &class_names {
+                match custom.iter().position(|c| c == name) {
+                    Some(id) => remap.push(id),
+                    None => {
+                        return Err(to_engine_error(format!(
+                            "data class {name:?} is not in --classes {custom:?}"
+                        )))
+                    }
+                }
+            }
+            let labels: Vec<usize> = dataset.labels().iter().map(|&l| remap[l]).collect();
+            dataset = Dataset::classification(dataset.inputs().to_vec(), labels)?;
+            class_names = custom;
+        }
+    }
+    if !regression && options.contains_key("output-name") {
+        return Err(to_engine_error(
+            "--output-name is for regression; use --classes for classification".into(),
+        ));
+    }
+
+    // Feature standardization; stats are stored in the model file so
+    // predict applies exactly the same transform.
+    let (mean, std) = standardization_stats(dataset.inputs());
+    let (target_mean, target_std) = if regression {
+        standardization_stats(dataset.targets())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let standardized = standardize_dataset(&dataset, &mean, &std, &target_mean, &target_std)?;
+    let input_dim = standardized.input_dim();
+    let output_dim = if regression {
+        standardized.target_dim()
+    } else {
+        class_names.len()
+    };
+    let mut sizes = vec![input_dim];
+    sizes.extend(&hidden);
+    sizes.push(output_dim);
+
+    println!("data: {data_path} ({} samples)", dataset.len());
+    println!("features: {}", feature_names.join(", "));
+    if regression {
+        println!(
+            "task: regression (target: {label_name}, output: {})",
+            output_names.join(", ")
+        );
+    } else {
+        println!(
+            "task: classification (label: {label_name}, classes: {})",
+            class_names.join(", ")
+        );
+    }
+    println!("model: MLP {sizes:?} activation={} ", activation.name());
+
+    let mut loader = DataLoader::new(standardized.clone(), batch, true, seed)?;
+    let mut model = Mlp::new(&sizes, activation, &mut Rng::new(seed))?;
+    println!("parameters: {}", model.param_count());
+    let mut optimizer = AdamW::new(lr);
+    let print_every = (epochs / 10).max(1);
+    let mut final_loss = f64::NAN;
+    for epoch in 1..=epochs {
+        final_loss = if regression {
+            train_epoch_regression(&mut model, &mut loader, &mut optimizer)?
+        } else {
+            train_epoch_classification(&mut model, &mut loader, &mut optimizer)?
+        };
+        if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
+            println!("epoch {epoch}/{epochs}  loss {final_loss:.6}");
+        }
+    }
+
+    let flat_inputs: Vec<f32> = standardized.inputs().iter().flatten().copied().collect();
+    let (final_accuracy, metric_line) = if regression {
+        let raw_preds = model.predict(&flat_inputs, standardized.len())?;
+        let out_dim = standardized.target_dim();
+        let preds: Vec<f32> = raw_preds
+            .chunks(out_dim)
+            .flat_map(|chunk| {
+                chunk
+                    .iter()
+                    .zip(&target_mean)
+                    .zip(&target_std)
+                    .map(|((v, m), s)| v * s + m)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let targets: Vec<f32> = dataset.targets().iter().flatten().copied().collect();
+        let mse = preds
+            .iter()
+            .zip(&targets)
+            .map(|(p, t)| (p - t) * (p - t))
+            .sum::<f32>()
+            / targets.len() as f32;
+        (None, format!("final train RMSE: {:.6}", mse.sqrt()))
+    } else {
+        let acc = accuracy(&model, &flat_inputs, standardized.labels())? as f64;
+        (
+            Some(acc),
+            format!("final train accuracy: {:.1}%", acc * 100.0),
+        )
+    };
+    println!("{metric_line}");
+
+    let model_file = ModelFile {
+        sizes,
+        activation,
+        classification: !regression,
+        feature_names,
+        label_name,
+        class_names,
+        output_names,
+        mean,
+        std,
+        target_mean,
+        target_std,
+        final_loss,
+        final_accuracy,
+        params: model.params().to_vec(),
+    };
+    save_model_any(&out_path, &model_file)?;
+    println!("saved model to {out_path}");
+    Ok(())
+}
+
+fn load_csv(
+    path: &str,
+    options: &HashMap<String, String>,
+    regression: bool,
+) -> Result<(Dataset, Vec<String>, String, Vec<String>)> {
+    let text = std::fs::read_to_string(path)?;
+    let columns = formats::csv_columns(&text)?;
+    if regression {
+        let targets = split_list(required(options, "target").map_err(to_engine_error)?);
+        let features = match options.get("features") {
+            Some(raw) => split_list(raw),
+            None => columns
+                .iter()
+                .filter(|c| !targets.contains(c))
+                .cloned()
+                .collect(),
+        };
+        let feature_refs: Vec<&str> = features.iter().map(|s| s.as_str()).collect();
+        let target_refs: Vec<&str> = targets.iter().map(|s| s.as_str()).collect();
+        let dataset = formats::regression_from_csv_str(&text, &feature_refs, &target_refs)?;
+        Ok((dataset, features, targets.join(","), Vec::new()))
+    } else {
+        let label = required(options, "label")
+            .map_err(to_engine_error)?
+            .to_string();
+        let features = match options.get("features") {
+            Some(raw) => split_list(raw),
+            None => columns.iter().filter(|c| **c != label).cloned().collect(),
+        };
+        let feature_refs: Vec<&str> = features.iter().map(|s| s.as_str()).collect();
+        let (dataset, class_names) =
+            formats::classification_from_csv_str_labeled(&text, &feature_refs, &label)?;
+        Ok((dataset, features, label, class_names))
+    }
+}
+
+fn load_jsonl(path: &str, regression: bool) -> Result<(Dataset, Vec<String>, String, Vec<String>)> {
+    if regression {
+        let dataset = formats::regression_from_jsonl(path)?;
+        let features = (0..dataset.input_dim()).map(|i| format!("f{i}")).collect();
+        Ok((dataset, features, "target".to_string(), Vec::new()))
+    } else {
+        let dataset = formats::classification_from_jsonl(path)?;
+        let features = (0..dataset.input_dim()).map(|i| format!("f{i}")).collect();
+        let num_classes = dataset.labels().iter().max().map(|m| m + 1).unwrap_or(0);
+        let class_names = (0..num_classes).map(|i| i.to_string()).collect();
+        Ok((dataset, features, "label".to_string(), class_names))
+    }
+}
+
+fn standardization_stats(inputs: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
+    let dim = inputs.first().map(|r| r.len()).unwrap_or(0);
+    let n = inputs.len() as f32;
+    let mut mean = vec![0.0f32; dim];
+    for row in inputs {
+        for (i, v) in row.iter().enumerate() {
+            mean[i] += v / n;
+        }
+    }
+    let mut var = vec![0.0f32; dim];
+    for row in inputs {
+        for (i, v) in row.iter().enumerate() {
+            var[i] += (v - mean[i]) * (v - mean[i]) / n;
+        }
+    }
+    let std = var
+        .iter()
+        .map(|v| {
+            let s = v.sqrt();
+            if s < 1e-8 {
+                1.0 // constant feature: leave it unscaled
+            } else {
+                s
+            }
+        })
+        .collect();
+    (mean, std)
+}
+
+fn standardize_dataset(
+    dataset: &Dataset,
+    mean: &[f32],
+    std: &[f32],
+    target_mean: &[f32],
+    target_std: &[f32],
+) -> Result<Dataset> {
+    let inputs: Vec<Vec<f32>> = dataset
+        .inputs()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .zip(mean)
+                .zip(std)
+                .map(|((x, m), s)| (x - m) / s)
+                .collect()
+        })
+        .collect();
+    if dataset.is_classification() {
+        Dataset::classification(inputs, dataset.labels().to_vec())
+    } else {
+        let targets: Vec<Vec<f32>> = dataset
+            .targets()
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(target_mean)
+                    .zip(target_std)
+                    .map(|((x, m), s)| (x - m) / s)
+                    .collect()
+            })
+            .collect();
+        Dataset::regression(inputs, targets)
+    }
+}
+
+// ----------------------------------------------------------------- predict
+
+fn cmd_predict(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "input", "data", "format", "predict-out"])
+        .map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let model_file = load_model_any(model_path)?;
+    let model = model_file.to_mlp()?;
+
+    let rows: Vec<Vec<f32>> = if let Some(raw) = options.get("input") {
+        let row = raw
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("--input value {s:?} is not a number"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(to_engine_error)?;
+        vec![row]
+    } else if let Some(data_path) = options.get("data") {
+        let text = std::fs::read_to_string(data_path)?;
+        let feature_refs: Vec<&str> = model_file
+            .feature_names
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        formats::csv_feature_rows(&text, &feature_refs)?
+    } else {
+        return Err(to_engine_error(
+            "predict needs --input \"1.2,3.4\" or --data <file.csv>".into(),
+        ));
+    };
+
+    let standardized: Vec<f32> = rows
+        .iter()
+        .map(|row| model_file.standardize(row))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let raw_outputs = model.predict(&standardized, rows.len())?;
+    let output_dim = model.output_dim();
+    let outputs: Vec<f32> = raw_outputs
+        .chunks(output_dim)
+        .flat_map(|chunk| model_file.display_outputs(chunk))
+        .collect();
+
+    // Format: explicit --format wins, else --predict-out extension, else text.
+    let predict_out = options.get("predict-out").cloned();
+    let format = match options.get("format").map(|s| s.as_str()) {
+        Some(f @ ("text" | "json" | "csv")) => f.to_string(),
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "unknown --format {other:?} (use text, json or csv)"
+            )))
+        }
+        None => match predict_out
+            .as_deref()
+            .and_then(|path| Path::new(path).extension())
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("json") => "json".to_string(),
+            Some("csv") => "csv".to_string(),
+            _ => "text".to_string(),
+        },
+    };
+
+    let rendered = render_predictions(&model_file, &rows, &outputs, output_dim, &format);
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
+    }
+    if let Some(path) = &predict_out {
+        if let Some(parent) = Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, &rendered)?;
+        println!("saved predictions to {path}");
+    }
+    Ok(())
+}
+
+fn render_predictions(
+    model_file: &ModelFile,
+    rows: &[Vec<f32>],
+    outputs: &[f32],
+    output_dim: usize,
+    format: &str,
+) -> String {
+    let mut out = String::new();
+    match format {
+        "json" => {
+            out.push_str(
+                "[
+",
+            );
+            for (i, row) in rows.iter().enumerate() {
+                let values = &outputs[i * output_dim..(i + 1) * output_dim];
+                let input_json = row
+                    .iter()
+                    .map(|v| format!("{v:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if model_file.classification {
+                    let probs = softmax(values);
+                    let best = argmax(&probs);
+                    let prob_json = model_file
+                        .class_names
+                        .iter()
+                        .zip(&probs)
+                        .map(|(name, p)| format!("{}: {p:.6}", json_string(name)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(
+                        "  {{\"input\": [{input_json}], \"prediction\": {}, \"probabilities\": {{{prob_json}}}}}{}
+",
+                        json_string(&model_file.class_names[best]),
+                        if i + 1 < rows.len() { "," } else { "" }
+                    ));
+                } else {
+                    let outputs_json = model_file
+                        .output_names
+                        .iter()
+                        .zip(values)
+                        .map(|(name, v)| format!("{}: {v:.6}", json_string(name)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(
+                        "  {{\"input\": [{input_json}], \"outputs\": {{{outputs_json}}}}}{}
+",
+                        if i + 1 < rows.len() { "," } else { "" }
+                    ));
+                }
+            }
+            out.push_str(
+                "]
+",
+            );
+        }
+        "csv" => {
+            let mut header = model_file.feature_names.clone();
+            if model_file.classification {
+                header.push("prediction".to_string());
+                for name in &model_file.class_names {
+                    header.push(format!("prob_{name}"));
+                }
+            } else {
+                header.extend(model_file.output_names.iter().cloned());
+            }
+            out.push_str(&header.join(","));
+            out.push('\n');
+            for (i, row) in rows.iter().enumerate() {
+                let values = &outputs[i * output_dim..(i + 1) * output_dim];
+                let mut fields: Vec<String> = row.iter().map(|v| format!("{v}")).collect();
+                if model_file.classification {
+                    let probs = softmax(values);
+                    fields.push(model_file.class_names[argmax(&probs)].clone());
+                    fields.extend(probs.iter().map(|p| format!("{p:.6}")));
+                } else {
+                    fields.extend(values.iter().map(|v| format!("{v:.6}")));
+                }
+                out.push_str(&fields.join(","));
+                out.push('\n');
+            }
+        }
+        _ => {
+            for (i, row) in rows.iter().enumerate() {
+                let values = &outputs[i * output_dim..(i + 1) * output_dim];
+                let input_str = row
+                    .iter()
+                    .map(|v| format!("{v}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if model_file.classification {
+                    let probs = softmax(values);
+                    let best = argmax(&probs);
+                    let prob_str = model_file
+                        .class_names
+                        .iter()
+                        .zip(&probs)
+                        .map(|(name, p)| format!("{name}={p:.4}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(
+                        "input [{input_str}] -> prediction: {} (probabilities: {prob_str})
+",
+                        model_file.class_names[best]
+                    ));
+                } else {
+                    let pred_str = model_file
+                        .output_names
+                        .iter()
+                        .zip(values)
+                        .map(|(name, v)| format!("{name}={v:.4}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!(
+                        "input [{input_str}] -> prediction: {pred_str}
+"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn argmax(values: &[f32]) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = logits.iter().map(|x| (x - max).exp()).collect();
+    let sum: f32 = exps.iter().sum();
+    exps.iter().map(|e| e / sum).collect()
+}
+
+// ----------------------------------------------------------------- inspect
+
+fn cmd_inspect(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let model = load_model_any(model_path)?;
+    println!("model file: {model_path}");
+    println!(
+        "task: {}",
+        if model.classification {
+            "classification"
+        } else {
+            "regression"
+        }
+    );
+    println!("architecture: MLP {:?}", model.sizes);
+    println!("activation: {}", model.activation.name());
+    println!("parameters: {}", model.param_count());
+    println!("features: {}", model.feature_names.join(", "));
+    println!("label: {}", model.label_name);
+    if model.classification {
+        println!(
+            "output spec: classification, classes: {}",
+            model.class_names.join(", ")
+        );
+    } else {
+        println!(
+            "output spec: regression, output name(s): {}",
+            model.output_names.join(", ")
+        );
+    }
+    println!("standardization mean: [{}]", join_floats(&model.mean));
+    println!("standardization std:  [{}]", join_floats(&model.std));
+    println!("final train loss: {:.6}", model.final_loss);
+    if let Some(acc) = model.final_accuracy {
+        println!("final train accuracy: {:.1}%", acc * 100.0);
+    }
+    Ok(())
+}
+
+fn join_floats(values: &[f32]) -> String {
+    values
+        .iter()
+        .map(|v| format!("{v:.4}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// ------------------------------------------------------------------ export
+
+fn cmd_export(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "out"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let out_path = required(&options, "out").map_err(to_engine_error)?;
+    let model = load_model_any(model_path)?;
+    save_model_any(out_path, &model)?;
+    println!(
+        "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + architecture + features + normalization + output spec)",
+        model.param_count()
+    );
+    Ok(())
+}
+
+// --------------------------------------------------------------------- bot
+
+fn cmd_bot(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let model_file = load_model_any(model_path)?;
+    let model = model_file.to_mlp()?;
+
+    println!("Mm AI Train Engine bot");
+    println!("မင်္ဂလာပါ! Train ပြီးသား model ကို bot အနေနဲ့ စမ်းနိုင်ပါပြီ။");
+    println!("model: {model_path}");
+    if model_file.classification {
+        println!(
+            "task: classification, classes: {}",
+            model_file.class_names.join(", ")
+        );
+    } else {
+        println!(
+            "task: regression, output: {}",
+            model_file.output_names.join(", ")
+        );
+    }
+    println!("features: {}", model_file.feature_names.join(", "));
+    println!(
+        "Type each feature value when asked, or all values comma-separated. Type quit to exit."
+    );
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    'session: loop {
+        let mut row: Vec<f32> = Vec::with_capacity(model_file.feature_names.len());
+        let mut feature_idx = 0;
+        while feature_idx < model_file.feature_names.len() {
+            print!("{}: ", model_file.feature_names[feature_idx]);
+            std::io::stdout().flush().ok();
+            let Some(line) = lines.next() else {
+                println!("\nbye!");
+                return Ok(());
+            };
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("quit") || trimmed.eq_ignore_ascii_case("exit") {
+                println!("bye!");
+                return Ok(());
+            }
+            if feature_idx == 0 && trimmed.contains(',') {
+                // One-line mode: all values comma-separated in feature order.
+                let parsed: std::result::Result<Vec<f32>, _> = trimmed
+                    .split(',')
+                    .map(|v| v.trim().parse::<f32>())
+                    .collect();
+                match parsed {
+                    Ok(values) if values.len() == model_file.feature_names.len() => {
+                        row = values;
+                        break;
+                    }
+                    Ok(values) => {
+                        println!(
+                            "expected {} values ({}) but got {}; try again",
+                            model_file.feature_names.len(),
+                            model_file.feature_names.join(", "),
+                            values.len()
+                        );
+                        continue 'session;
+                    }
+                    Err(_) => {
+                        println!("could not parse numbers from {trimmed:?}; try again");
+                        continue 'session;
+                    }
+                }
+            }
+            match trimmed.parse::<f32>() {
+                Ok(value) if value.is_finite() => {
+                    row.push(value);
+                    feature_idx += 1;
+                }
+                _ => {
+                    println!(
+                        "please enter a number for {} (got {trimmed:?})",
+                        model_file.feature_names[feature_idx]
+                    );
+                }
+            }
+        }
+
+        let standardized = model_file.standardize(&row)?;
+        let outputs = model_file.display_outputs(&model.predict(&standardized, 1)?);
+        if model_file.classification {
+            let probs = softmax(&outputs);
+            let best = argmax(&probs);
+            let prob_str = model_file
+                .class_names
+                .iter()
+                .zip(&probs)
+                .map(|(name, p)| format!("{name}={p:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "prediction: {} (probabilities: {prob_str})",
+                model_file.class_names[best]
+            );
+        } else {
+            let pred_str = model_file
+                .output_names
+                .iter()
+                .zip(&outputs)
+                .map(|(name, v)| format!("{name}={v:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("prediction: {pred_str}");
+        }
+    }
+}
+
+// -------------------------------------------------------------------- demo
+
+fn cmd_demo() -> Result<()> {
+    println!("mm-ai-train demo: XOR with MLP [2, 16, 1] (tanh, AdamW, MSE)");
+    let dataset = Dataset::regression(
+        vec![
+            vec![0.0, 0.0],
+            vec![0.0, 1.0],
+            vec![1.0, 0.0],
+            vec![1.0, 1.0],
+        ],
+        vec![vec![0.0], vec![1.0], vec![1.0], vec![0.0]],
+    )?;
+    let mut loader = DataLoader::new(dataset, 4, false, 42)?;
+    let mut model = Mlp::new(&[2, 16, 1], Activation::Tanh, &mut Rng::new(42))?;
+    let mut optimizer = AdamW::new(0.05);
+    let mut loss = f64::NAN;
+    for epoch in 1..=200 {
+        loss = train_epoch_regression(&mut model, &mut loader, &mut optimizer)?;
+        if epoch == 1 || epoch % 50 == 0 {
+            println!("epoch {epoch}/200  loss {loss:.3e}");
+        }
+    }
+    let preds = model.predict(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], 4)?;
+    let expected = [0, 1, 1, 0];
+    for i in 0..4 {
+        let class = if preds[i] > 0.5 { 1 } else { 0 };
+        println!(
+            "input [{}, {}] -> pred {:.4} class {class} expected {} {}",
+            [0, 0, 1, 1][i],
+            [0, 1, 0, 1][i],
+            preds[i],
+            expected[i],
+            if class == expected[i] { "OK" } else { "WRONG" }
+        );
+    }
+    println!("demo done: final loss {loss:.3e}");
+    Ok(())
+}
+
+fn to_engine_error(message: String) -> mm_ai_train_engine::error::Error {
+    mm_ai_train_engine::error::Error::ShapeMismatch(message)
+}

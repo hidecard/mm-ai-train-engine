@@ -1,0 +1,831 @@
+/// Mm AI Train Engine app: Train page + Bot page.
+///
+/// Train really trains on-device (pure Dart MLP + Adam, see trainer.dart).
+/// Bot chats with the active model: bundled sample, imported JSON, or the
+/// model just trained on the Train page. Exported JSON is the same format
+/// the Rust CLI (`mm-ai-train`) loads.
+library;
+
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'model.dart';
+import 'trainer.dart';
+
+void main() => runApp(const MmApp());
+
+class MmApp extends StatelessWidget {
+  const MmApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Mm AI Train Engine',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
+        useMaterial3: true,
+      ),
+      darkTheme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+            seedColor: Colors.teal, brightness: Brightness.dark),
+        useMaterial3: true,
+      ),
+      themeMode: ThemeMode.system,
+      home: const HomePage(),
+    );
+  }
+}
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  int _index = 0;
+  MmModel? _activeModel;
+  String _activeModelName = 'Bundled sample model';
+  String? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBundled();
+  }
+
+  Future<void> _loadBundled() async {
+    try {
+      final text = await rootBundle.loadString('assets/sample_model.json');
+      if (mounted) {
+        setState(() => _activeModel = MmModel.fromJsonString(text));
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loadError = 'Could not load bundled sample model: $e');
+      }
+    }
+  }
+
+  void _useInBot(MmModel model, String name) {
+    setState(() {
+      _activeModel = model;
+      _activeModelName = name;
+      _index = 1;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      TrainPage(onUseInBot: _useInBot),
+      BotPage(
+        model: _activeModel,
+        modelName: _activeModelName,
+        loadError: _loadError,
+        onImportModel: (model, name) => setState(() {
+          _activeModel = model;
+          _activeModelName = name;
+        }),
+      ),
+    ];
+    final wide = MediaQuery.sizeOf(context).width >= 720;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Mm AI Train Engine')),
+      body: wide
+          ? Row(
+              children: [
+                NavigationRail(
+                  selectedIndex: _index,
+                  onDestinationSelected: (i) => setState(() => _index = i),
+                  labelType: NavigationRailLabelType.all,
+                  destinations: const [
+                    NavigationRailDestination(
+                        icon: Icon(Icons.school), label: Text('Train')),
+                    NavigationRailDestination(
+                        icon: Icon(Icons.chat_bubble), label: Text('Bot')),
+                  ],
+                ),
+                const VerticalDivider(width: 1),
+                Expanded(child: IndexedStack(index: _index, children: pages)),
+              ],
+            )
+          : IndexedStack(index: _index, children: pages),
+      bottomNavigationBar: wide
+          ? null
+          : NavigationBar(
+              selectedIndex: _index,
+              onDestinationSelected: (i) => setState(() => _index = i),
+              destinations: const [
+                NavigationDestination(
+                    icon: Icon(Icons.school), label: 'Train'),
+                NavigationDestination(
+                    icon: Icon(Icons.chat_bubble), label: 'Bot'),
+              ],
+            ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- Train page
+
+class TrainPage extends StatefulWidget {
+  const TrainPage({super.key, required this.onUseInBot});
+  final void Function(MmModel model, String name) onUseInBot;
+
+  @override
+  State<TrainPage> createState() => _TrainPageState();
+}
+
+class _TrainPageState extends State<TrainPage> {
+  final _csvController = TextEditingController();
+  final _classesController = TextEditingController();
+  final _outputNameController = TextEditingController();
+  final _hiddenController = TextEditingController(text: '16');
+  final _epochsController = TextEditingController(text: '60');
+  final _lrController = TextEditingController(text: '0.01');
+  final _modelNameController = TextEditingController(text: 'My model');
+
+  CsvTable? _table;
+  String? _parseError;
+  String? _labelColumn;
+  bool _classification = true;
+  bool _training = false;
+  bool _stopRequested = false;
+  final List<EpochResult> _history = [];
+  MmModel? _trainedModel;
+  String? _trainError;
+
+  @override
+  void dispose() {
+    for (final c in [
+      _csvController,
+      _classesController,
+      _outputNameController,
+      _hiddenController,
+      _epochsController,
+      _lrController,
+      _modelNameController,
+    ]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _parse() {
+    try {
+      final table = parseCsv(_csvController.text);
+      setState(() {
+        _table = table;
+        _parseError = null;
+        if (_labelColumn == null || !table.header.contains(_labelColumn)) {
+          _labelColumn = table.header.last;
+        }
+      });
+    } catch (e) {
+      setState(() {
+        _table = null;
+        _parseError = e.toString();
+      });
+    }
+  }
+
+  Future<void> _loadSample() async {
+    final text = await rootBundle.loadString('assets/sample.csv');
+    _csvController.text = text;
+    _classesController.text = 'alpha,beta,gamma';
+    _parse();
+  }
+
+  Future<void> _train() async {
+    final table = _table;
+    if (table == null || _labelColumn == null) return;
+    final hidden = _hiddenController.text
+        .split(',')
+        .map((s) => int.tryParse(s.trim()))
+        .whereType<int>()
+        .where((n) => n > 0)
+        .toList();
+    final epochs = int.tryParse(_epochsController.text) ?? 60;
+    final lr = double.tryParse(_lrController.text) ?? 0.01;
+    setState(() {
+      _training = true;
+      _stopRequested = false;
+      _history.clear();
+      _trainedModel = null;
+      _trainError = null;
+    });
+    try {
+      final trainer = Trainer.fromCsv(
+        table,
+        TrainConfig(
+          classification: _classification,
+          labelColumn: _labelColumn!,
+          customClasses: _classesController.text
+              .split(',')
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList(),
+          outputNames: _outputNameController.text
+              .split(',')
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList(),
+          hidden: hidden.isEmpty ? const [16] : hidden,
+          epochs: epochs,
+          learningRate: lr,
+        ),
+      );
+      EpochResult? last;
+      for (var epoch = 0; epoch < epochs; epoch++) {
+        if (_stopRequested) break;
+        last = trainer.trainEpoch();
+        if (mounted) {
+          setState(() => _history.add(last!));
+        }
+        await Future<void>.delayed(Duration.zero);
+      }
+      if (last != null && mounted) {
+        setState(() {
+          _trainedModel = trainer.toModel(
+              finalLoss: last!.loss, finalAccuracy: last.accuracy);
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => _trainError = e.toString());
+    } finally {
+      if (mounted) setState(() => _training = false);
+    }
+  }
+
+  Future<void> _exportJson() async {
+    final model = _trainedModel;
+    if (model == null) return;
+    final json = model.toJsonString();
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Export model JSON'),
+        content: SizedBox(
+          width: 560,
+          child: SingleChildScrollView(child: SelectableText(json)),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: json));
+              if (context.mounted) Navigator.pop(context);
+            },
+            child: const Text('Copy to clipboard'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final last = _history.isEmpty ? null : _history.last;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text('Train a model',
+            style: Theme.of(context).textTheme.headlineSmall),
+        const Text('CSV data ထည့်ပြီး model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
+            'Trains on-device — no network, no API key.'),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _loadSample,
+              icon: const Icon(Icons.dataset),
+              label: const Text('Load sample CSV'),
+            ),
+            const SizedBox(width: 8),
+            if (_table != null)
+              Text(
+                  '${_table!.rows.length} rows × ${_table!.header.length} columns'),
+          ],
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _csvController,
+          maxLines: 8,
+          decoration: const InputDecoration(
+            labelText: 'CSV data (header row + rows)',
+            hintText: 'x1,x2,label\n-2,-2,alpha\n2,-1,beta',
+            border: OutlineInputBorder(),
+          ),
+          onChanged: (_) => _parse(),
+        ),
+        if (_parseError != null && _csvController.text.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(_parseError!,
+                style:
+                    TextStyle(color: Theme.of(context).colorScheme.error)),
+          ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            if (_table != null)
+              DropdownButton<String>(
+                value: _labelColumn,
+                hint: const Text('Label column'),
+                items: _table!.header
+                    .map((h) => DropdownMenuItem(value: h, child: Text(h)))
+                    .toList(),
+                onChanged: (v) => setState(() => _labelColumn = v),
+              ),
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: true, label: Text('Classification')),
+                ButtonSegment(value: false, label: Text('Regression')),
+              ],
+              selected: {_classification},
+              onSelectionChanged: (s) =>
+                  setState(() => _classification = s.first),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_classification)
+          TextField(
+            controller: _classesController,
+            decoration: const InputDecoration(
+              labelText: 'Custom class names (optional, comma-separated)',
+              hintText: 'cat,dog,bird',
+              border: OutlineInputBorder(),
+            ),
+          )
+        else
+          TextField(
+            controller: _outputNameController,
+            decoration: const InputDecoration(
+              labelText: 'Output name',
+              hintText: 'price',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            _numberField(_hiddenController, 'Hidden units (e.g. 16,8)'),
+            _numberField(_epochsController, 'Epochs'),
+            _numberField(_lrController, 'Learning rate'),
+            _numberField(_modelNameController, 'Model name'),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: _table == null || _training ? null : _train,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(_training ? 'Training…' : 'Train'),
+            ),
+            const SizedBox(width: 8),
+            if (_training)
+              OutlinedButton.icon(
+                onPressed: () => setState(() => _stopRequested = true),
+                icon: const Icon(Icons.stop),
+                label: const Text('Stop'),
+              ),
+          ],
+        ),
+        if (_trainError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(_trainError!,
+                style:
+                    TextStyle(color: Theme.of(context).colorScheme.error)),
+          ),
+        if (_history.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text(
+            'Epoch ${last!.epoch}: loss ${last.loss.toStringAsFixed(6)}'
+            '${last.accuracy != null ? '  accuracy ${(last.accuracy! * 100).toStringAsFixed(1)}%' : ''}',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 80,
+            child: CustomPaint(
+              painter: _LossPainter(
+                _history.map((e) => e.loss).toList(),
+                Theme.of(context).colorScheme.primary,
+              ),
+              size: Size.infinite,
+            ),
+          ),
+        ],
+        if (_trainedModel != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Trained: ${_modelNameController.text}',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  Text(
+                      '${_trainedModel!.taskName} · ${_trainedModel!.outputSpec} · '
+                      '${_trainedModel!.paramCount} parameters · '
+                      'final loss ${_trainedModel!.finalLoss.toStringAsFixed(6)}'
+                      '${_trainedModel!.finalAccuracy != null ? ' · accuracy ${(_trainedModel!.finalAccuracy! * 100).toStringAsFixed(1)}%' : ''}'),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: () => widget.onUseInBot(
+                            _trainedModel!, _modelNameController.text),
+                        icon: const Icon(Icons.chat_bubble),
+                        label: const Text('Use in Bot'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _exportJson,
+                        icon: const Icon(Icons.download),
+                        label: const Text('Export model JSON'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _numberField(TextEditingController controller, String label) {
+    return SizedBox(
+      width: 180,
+      child: TextField(
+        controller: controller,
+        decoration: InputDecoration(
+            labelText: label, border: const OutlineInputBorder()),
+      ),
+    );
+  }
+}
+
+class _LossPainter extends CustomPainter {
+  _LossPainter(this.losses, this.color);
+  final List<double> losses;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (losses.length < 2) return;
+    final maxLoss = losses.reduce(math.max);
+    final minLoss = losses.reduce(math.min);
+    final range = math.max(maxLoss - minLoss, 1e-12);
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+    final path = Path();
+    for (var i = 0; i < losses.length; i++) {
+      final x = size.width * i / (losses.length - 1);
+      final y =
+          size.height - (losses[i] - minLoss) / range * (size.height - 8) - 4;
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_LossPainter old) => old.losses.length != losses.length;
+}
+
+// ------------------------------------------------------------------ Bot page
+
+class _Message {
+  _Message(this.text, {required this.fromBot, this.probabilities});
+  final String text;
+  final bool fromBot;
+  final List<(String, double)>? probabilities;
+}
+
+class BotPage extends StatefulWidget {
+  const BotPage({
+    super.key,
+    required this.model,
+    required this.modelName,
+    required this.loadError,
+    required this.onImportModel,
+  });
+  final MmModel? model;
+  final String modelName;
+  final String? loadError;
+  final void Function(MmModel model, String name) onImportModel;
+
+  @override
+  State<BotPage> createState() => _BotPageState();
+}
+
+class _BotPageState extends State<BotPage> {
+  final _inputController = TextEditingController();
+  final _scrollController = ScrollController();
+  final List<_Message> _messages = [];
+  final List<double> _answers = [];
+  MmModel? _greetedModel;
+
+  @override
+  void initState() {
+    super.initState();
+    _maybeGreet();
+  }
+
+  @override
+  void didUpdateWidget(BotPage old) {
+    super.didUpdateWidget(old);
+    if (!identical(widget.model, _greetedModel)) {
+      _messages.clear();
+      _answers.clear();
+      _maybeGreet();
+    }
+  }
+
+  void _maybeGreet() {
+    final model = widget.model;
+    if (model == null) return;
+    _greetedModel = model;
+    _messages.add(_Message(
+      'မင်္ဂလာပါ! Hello, I am the ${widget.modelName} bot.\n'
+      'Task: ${model.taskName} · ${model.outputSpec}\n'
+      'I will ask for each feature. You can also type all values comma-separated.',
+      fromBot: true,
+    ));
+    _askNext();
+  }
+
+  void _askNext() {
+    final model = widget.model!;
+    if (_answers.length < model.featureNames.length) {
+      _messages.add(
+          _Message('${model.featureNames[_answers.length]} = ?', fromBot: true));
+    }
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollController.animateTo(
+          _scrollController.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void _send() {
+    final model = widget.model;
+    final text = _inputController.text.trim();
+    if (model == null || text.isEmpty) return;
+    _inputController.clear();
+    setState(() {
+      _messages.add(_Message(text, fromBot: false));
+      if (_answers.isEmpty && text.contains(',')) {
+        final parts =
+            text.split(',').map((s) => double.tryParse(s.trim())).toList();
+        if (parts.length == model.featureNames.length &&
+            parts.every((v) => v != null && v.isFinite)) {
+          _answers.addAll(parts.whereType<double>());
+        } else {
+          _messages.add(_Message(
+              'Please enter ${model.featureNames.length} numbers (${model.featureNames.join(', ')}).',
+              fromBot: true));
+          _askNext();
+          _scrollToBottom();
+          return;
+        }
+      } else {
+        final value = double.tryParse(text);
+        if (value == null || !value.isFinite) {
+          _messages.add(_Message(
+              'Please enter a number for ${model.featureNames[_answers.length]}.',
+              fromBot: true));
+          _askNext();
+          _scrollToBottom();
+          return;
+        }
+        _answers.add(value);
+      }
+      if (_answers.length < model.featureNames.length) {
+        _askNext();
+      } else {
+        _replyPrediction(model);
+        _answers.clear();
+        _messages.add(_Message(
+            'Next round — ${model.featureNames.first} = ?',
+            fromBot: true));
+      }
+      _scrollToBottom();
+    });
+  }
+
+  void _replyPrediction(MmModel model) {
+    if (model.classification) {
+      final probs = model.probabilities(_answers);
+      final best = model.predictedClass(_answers);
+      _messages.add(_Message(
+        'Prediction: ${model.classNames[best]}',
+        fromBot: true,
+        probabilities: [
+          for (var i = 0; i < probs.length; i++)
+            (model.classNames[i], probs[i])
+        ],
+      ));
+    } else {
+      final outputs = model.predict(_answers);
+      final text = [
+        for (var i = 0; i < outputs.length; i++)
+          '${model.outputNames[i]} = ${outputs[i].toStringAsFixed(4)}'
+      ].join(', ');
+      _messages.add(_Message('Prediction: $text', fromBot: true));
+    }
+  }
+
+  void _restart() {
+    setState(() {
+      _messages.clear();
+      _answers.clear();
+      _greetedModel = null;
+      _maybeGreet();
+    });
+  }
+
+  Future<void> _importJson() async {
+    final controller = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Import model JSON'),
+        content: SizedBox(
+          width: 560,
+          child: TextField(
+            controller: controller,
+            maxLines: 10,
+            decoration: const InputDecoration(
+              hintText: 'Paste exported model JSON here',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Import')),
+        ],
+      ),
+    );
+    if (result == null || result.trim().isEmpty) return;
+    try {
+      final model = MmModel.fromJsonString(result);
+      widget.onImportModel(model, 'Imported model');
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Import failed: $e')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final model = widget.model;
+    return Column(
+      children: [
+        ListTile(
+          leading: const Icon(Icons.smart_toy),
+          title: Text(widget.modelName),
+          subtitle: Text(model == null
+              ? (widget.loadError ?? 'Loading model…')
+              : '${model.taskName} · ${model.outputSpec} · features: ${model.featureNames.join(', ')}'),
+          trailing: Wrap(
+            spacing: 4,
+            children: [
+              IconButton(
+                tooltip: 'Import model JSON',
+                icon: const Icon(Icons.upload_file),
+                onPressed: _importJson,
+              ),
+              IconButton(
+                tooltip: 'Restart chat',
+                icon: const Icon(Icons.refresh),
+                onPressed: model == null ? null : _restart,
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: model == null
+              ? Center(
+                  child: Text(widget.loadError ?? 'Loading bundled model…'))
+              : ListView.builder(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.all(12),
+                  itemCount: _messages.length,
+                  itemBuilder: (context, i) => _bubble(context, _messages[i]),
+                ),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _inputController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    hintText: 'Type a number…',
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => _send(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: model == null ? null : _send,
+                icon: const Icon(Icons.send),
+                label: const Text('Send'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _bubble(BuildContext context, _Message message) {
+    final scheme = Theme.of(context).colorScheme;
+    final alignment =
+        message.fromBot ? Alignment.centerLeft : Alignment.centerRight;
+    final color = message.fromBot
+        ? scheme.surfaceContainerHighest
+        : scheme.primaryContainer;
+    return Align(
+      alignment: alignment,
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.all(12),
+        constraints: const BoxConstraints(maxWidth: 520),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(message.text),
+            if (message.probabilities != null) ...[
+              const SizedBox(height: 8),
+              for (final (name, prob) in message.probabilities!)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(width: 80, child: Text(name)),
+                      SizedBox(
+                        width: 140,
+                        child: LinearProgressIndicator(value: prob),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(prob.toStringAsFixed(4)),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

@@ -1,20 +1,25 @@
 //! `mm-ai-train` — CLI tool for the from-scratch Rust training engine.
 //!
-//! Subcommands: `train`, `predict`, `inspect`, `demo`.
-//! (Placeholder name — rename the binary file to rename the tool.)
+//! Subcommands: `train`, `predict`, `inspect`, `export`, `bot`, `demo`
+//! for tabular MLP models, plus `train-text`, `generate`, `chat` for the
+//! tiny GPT text model.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use mm_ai_train_engine::checkpoint::{load_model_any, save_model_any, ModelFile};
+use mm_ai_train_engine::checkpoint::{
+    load_any_model, save_model_any, save_text_model_any, AnyModelFile, ModelFile, TextModelFile,
+};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
+use mm_ai_train_engine::gpt::{Gpt, GptConfig};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::rng::Rng;
+use mm_ai_train_engine::tokenizer::{Tokenizer, EOS_ID};
 use mm_ai_train_engine::train::{accuracy, train_epoch_classification, train_epoch_regression};
 
 const MAIN_HELP: &str = "\
@@ -26,6 +31,9 @@ USAGE:
 
 COMMANDS:
     train     Train a model from a CSV/JSONL file   (model train လုပ်ရန်)
+    train-text Train a tiny GPT on text/Q&A data    (text model train လုပ်ရန်)
+    generate  Generate text from a text model       (text ဆက်ရေးရန်)
+    chat      Chat with a Q&A text model            (chat bot အနေနဲ့ စမ်းရန်)
     predict   Predict with a trained model          (ခန့်မှန်းရန်)
     inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
     export    Convert model file bin <-> json       (model file export လုပ်ရန်)
@@ -135,6 +143,73 @@ EXAMPLE:
     mm-ai-train bot --model my-model.json
 ";
 
+const TRAIN_TEXT_HELP: &str = "\
+mm-ai-train train-text — train a tiny GPT language model on text
+Text / Q&A data နဲ့ tiny GPT model train ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train train-text --data <file.txt|file.jsonl> --out <model.bin> [options]
+
+DATA:
+    .txt    raw text (English, Myanmar, any UTF-8)
+    .jsonl  one record per line: {\"text\": \"...\"} or
+            {\"question\": \"...\", \"answer\": \"...\"} (Q&A template, for chat)
+
+OPTIONS:
+    --data <path>     Training file (.txt or .jsonl) [required]
+    --out <path>      Model file to write [default: text-model.bin]
+                      .json extension writes human-readable JSON
+    --epochs <n>      Training epochs [default: 30]
+    --layers <n>      Transformer blocks [default: 2]
+    --heads <n>       Attention heads [default: 4]
+    --d-model <n>     Model width (must divide by heads) [default: 64]
+    --context <n>     Context length in tokens [default: 64]
+    --vocab <n>       Byte-BPE vocabulary size [default: 512]
+    --lr <rate>       Learning rate [default: 0.003]
+    --seed <n>        Random seed [default: 42]
+
+EXAMPLE:
+    mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
+    mm-ai-train chat --model qa-model.bin
+";
+
+const GENERATE_HELP: &str = "\
+mm-ai-train generate — generate text from a trained text model
+Train ပြီးသား text model ကနေ text ဆက်ရေးပေးပါတယ်။
+
+USAGE:
+    mm-ai-train generate --model <model.bin> --prompt \"...\" [options]
+
+OPTIONS:
+    --model <path>       Text model from train-text [required]
+    --prompt <text>      Starting text [required]
+    --tokens <n>         Max new tokens [default: 80]
+    --temperature <t>    0 = greedy, higher = more random [default: 0.8]
+    --top-k <n>          Sample from top-k tokens, 0 = off [default: 40]
+    --seed <n>           Random seed [default: 42]
+
+EXAMPLE:
+    mm-ai-train generate --model text-model.bin --prompt \"The engine\"
+";
+
+const CHAT_HELP: &str = "\
+mm-ai-train chat — chat with a Q&A text model
+Q&A data နဲ့ train ထားတဲ့ model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။
+
+USAGE:
+    mm-ai-train chat --model <model.bin> [options]
+
+Type a question, the model answers. Type quit / exit (or EOF) to leave.
+Works best with a model trained on {\"question\": .., \"answer\": ..} JSONL.
+
+OPTIONS:
+    --model <path>       Text model from train-text [required]
+    --tokens <n>         Max answer tokens [default: 80]
+    --temperature <t>    0 = greedy, higher = more random [default: 0.7]
+    --top-k <n>          Sample from top-k tokens, 0 = off [default: 40]
+    --seed <n>           Random seed [default: 42]
+";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -162,6 +237,18 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{TRAIN_HELP}");
             Ok(())
         }
+        "train-text" if wants_help => {
+            print!("{TRAIN_TEXT_HELP}");
+            Ok(())
+        }
+        "generate" if wants_help => {
+            print!("{GENERATE_HELP}");
+            Ok(())
+        }
+        "chat" if wants_help => {
+            print!("{CHAT_HELP}");
+            Ok(())
+        }
         "predict" if wants_help => {
             print!("{PREDICT_HELP}");
             Ok(())
@@ -183,6 +270,9 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             Ok(())
         }
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
+        "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
+        "generate" => cmd_generate(rest).map_err(|e| e.to_string()),
+        "chat" => cmd_chat(rest).map_err(|e| e.to_string()),
         "predict" => cmd_predict(rest).map_err(|e| e.to_string()),
         "inspect" => cmd_inspect(rest).map_err(|e| e.to_string()),
         "export" => cmd_export(rest).map_err(|e| e.to_string()),
@@ -637,7 +727,7 @@ fn cmd_predict(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["model", "input", "data", "format", "predict-out"])
         .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
-    let model_file = load_model_any(model_path)?;
+    let model_file = load_mlp_model(model_path)?;
     let model = model_file.to_mlp()?;
 
     let rows: Vec<Vec<f32>> = if let Some(raw) = options.get("input") {
@@ -881,7 +971,29 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
 fn cmd_inspect(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["model"]).map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
-    let model = load_model_any(model_path)?;
+    let model = match load_any_model(model_path)? {
+        AnyModelFile::Mlp(model) => model,
+        AnyModelFile::Text(model) => {
+            println!("model file: {model_path}");
+            println!("task: text-generation (tiny GPT)");
+            println!(
+                "architecture: GPT layers={} heads={} d_model={} context={}",
+                model.config.n_layer,
+                model.config.n_head,
+                model.config.d_model,
+                model.config.context
+            );
+            println!(
+                "tokenizer: byte-level BPE, vocab={} ({} merges + 256 bytes + <eos>)",
+                model.config.vocab_size,
+                model.merges.len()
+            );
+            println!("parameters: {}", model.param_count());
+            println!("trained on: {} tokens", model.train_tokens);
+            println!("final train loss: {:.6}", model.final_loss);
+            return Ok(());
+        }
+    };
     println!("model file: {model_path}");
     println!(
         "task: {}",
@@ -930,12 +1042,22 @@ fn cmd_export(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["model", "out"]).map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let out_path = required(&options, "out").map_err(to_engine_error)?;
-    let model = load_model_any(model_path)?;
-    save_model_any(out_path, &model)?;
-    println!(
-        "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + architecture + features + normalization + output spec)",
-        model.param_count()
-    );
+    match load_any_model(model_path)? {
+        AnyModelFile::Mlp(model) => {
+            save_model_any(out_path, &model)?;
+            println!(
+                "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + architecture + features + normalization + output spec)",
+                model.param_count()
+            );
+        }
+        AnyModelFile::Text(model) => {
+            save_text_model_any(out_path, &model)?;
+            println!(
+                "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + GPT config + byte-BPE tokenizer)",
+                model.param_count()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -944,7 +1066,7 @@ fn cmd_export(args: &[String]) -> Result<()> {
 fn cmd_bot(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["model"]).map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
-    let model_file = load_model_any(model_path)?;
+    let model_file = load_mlp_model(model_path)?;
     let model = model_file.to_mlp()?;
 
     println!("Mm AI Train Engine bot");
@@ -1091,6 +1213,225 @@ fn cmd_demo() -> Result<()> {
     }
     println!("demo done: final loss {loss:.3e}");
     Ok(())
+}
+
+// -------------------------------------------------------------- train-text
+
+fn load_mlp_model(path: &str) -> Result<ModelFile> {
+    match load_any_model(path)? {
+        AnyModelFile::Mlp(model) => Ok(model),
+        AnyModelFile::Text(_) => Err(to_engine_error(format!(
+            "{path} is a text (tiny GPT) model; use `generate` or `chat`, not predict/bot"
+        ))),
+    }
+}
+
+fn load_text_model(path: &str) -> Result<(TextModelFile, Gpt, Tokenizer)> {
+    let model_file = match load_any_model(path)? {
+        AnyModelFile::Text(model) => model,
+        AnyModelFile::Mlp(_) => {
+            return Err(to_engine_error(format!(
+                "{path} is a tabular MLP model; use `predict` or `bot`, not generate/chat"
+            )))
+        }
+    };
+    let tokenizer = model_file.tokenizer()?;
+    let model = model_file.to_gpt()?;
+    Ok((model_file, model, tokenizer))
+}
+
+fn cmd_train_text(args: &[String]) -> Result<()> {
+    let options = parse_options(
+        args,
+        &[
+            "data", "out", "epochs", "layers", "heads", "d-model", "context", "vocab", "lr", "seed",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let out_path = options
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "text-model.bin".to_string());
+    let epochs: usize = parse_or(&options, "epochs", 30).map_err(to_engine_error)?;
+    let layers: usize = parse_or(&options, "layers", 2).map_err(to_engine_error)?;
+    let heads: usize = parse_or(&options, "heads", 4).map_err(to_engine_error)?;
+    let d_model: usize = parse_or(&options, "d-model", 64).map_err(to_engine_error)?;
+    let context: usize = parse_or(&options, "context", 64).map_err(to_engine_error)?;
+    let vocab: usize = parse_or(&options, "vocab", 512).map_err(to_engine_error)?;
+    let lr: f32 = parse_or(&options, "lr", 0.003).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    if epochs == 0 {
+        return Err(to_engine_error("--epochs must be at least 1".into()));
+    }
+
+    let extension = Path::new(&data_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Each document is encoded and terminated with <eos>.
+    let documents: Vec<String> = match extension.as_str() {
+        "txt" | "text" | "md" => {
+            let text = std::fs::read_to_string(&data_path)?;
+            if text.trim().is_empty() {
+                return Err(to_engine_error(format!("{data_path} is empty")));
+            }
+            vec![text]
+        }
+        "jsonl" | "ndjson" => formats::text_documents_from_jsonl(&data_path)?,
+        _ => {
+            return Err(to_engine_error(format!(
+                "unsupported data file {data_path:?}: use .txt or .jsonl \
+                 ({{\"text\": ..}} / {{\"question\": .., \"answer\": ..}})"
+            )))
+        }
+    };
+
+    let corpus = documents.join("\n");
+    let tokenizer = Tokenizer::train(&corpus, vocab)?;
+    // One sequence per document, each terminated with <eos>, so Q&A
+    // models learn to answer the question rather than memorize order.
+    let sequences: Vec<Vec<usize>> = documents
+        .iter()
+        .map(|document| {
+            let mut seq = tokenizer.encode(document);
+            seq.push(EOS_ID);
+            seq
+        })
+        .collect();
+    let token_count: usize = sequences.iter().map(|seq| seq.len()).sum();
+    if token_count < 2 {
+        return Err(to_engine_error("not enough text to train on".into()));
+    }
+
+    let config = GptConfig {
+        vocab_size: tokenizer.vocab_size(),
+        context,
+        d_model,
+        n_layer: layers,
+        n_head: heads,
+    };
+    let mut model = Gpt::new(config, &mut Rng::new(seed))?;
+    println!(
+        "data: {data_path} ({} document(s), {} characters)",
+        documents.len(),
+        corpus.chars().count()
+    );
+    println!(
+        "tokenizer: byte-level BPE, vocab {} ({} merges)",
+        tokenizer.vocab_size(),
+        tokenizer.merges().len()
+    );
+    println!("tokens: {token_count}");
+    println!("model: tiny GPT layers={layers} heads={heads} d_model={d_model} context={context}");
+    println!("parameters: {}", model.param_count());
+
+    let print_every = (epochs / 10).max(1);
+    let final_loss = model.train_on_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
+        if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
+            println!("epoch {epoch}/{epochs}  loss {loss:.6}");
+        }
+    })?;
+    println!("final train loss: {final_loss:.6}");
+
+    let model_file = TextModelFile {
+        config,
+        merges: tokenizer.merges().to_vec(),
+        final_loss,
+        train_tokens: token_count,
+        params: model.params().to_vec(),
+    };
+    save_text_model_any(&out_path, &model_file)?;
+    println!("saved model to {out_path}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- generate
+
+fn cmd_generate(args: &[String]) -> Result<()> {
+    let options = parse_options(
+        args,
+        &["model", "prompt", "tokens", "temperature", "top-k", "seed"],
+    )
+    .map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let prompt = required(&options, "prompt")
+        .map_err(to_engine_error)?
+        .to_string();
+    let max_tokens: usize = parse_or(&options, "tokens", 80).map_err(to_engine_error)?;
+    let temperature: f32 = parse_or(&options, "temperature", 0.8).map_err(to_engine_error)?;
+    let top_k: usize = parse_or(&options, "top-k", 40).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+
+    let (_file, model, tokenizer) = load_text_model(model_path)?;
+    let prompt_tokens = tokenizer.encode(&prompt);
+    if prompt_tokens.is_empty() {
+        return Err(to_engine_error("--prompt must be non-empty".into()));
+    }
+    let generated = model.generate(
+        &prompt_tokens,
+        max_tokens,
+        temperature,
+        top_k,
+        &mut Rng::new(seed),
+    )?;
+    let continuation = tokenizer.decode(&generated)?;
+    println!("{prompt}{continuation}");
+    Ok(())
+}
+
+// -------------------------------------------------------------------- chat
+
+fn cmd_chat(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "tokens", "temperature", "top-k", "seed"])
+        .map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let max_tokens: usize = parse_or(&options, "tokens", 80).map_err(to_engine_error)?;
+    let temperature: f32 = parse_or(&options, "temperature", 0.7).map_err(to_engine_error)?;
+    let top_k: usize = parse_or(&options, "top-k", 40).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+
+    let (_file, model, tokenizer) = load_text_model(model_path)?;
+    println!("Mm AI Train Engine chat");
+    println!("မင်္ဂလာပါ! မေးခွန်းမေးပါ၊ model က ဖြေပေးပါမယ်။");
+    println!("model: {model_path}");
+    println!("Type a question and press Enter. Type quit to exit.");
+
+    let mut rng = Rng::new(seed);
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        print!("you: ");
+        std::io::stdout().flush().ok();
+        let Some(line) = lines.next() else {
+            println!("\nbye!");
+            return Ok(());
+        };
+        let line = line?;
+        let question = line.trim();
+        if question.eq_ignore_ascii_case("quit") || question.eq_ignore_ascii_case("exit") {
+            println!("bye!");
+            return Ok(());
+        }
+        if question.is_empty() {
+            continue;
+        }
+        let prompt = formats::qa_prompt(question);
+        let prompt_tokens = tokenizer.encode(&prompt);
+        let generated = model.generate(&prompt_tokens, max_tokens, temperature, top_k, &mut rng)?;
+        let answer = tokenizer.decode(&generated)?;
+        // Cut anything after a hallucinated next question.
+        let answer = answer
+            .split("\nQuestion:")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        println!("bot: {answer}");
+    }
 }
 
 fn to_engine_error(message: String) -> mm_ai_train_engine::error::Error {

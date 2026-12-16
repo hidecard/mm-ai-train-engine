@@ -238,3 +238,107 @@ fn cli_help_and_demo() {
     assert!(out.contains("expected 0 OK"), "{out}");
     assert!(out.contains("expected 1 OK"), "{out}");
 }
+
+#[test]
+fn cli_train_text_chat_generate_export_round_trip() {
+    let dir = temp_dir("text");
+    let qa_path = dir.join("qa.jsonl");
+    let qa = "\
+{\"question\": \"What is the capital of Myanmar?\", \"answer\": \"Naypyidaw.\"}
+{\"question\": \"Hello\", \"answer\": \"Hello! How are you?\"}
+{\"question\": \"What is the capital of Myanmar?\", \"answer\": \"Naypyidaw.\"}
+{\"question\": \"Hello\", \"answer\": \"Hello! How are you?\"}
+{\"question\": \"မင်္ဂလာပါ\", \"answer\": \"မင်္ဂလာပါ။\"}
+{\"question\": \"မင်္ဂလာပါ\", \"answer\": \"မင်္ဂလာပါ။\"}
+";
+    std::fs::write(&qa_path, qa).unwrap();
+    let model_bin = dir.join("qa-model.bin");
+    let model_json = dir.join("qa-model.json");
+
+    let (ok, out) = run(&[
+        "train-text",
+        "--data",
+        qa_path.to_str().unwrap(),
+        "--epochs",
+        "60",
+        "--d-model",
+        "32",
+        "--context",
+        "40",
+        "--vocab",
+        "384",
+        "--lr",
+        "0.005",
+        "--out",
+        model_bin.to_str().unwrap(),
+    ]);
+    assert!(ok, "train-text failed: {out}");
+    assert!(out.contains("tiny GPT"), "{out}");
+    assert!(out.contains("final train loss"), "{out}");
+    assert!(model_bin.exists());
+
+    let (ok, out) = run(&["inspect", "--model", model_bin.to_str().unwrap()]);
+    assert!(ok, "inspect failed: {out}");
+    assert!(out.contains("task: text-generation (tiny GPT)"), "{out}");
+    assert!(out.contains("byte-level BPE"), "{out}");
+
+    let (ok, out) = run_with_stdin(
+        &[
+            "chat",
+            "--model",
+            model_bin.to_str().unwrap(),
+            "--temperature",
+            "0",
+        ],
+        "What is the capital of Myanmar?\nquit\n",
+    );
+    assert!(ok, "chat failed: {out}");
+    assert!(out.contains("Naypyidaw"), "chat answer: {out}");
+
+    // Export to JSON; chat from JSON gives the same answer.
+    let (ok, out) = run(&[
+        "export",
+        "--model",
+        model_bin.to_str().unwrap(),
+        "--out",
+        model_json.to_str().unwrap(),
+    ]);
+    assert!(ok, "export failed: {out}");
+    let (ok, out) = run_with_stdin(
+        &[
+            "chat",
+            "--model",
+            model_json.to_str().unwrap(),
+            "--temperature",
+            "0",
+        ],
+        "What is the capital of Myanmar?\nquit\n",
+    );
+    assert!(ok, "chat json failed: {out}");
+    assert!(out.contains("Naypyidaw"), "chat json answer: {out}");
+
+    // generate continues a prompt; predict on a text model is a clear error.
+    let (ok, out) = run(&[
+        "generate",
+        "--model",
+        model_bin.to_str().unwrap(),
+        "--prompt",
+        "Question: Hello\nAnswer:",
+        "--temperature",
+        "0",
+        "--tokens",
+        "20",
+    ]);
+    assert!(ok, "generate failed: {out}");
+    assert!(out.contains("Hello"), "generate output: {out}");
+
+    let (ok, out) = run(&[
+        "predict",
+        "--model",
+        model_bin.to_str().unwrap(),
+        "--input",
+        "1,2",
+    ]);
+    assert!(!ok, "predict on text model should fail: {out}");
+    assert!(out.contains("generate"), "{out}");
+}

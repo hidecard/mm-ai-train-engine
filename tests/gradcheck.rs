@@ -188,3 +188,169 @@ fn gradcheck_full_mlp_layer() {
         tape.softmax_cross_entropy(logits, &[0, 2, 1])
     });
 }
+
+#[test]
+fn gradcheck_embedding_scatter_add() {
+    // Repeated indices must accumulate gradient into the same table row.
+    let table = (
+        vec![
+            0.5, -1.0, 0.3, //
+            1.5, 0.2, -0.7, //
+            -0.4, 0.9, 1.1, //
+            0.0, -0.5, 2.0,
+        ],
+        vec![4, 3],
+    );
+    check("embedding", &[table], &|tape, ids| {
+        let rows = tape.embedding(ids[0], &[2, 0, 2, 3, 2])?; // [5, 3]
+        let w = tape.leaf(
+            vec![
+                1.0, -2.0, 0.5, 0.3, 1.5, -1.0, 2.0, 0.0, -0.5, 1.0, 0.7, -1.3, 0.2, 0.9, -0.4,
+            ],
+            vec![5, 3],
+        )?;
+        let weighted = tape.mul(rows, w)?;
+        tape.sum(weighted)
+    });
+}
+
+#[test]
+fn gradcheck_layer_norm() {
+    let x = (
+        vec![
+            1.0, -2.0, 0.5, 3.0, //
+            -1.0, 2.0, 0.0, 1.5, //
+            2.5, -3.0, 1.0, -0.5,
+        ],
+        vec![3, 4],
+    );
+    let weight = (vec![1.2, 0.7, -0.5, 1.0], vec![4]);
+    let bias = (vec![0.1, -0.3, 0.2, 0.0], vec![4]);
+    check("layer-norm", &[x, weight, bias], &|tape, ids| {
+        let y = tape.layer_norm(ids[0], ids[1], ids[2], 1e-5)?;
+        let w = tape.leaf(
+            vec![
+                1.0, 0.5, -1.0, 2.0, -0.5, 1.5, 0.0, 1.0, 2.0, -1.0, 0.5, -2.0,
+            ],
+            vec![3, 4],
+        )?;
+        let weighted = tape.mul(y, w)?;
+        tape.mean(weighted)
+    });
+}
+
+#[test]
+fn gradcheck_softmax_rows() {
+    let x = (
+        vec![
+            1.0, -0.5, 2.0, 0.3, //
+            -1.0, 0.5, 0.0, 1.5, //
+            2.5, -2.0, 1.0, -0.7,
+        ],
+        vec![3, 4],
+    );
+    check("softmax-rows", &[x], &|tape, ids| {
+        let p = tape.softmax_rows(ids[0])?;
+        let w = tape.leaf(
+            vec![
+                0.5, -1.0, 2.0, 0.3, 1.5, -0.5, 0.0, 1.0, -2.0, 0.7, 1.1, -0.3,
+            ],
+            vec![3, 4],
+        )?;
+        let weighted = tape.mul(p, w)?;
+        tape.sum(weighted)
+    });
+}
+
+#[test]
+fn gradcheck_gelu() {
+    let x = (vec![-2.0, -0.5, 0.3, 1.0, 2.5, -1.2], vec![2, 3]);
+    check("gelu", &[x], &|tape, ids| {
+        let g = tape.gelu(ids[0])?;
+        let w = tape.leaf(vec![1.0, -2.0, 0.5, 3.0, -1.0, 2.0], vec![2, 3])?;
+        let weighted = tape.mul(g, w)?;
+        tape.sum(weighted)
+    });
+}
+
+#[test]
+fn gradcheck_slice_and_concat_cols() {
+    let x = (
+        vec![
+            0.5, -1.0, 2.0, 0.3, //
+            1.5, -0.7, -0.4, 0.9, //
+            -1.2, 0.6, 1.1, -2.0,
+        ],
+        vec![3, 4],
+    );
+    check("slice-concat", &[x], &|tape, ids| {
+        let left = tape.slice_cols(ids[0], 0, 2)?;
+        let right = tape.slice_cols(ids[0], 2, 4)?;
+        // Swap halves and weight: grads must route back to the right columns.
+        let swapped = tape.concat_cols(right, left)?;
+        let w = tape.leaf(
+            vec![
+                1.0, -2.0, 0.5, 3.0, -1.0, 0.7, 2.0, -0.5, 0.3, 1.5, -1.1, 0.9,
+            ],
+            vec![3, 4],
+        )?;
+        let weighted = tape.mul(swapped, w)?;
+        tape.sum(weighted)
+    });
+}
+
+#[test]
+fn gradcheck_causal_attention() {
+    // One attention head exactly as gpt.rs builds it:
+    // softmax_rows(Q K^T / sqrt(d) + causal_mask) V, grads wrt Q, K, V.
+    let q = (
+        vec![
+            0.5, -1.0, 0.3, //
+            1.5, 0.2, -0.7, //
+            -0.4, 0.9, 1.1, //
+            0.0, -0.5, 2.0,
+        ],
+        vec![4, 3],
+    );
+    let k = (
+        vec![
+            -0.3, 1.2, 0.8, //
+            0.6, -1.5, 0.1, //
+            2.0, 0.4, -0.9, //
+            -1.1, 0.3, 1.7,
+        ],
+        vec![4, 3],
+    );
+    let v = (
+        vec![
+            1.0, 0.5, -2.0, //
+            -0.6, 1.8, 0.4, //
+            0.9, -1.3, 0.2, //
+            1.4, 0.0, -0.8,
+        ],
+        vec![4, 3],
+    );
+    check("causal-attention", &[q, k, v], &|tape, ids| {
+        let k_t = tape.transpose(ids[1])?;
+        let scores = tape.matmul(ids[0], k_t)?;
+        let scores = tape.scale(scores, 1.0 / 3.0f32.sqrt())?;
+        let mut mask = vec![0.0f32; 16];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                mask[i * 4 + j] = -1e9;
+            }
+        }
+        let mask_id = tape.leaf(mask, vec![4, 4])?;
+        let scores = tape.add(scores, mask_id)?;
+        let weights = tape.softmax_rows(scores)?;
+        let out = tape.matmul(weights, ids[2])?;
+        let w = tape.leaf(
+            vec![
+                1.0, -2.0, 0.5, 0.3, 1.5, -1.0, 2.0, 0.0, -0.5, 1.0, 0.7, -1.3,
+            ],
+            vec![4, 3],
+        )?;
+        let weighted = tape.mul(out, w)?;
+        tape.sum(weighted)
+    });
+}

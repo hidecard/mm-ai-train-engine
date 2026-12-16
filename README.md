@@ -1,6 +1,6 @@
 # Mm AI Train Engine
 
-Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL with custom output — no framework, no API key. Tensor + autodiff + MLP + AdamW, cross-platform.
+Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL/text with custom output — no framework, no API key. Tensor + autodiff + MLP + tiny GPT (Transformer) + AdamW, cross-platform.
 
 **Std only, zero external crates** for the engine and CLI: tensor core,
 reverse-mode autodiff (backpropagation), layers, losses, optimizers,
@@ -23,9 +23,13 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။
 - **Cross-platform** — Windows / macOS / Linux မှာ CLI run လို့ရပြီး၊ app က
   Android / Windows / macOS / Linux ရပါတယ်။
+- **Text / Q&A training (v0.2)** — `train-text` နဲ့ .txt (မြန်မာ+English) သို့မဟုတ်
+  `{"question": .., "answer": ..}` JSONL ကနေ tiny GPT train ပြီး `chat` /
+  `generate` နဲ့ စမ်းလို့ရပါတယ်။ Byte-level BPE tokenizer ကိုယ်တိုင်ရေးထားတာမို့
+  မြန်မာစာ အပါအဝင် UTF-8 အကုန် ရပါတယ်။ Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
 - SQL ဆိုရင် feature/label column တွေကို SELECT လုပ်ပြီး CSV/JSONL export
-  ထုတ်ပြီးမှ train ရပါမယ်။ PDF/text ကနေ သင်ဖို့က tokenizer + Transformer
-  အဆင့် လိုပါသေးတယ် — roadmap မှာ ရှိပါတယ်၊ အတု မလုပ်ထားပါဘူး။
+  ထုတ်ပြီးမှ train ရပါမယ်။ PDF ဆိုရင် text extract လုပ်ပြီး JSONL ပြောင်းပြီးမှ
+  `train-text` နဲ့ train ရပါမယ်။
 
 ## CLI tool: `mm-ai-train`
 
@@ -94,6 +98,53 @@ mm-ai-train predict --model price-model.json --input "100,3"
 
 Other commands: `mm-ai-train demo` (XOR end-to-end),
 `mm-ai-train <command> --help` for every command.
+
+### Text training: tiny GPT (v0.2)
+
+Train a small decoder-only Transformer (causal multi-head attention,
+pre-LN, GELU MLP) on raw text or Q&A pairs, with a byte-level BPE
+tokenizer trained on your own data (any UTF-8 — English, Myanmar, emoji;
+no unknown tokens). The tokenizer is stored inside the model file.
+
+```sh
+# Q&A chat model from the bundled sample
+mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
+mm-ai-train chat --model qa-model.bin
+```
+
+```text
+data: examples/qa.jsonl (16 document(s), 1294 characters)
+tokenizer: byte-level BPE, vocab 487 (230 merges)
+tokens: 281
+model: tiny GPT layers=2 heads=4 d_model=64 context=64
+parameters: 167015
+epoch 1/60  loss 5.671952
+...
+epoch 60/60  loss 0.203082
+final train loss: 0.203082
+saved model to qa-model.bin
+
+you: What is the capital of Myanmar?
+bot: The capital of Myanmar is Naypyidaw.
+you: မြန်မာနိုင်ငံ၏ အကြီးဆုံးမြို့က ဘာလဲ?
+bot: မြန်မာနိုင်ငံ၏ အကြီးဆုံးမြို့သည် ရန်ကုန်မြို့ ဖြစ်သည်။
+```
+
+```sh
+# Raw-text model + generation
+mm-ai-train train-text --data examples/sample.txt --epochs 40 --out text-model.bin
+mm-ai-train generate --model text-model.bin --prompt "The engine" --temperature 0
+# The engine trains a model.
+# A model learns patterns from examples. A model predicts new answers. ...
+```
+
+Options: `--layers --heads --d-model --context --vocab --lr --seed`;
+generation: `--tokens --temperature --top-k --seed` (temperature 0 =
+greedy). `inspect` and `export` (bin ↔ JSON) work for text models too.
+Honest limit: this is a **tiny** CPU model (default ~170k parameters)
+for learning and small personal datasets. It memorizes/pattern-matches
+your data; it is not an LLM and more epochs on a laptop will not make
+it one. Bigger `--d-model/--layers` and more data help, at CPU cost.
 
 ### You define the output, you choose the save target
 
@@ -167,9 +218,13 @@ classification, `{"features": [..], "target": [..]}` for regression.
 mm-ai-train train --data examples/sample.jsonl --epochs 60 --out model.bin
 ```
 
-Text records (`{"text": ..}`, `{"question": .., "answer": ..}`) are rejected
-with a clear error for now: learning from text needs a tokenizer plus the
-Transformer language-model stage (roadmap), not the current MLP.
+### Text / Q&A JSONL — supported now (v0.2, tiny GPT)
+
+One record per line: `{"text": "..."}` for raw text documents, or
+`{"question": "...", "answer": "..."}` for Q&A chat training (formatted
+as `Question: ...\nAnswer: ...` + `<eos>`). Train with `train-text`,
+not the numeric `train` (which rejects text records with a pointer to
+`train-text`). Raw `.txt` files work too.
 
 ### SQL — export first (honest pipeline, no fake parser)
 
@@ -179,28 +234,31 @@ Transformer language-model stage (roadmap), not the current MLP.
 
 A direct SQLite reader is a later stage; it will feed the same `Dataset`.
 
-### PDF — extract text first, needs the language-model stage
+### PDF — extract text first, then train-text
 
 1. Extract text (OCR first if scanned/image PDF).
 2. Clean and chunk it.
-3. Write JSONL — for Q&A behaviour as `{"question": .., "answer": ..}`
-   pairs; a raw PDF alone does not teach question answering.
-4. Train once the tokenizer + Transformer stage exists. Until then PDF text
-   cannot train this engine, and we don't pretend otherwise.
+3. Write `.txt`, or JSONL — for Q&A behaviour as
+   `{"question": .., "answer": ..}` pairs; a raw PDF alone does not teach
+   question answering.
+4. Train with `mm-ai-train train-text`. No built-in PDF parser — we don't
+   pretend otherwise.
 
 ## Engine architecture (Rust library)
 
 | Module | What it does |
 |---|---|
-| `src/tape.rs` | Tensor core + reverse-mode autodiff (arena tape, backprop sweep). Ops: add/sub with bias-row broadcasting, mul, matmul, transpose, relu/tanh/sigmoid, sum/mean, scale, MSE, softmax cross-entropy. |
+| `src/tape.rs` | Tensor core + reverse-mode autodiff (arena tape, backprop sweep). Ops: add/sub with bias-row broadcasting, mul, matmul, transpose, relu/tanh/sigmoid/gelu, sum/mean, scale, MSE, softmax cross-entropy, embedding, layer norm, row softmax, column slice/concat. |
 | `src/nn.rs` | `Param`, `Linear` (`y = x@W + b`), `Mlp` builder, He/Xavier init. |
+| `src/tokenizer.rs` | Byte-level BPE tokenizer trained on your text (word pre-tokenization, `<eos>` special token). |
+| `src/gpt.rs` | Tiny GPT: causal multi-head attention, pre-LN blocks, GELU MLP, AdamW training, temperature/top-k generation. |
 | `src/optim.rs` | SGD with momentum, AdamW. |
 | `src/data.rs` | `Dataset` + `DataLoader` (mini-batches, seeded shuffle). |
 | `src/formats.rs` | CSV + JSONL loaders, own std-only parsers. |
-| `src/checkpoint.rs` | Binary (MMT1) + JSON model files with metadata; platform-independent little-endian layout. |
+| `src/checkpoint.rs` | Binary (MMT1 MLP / MMG1 text) + JSON model files with metadata; platform-independent little-endian layout. |
 | `src/train.rs` | Epoch helpers: forward → loss → backward → optimizer step. |
 | `src/rng.rs` | Deterministic xorshift64* RNG. Same seed ⇒ same run. |
-| `src/bin/mm-ai-train.rs` | The CLI tool: train / predict / inspect / export / bot / demo. |
+| `src/bin/mm-ai-train.rs` | The CLI tool: train / train-text / generate / chat / predict / inspect / export / bot / demo. |
 | `app/lib/` | Flutter app: pure-Dart model inference + trainer + two-page UI. |
 
 Errors are values: fallible operations return `Result` with clear messages
@@ -221,7 +279,13 @@ cd app && flutter analyze && flutter test
 
 - **Gradient checks**: analytic vs numerical (finite-difference) gradients
   for matmul, add-broadcast, sub/scale, mul, relu, tanh/sigmoid/transpose,
-  MSE, softmax cross-entropy, and a full MLP graph.
+  MSE, softmax cross-entropy, a full MLP graph, and the Transformer ops:
+  embedding (scatter-add), layer norm, row softmax, GELU, column
+  slice/concat, and a full causal-attention head.
+- **Text tests**: BPE round-trip on Myanmar/English/emoji, text JSONL +
+  Q&A template loading, tiny GPT learns Q&A (loss drops, correct greedy
+  answers), text model binary/JSON round-trip with identical answers,
+  CLI train-text → inspect → chat → export → chat end-to-end.
 - **CLI end-to-end tests**: train with custom classes to a custom path →
   inspect shows the output spec → export JSON → predict/bot from JSON gives
   the same prediction as binary; regression output name; mismatch errors.
@@ -231,10 +295,12 @@ cd app && flutter analyze && flutter test
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.1)
+## Honest limitations (v0.2)
 
 - CPU only, single-threaded, `f32`; 2D-focused tensors, bias-row
-  broadcasting only; MLP models only (no embedding/attention/conv yet).
+  broadcasting only; MLP + tiny GPT models (no conv yet). The GPT is
+  tiny by design — a learning/small-data model, not an LLM. Generation
+  recomputes the full context each token (no KV cache).
 - App regression training is single-output (CLI supports multi-output).
 - No LR schedules, gradient clipping, mixed precision, or distributed
   training. Kernels are correctness-first, not BLAS-class.
@@ -243,12 +309,13 @@ cd app && flutter analyze && flutter test
 
 ## Roadmap (in order)
 
-1. Embedding + attention / Transformer block (unlocks text JSONL, PDF Q&A)
+1. ~~Embedding + attention / Transformer block~~ — done in v0.2
+   (byte-BPE tokenizer + tiny GPT, `train-text` / `generate` / `chat`)
 2. Conv2d for image models
-3. Rust core FFI inside the Flutter app; file picker; SQL direct reader;
-   PDF import pipeline
-4. Telegram/web bot wrapper (needs a bot token; text chat needs step 1)
-5. GPU backend, f16/mixed precision, safetensors/ONNX export
+3. Rust core FFI inside the Flutter app (incl. text model in app);
+   file picker; SQL direct reader; PDF import pipeline
+4. Telegram/web bot wrapper (needs a bot token; text chat exists since v0.2)
+5. GPU backend, f16/mixed precision, safetensors/ONNX export, KV cache
 6. GUI wrapper for the CLI; iOS app
 
 ## Repo layout
@@ -256,7 +323,7 @@ cd app && flutter analyze && flutter test
 ```text
 src/            Rust engine library + mm-ai-train CLI (src/bin/)
 tests/          gradient checks, training, formats, CLI end-to-end
-examples/       sample.csv / sample.jsonl — try the CLI immediately
+examples/       sample.csv / sample.jsonl / sample.txt / qa.jsonl — try the CLI immediately
 app/            Flutter app (Train page + Bot page), assets/sample_model.json
 .github/        CI matrix (Windows/macOS/Linux + Flutter + Android), releases
 ```

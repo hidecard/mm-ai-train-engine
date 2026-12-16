@@ -9,15 +9,16 @@
 //! - **JSONL**: one JSON object per line with numeric records:
 //!   `{"features": [..], "label": n}` for classification or
 //!   `{"features": [..], "target": [..]}` (or a single number) for
-//!   regression. Text records such as `{"text": ..}` or
-//!   `{"question": .., "answer": ..}` are rejected with a clear error —
-//!   they need the future tokenizer + Transformer stage, they cannot train
-//!   the v0.1 MLP directly.
+//!   regression. Text records (`{"text": ..}`,
+//!   `{"question": .., "answer": ..}`) are loaded by
+//!   [`text_documents_from_jsonl_str`] for the tiny GPT (`train-text`);
+//!   the numeric loaders reject them with a pointer to that command.
 //!
 //! SQL and PDF are intentionally **not** parsed here. The honest pipeline
 //! is: SQL `SELECT` the feature/label columns and export CSV/JSONL, then
-//! train; PDF → extract text (OCR if scanned) → clean/chunk → JSONL, which
-//! then needs the tokenizer/Transformer language-model stage. See README.
+//! train; PDF → extract text (OCR if scanned) → clean/chunk → JSONL
+//! (`{"text": ..}` / `{"question": .., "answer": ..}`), then `train-text`.
+//! See README.
 
 use std::path::Path;
 
@@ -551,18 +552,18 @@ fn jsonl_records(text: &str) -> Result<Vec<JsonlRecord>> {
                 ))
             }
         };
-        // Text records cannot train the v0.1 MLP; say so plainly instead of
-        // failing with a confusing missing-field error.
+        // Text records cannot train the numeric MLP; point at train-text
+        // instead of failing with a confusing missing-field error.
         if object_field(obj, "features").is_none()
             && (object_field(obj, "text").is_some()
                 || object_field(obj, "question").is_some()
                 || object_field(obj, "answer").is_some())
         {
             return fmt_err(format!(
-                "jsonl line {line_no}: text records ({{\"text\":..}} / \
-                 {{\"question\":..,\"answer\":..}}) need the tokenizer + \
-                 Transformer stage, which is not in v0.1; v0.1 trains on \
-                 numeric {{\"features\":[..],\"label\":n}} records"
+                "jsonl line {line_no}: this is a text record \
+                 ({{\"text\":..}} / {{\"question\":..,\"answer\":..}}); \
+                 train it with `mm-ai-train train-text`, not the numeric \
+                 `train` command"
             ));
         }
         let features = match object_field(obj, "features") {
@@ -710,4 +711,85 @@ pub fn classification_from_csv_labeled(
 pub fn csv_feature_rows(text: &str, feature_cols: &[&str]) -> Result<Vec<Vec<f32>>> {
     let (inputs, _) = csv_rows(text, feature_cols, &[])?;
     Ok(inputs)
+}
+
+// ------------------------------------------------------------- text JSONL
+
+/// The Q&A template the tiny GPT is trained and chatted with. Training
+/// documents are `Question: ...\nAnswer: ...` followed by `<eos>`;
+/// chat prompts are the same text up to `Answer:`.
+pub fn format_qa(question: &str, answer: &str) -> String {
+    format!("Question: {}\nAnswer: {}", question.trim(), answer.trim())
+}
+
+/// The chat prompt for one question (see [`format_qa`]).
+pub fn qa_prompt(question: &str) -> String {
+    format!("Question: {}\nAnswer:", question.trim())
+}
+
+/// Text training documents from JSONL text. Each line is either
+/// `{"text": "..."}` (kept as-is) or
+/// `{"question": "...", "answer": "..."}` (formatted with [`format_qa`]).
+/// The caller appends `<eos>` after each document.
+pub fn text_documents_from_jsonl_str(text: &str) -> Result<Vec<String>> {
+    let mut documents = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value = parse_json_line(line, line_no)?;
+        let obj = match &value {
+            Json::Obj(entries) => entries,
+            _ => {
+                return fmt_err(format!(
+                    "jsonl line {line_no}: each line must be a JSON object"
+                ))
+            }
+        };
+        let get_str = |name: &str| -> Result<Option<String>> {
+            match object_field(obj, name) {
+                Some(Json::Str(s)) => Ok(Some(s.clone())),
+                Some(_) => fmt_err(format!("jsonl line {line_no}: {name:?} must be a string")),
+                None => Ok(None),
+            }
+        };
+        if let Some(text) = get_str("text")? {
+            if text.trim().is_empty() {
+                return fmt_err(format!("jsonl line {line_no}: \"text\" is empty"));
+            }
+            documents.push(text);
+        } else if object_field(obj, "question").is_some() || object_field(obj, "answer").is_some() {
+            let question = get_str("question")?.ok_or_else(|| {
+                Error::ShapeMismatch(format!(
+                    "jsonl line {line_no}: Q&A record needs \"question\""
+                ))
+            })?;
+            let answer = get_str("answer")?.ok_or_else(|| {
+                Error::ShapeMismatch(format!("jsonl line {line_no}: Q&A record needs \"answer\""))
+            })?;
+            if question.trim().is_empty() || answer.trim().is_empty() {
+                return fmt_err(format!(
+                    "jsonl line {line_no}: \"question\" and \"answer\" must be non-empty"
+                ));
+            }
+            documents.push(format_qa(&question, &answer));
+        } else {
+            return fmt_err(format!(
+                "jsonl line {line_no}: text record needs {{\"text\": ..}} or \
+                 {{\"question\": .., \"answer\": ..}}"
+            ));
+        }
+    }
+    if documents.is_empty() {
+        return fmt_err("jsonl: no text documents found");
+    }
+    Ok(documents)
+}
+
+/// Text training documents from a JSONL file.
+/// See [`text_documents_from_jsonl_str`].
+pub fn text_documents_from_jsonl(path: impl AsRef<Path>) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(path)?;
+    text_documents_from_jsonl_str(&text)
 }

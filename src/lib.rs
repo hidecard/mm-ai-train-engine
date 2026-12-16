@@ -9,9 +9,14 @@
 //!
 //! - [`tape`] — dense f32 tensors on an arena tape + backpropagation.
 //!   Ops: add/sub (with bias-row broadcasting), mul, matmul, transpose,
-//!   relu/tanh/sigmoid, sum/mean, scale, MSE, softmax cross-entropy.
+//!   relu/tanh/sigmoid/gelu, sum/mean, scale, MSE, softmax cross-entropy,
+//!   embedding lookup, layer norm, row softmax, column slice/concat.
 //! - [`nn`] — [`nn::Param`], [`nn::Linear`] (`y = x@W + b`), [`nn::Mlp`]
 //!   builder with He/Xavier init.
+//! - [`tokenizer`] — byte-level BPE tokenizer trained on your own text
+//!   (any UTF-8, incl. Myanmar; no unknown tokens).
+//! - [`gpt`] — tiny decoder-only Transformer (causal multi-head attention,
+//!   pre-LN, GELU MLP) for text / Q&A training and generation.
 //! - [`optim`] — SGD with momentum, AdamW.
 //! - [`data`] — [`data::Dataset`] + [`data::DataLoader`] (batching, seeded
 //!   shuffle).
@@ -55,8 +60,10 @@ pub mod checkpoint;
 pub mod data;
 pub mod error;
 pub mod formats;
+pub mod gpt;
 pub mod nn;
 pub mod optim;
 pub mod rng;
 pub mod tape;
+pub mod tokenizer;
 pub mod train;

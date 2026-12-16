@@ -1,0 +1,27 @@
+Mm AI Train Engine is a small training engine written in Rust.
+The engine learns from data. The engine trains a model.
+A model learns patterns from examples. A model predicts new answers.
+Training needs data. Training needs time. Training needs patience.
+The cat sat on the mat. The dog sat on the mat.
+The cat ate the fish. The dog ate the rice.
+Yangon is a city in Myanmar. Mandalay is a city in Myanmar.
+Myanmar is a country in Asia. Asia is a big continent.
+The sun rises in the east. The sun sets in the west.
+Water is important for life. Rice is important for Myanmar.
+မင်္ဂလာပါ။ ကျွန်တော် မြန်မာဘာသာ သင်ယူနေပါတယ်။
+ရန်ကုန်မြို့သည် မြန်မာနိုင်ငံ၏ အကြီးဆုံးမြို့ ဖြစ်သည်။
+မန္တလေးမြို့သည် မြန်မာနိုင်ငံ၏ ဒုတိယအကြီးဆုံးမြို့ ဖြစ်သည်။
+နေသည် အရှေ့ဘက်မှ ထွက်သည်။ နေသည် အနောက်ဘက်သို့ ဝင်သည်။
+ထမင်းသည် မြန်မာလူမျိုးတို့၏ အဓိက အစားအစာ ဖြစ်သည်။
+ရေသည် အသက်အတွက် အရေးကြီးသည်။
+ကလေးများသည် ကျောင်းတွင် စာသင်ကြသည်။
+ဆရာသည် ကျောင်းသားများကို သင်ကြားပေးသည်။
+Mm AI Train Engine is free and offline. No API key is needed.
+You can train a model on your own computer. You can chat with the model.
+Small data makes a small model. More data makes a better model.
+The engine learns from data. The engine trains a model.
+A model learns patterns from examples. A model predicts new answers.
+မင်္ဂလာပါ။ ကျွန်တော် မြန်မာဘာသာ သင်ယူနေပါတယ်။
+ရန်ကုန်မြို့သည် မြန်မာနိုင်ငံ၏ အကြီးဆုံးမြို့ ဖြစ်သည်။
+The cat sat on the mat. The dog sat on the mat.
+Yangon is a city in Myanmar. Mandalay is a city in Myanmar.

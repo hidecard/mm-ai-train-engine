@@ -17,7 +17,7 @@ use mm_ai_train_engine::rng::Rng;
 use mm_ai_train_engine::train::{accuracy, train_epoch_classification, train_epoch_regression};
 
 fn main() {
-    println!("=== mm-ai-train-engine v0.1 demo (std-only, from scratch) ===\n");
+    println!("=== mm-ai-train-engine v0.2 demo (std-only, from scratch) ===\n");
     xor_demo();
     println!();
     classification_demo();

@@ -131,15 +131,15 @@ fn jsonl_errors_are_clear() {
         "{\"features\": [1.0, 2.0], \"label\": 0}\n{\"features\": [1.0], \"label\": 1}\n"
     )
     .is_err());
-    // Text records get the honest tokenizer/Transformer explanation.
+    // Text records point at the train-text command.
     let err = classification_from_jsonl_str("{\"text\": \"hello\"}\n")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("tokenizer"), "{err}");
+    assert!(err.contains("train-text"), "{err}");
     let err = classification_from_jsonl_str("{\"question\": \"q\", \"answer\": \"a\"}\n")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("Transformer"), "{err}");
+    assert!(err.contains("train-text"), "{err}");
 }
 
 #[test]

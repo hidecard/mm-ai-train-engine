@@ -14,7 +14,9 @@
 //! That keeps parameter lifetime independent of any single graph.
 //!
 //! All tensors are dense, row-major, `f32`, CPU. Ops are 2D-focused
-//! (matrices and row vectors), which covers MLP-style models in v0.1.
+//! (matrices and row vectors), which covers MLP-style models and, with
+//! embedding / layer-norm / row-softmax / slice+concat head ops, the
+//! tiny GPT in [`crate::gpt`] (a sequence is a `[tokens, d_model]` matrix).
 //! Every op returns [`Result`] — shape errors are values, not panics.
 
 use crate::error::{shape_err, Error, Result};
@@ -44,6 +46,30 @@ enum Op {
         logits: TensorId,
         labels: Vec<usize>,
     },
+    /// Row gather from an embedding table `[vocab, dim]` -> `[len, dim]`.
+    Embedding {
+        table: TensorId,
+        indices: Vec<usize>,
+    },
+    /// Per-row layer normalization with gain/bias `[dim]`.
+    LayerNorm {
+        x: TensorId,
+        weight: TensorId,
+        bias: TensorId,
+        eps: f32,
+    },
+    /// Softmax over each row of a 2D tensor.
+    SoftmaxRows(TensorId),
+    /// GELU (tanh approximation).
+    Gelu(TensorId),
+    /// Column slice `[rows, start..end]` of a 2D tensor.
+    SliceCols {
+        x: TensorId,
+        start: usize,
+        end: usize,
+    },
+    /// Concatenate two 2D tensors along columns.
+    ConcatCols(TensorId, TensorId),
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +320,187 @@ impl Tape {
         Ok(self.push(vec![mean], vec![1], Op::MeanAll(a)))
     }
 
+    /// GELU activation (tanh approximation, as in GPT-2):
+    /// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))`.
+    pub fn gelu(&mut self, a: TensorId) -> Result<TensorId> {
+        self.unary(a, gelu_forward, Op::Gelu)
+    }
+
+    /// Embedding lookup: `table` is `[vocab, dim]`, `indices` are token ids,
+    /// result is `[indices.len(), dim]`. Backward scatter-adds each output
+    /// row's gradient into the table row it came from (repeated indices
+    /// accumulate).
+    pub fn embedding(&mut self, table: TensorId, indices: &[usize]) -> Result<TensorId> {
+        let node = self.node(table)?;
+        if node.shape.len() != 2 {
+            return shape_err(format!(
+                "embedding table must be [vocab, dim], got {:?}",
+                node.shape
+            ));
+        }
+        let (vocab, dim) = (node.shape[0], node.shape[1]);
+        if indices.is_empty() {
+            return shape_err("embedding: indices must be non-empty");
+        }
+        for &idx in indices {
+            if idx >= vocab {
+                return Err(Error::InvalidLabel {
+                    label: idx,
+                    num_classes: vocab,
+                });
+            }
+        }
+        let table_data = node.data.clone();
+        let mut data = Vec::with_capacity(indices.len() * dim);
+        for &idx in indices {
+            data.extend_from_slice(&table_data[idx * dim..(idx + 1) * dim]);
+        }
+        Ok(self.push(
+            data,
+            vec![indices.len(), dim],
+            Op::Embedding {
+                table,
+                indices: indices.to_vec(),
+            },
+        ))
+    }
+
+    /// Layer normalization over the last dimension of a 2D tensor
+    /// `x [rows, dim]`, with per-feature gain `weight [dim]` and
+    /// `bias [dim]`: `y = (x - mean) / sqrt(var + eps) * weight + bias`
+    /// (biased variance, as in the original paper / GPT).
+    pub fn layer_norm(
+        &mut self,
+        x: TensorId,
+        weight: TensorId,
+        bias: TensorId,
+        eps: f32,
+    ) -> Result<TensorId> {
+        let x_node = self.node(x)?;
+        if x_node.shape.len() != 2 {
+            return shape_err(format!(
+                "layer_norm needs x [rows, dim], got {:?}",
+                x_node.shape
+            ));
+        }
+        let (rows, dim) = (x_node.shape[0], x_node.shape[1]);
+        for (name, id) in [("weight", weight), ("bias", bias)] {
+            let n = self.node(id)?;
+            if n.shape != [dim] {
+                return shape_err(format!(
+                    "layer_norm {name} must be [{dim}], got {:?}",
+                    n.shape
+                ));
+            }
+        }
+        let x_data = x_node.data.clone();
+        let w_data = self.node(weight)?.data.clone();
+        let b_data = self.node(bias)?.data.clone();
+        let mut data = vec![0.0f32; rows * dim];
+        for i in 0..rows {
+            let row = &x_data[i * dim..(i + 1) * dim];
+            let (mean, inv_std) = row_mean_inv_std(row, eps);
+            for j in 0..dim {
+                data[i * dim + j] = (row[j] - mean) * inv_std * w_data[j] + b_data[j];
+            }
+        }
+        Ok(self.push(
+            data,
+            vec![rows, dim],
+            Op::LayerNorm {
+                x,
+                weight,
+                bias,
+                eps,
+            },
+        ))
+    }
+
+    /// Row-wise softmax of a 2D tensor `[rows, cols]` (numerically stable).
+    /// Causal masking is done by adding a mask matrix (0 / -1e9) before
+    /// this op, so masked positions get ~0 probability.
+    pub fn softmax_rows(&mut self, a: TensorId) -> Result<TensorId> {
+        let node = self.node(a)?;
+        if node.shape.len() != 2 {
+            return shape_err(format!(
+                "softmax_rows needs 2D [rows, cols], got {:?}",
+                node.shape
+            ));
+        }
+        let (rows, cols) = (node.shape[0], node.shape[1]);
+        let a_data = node.data.clone();
+        let mut data = vec![0.0f32; rows * cols];
+        for i in 0..rows {
+            let row = &a_data[i * cols..(i + 1) * cols];
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for j in 0..cols {
+                let e = (row[j] - max).exp();
+                data[i * cols + j] = e;
+                sum += e;
+            }
+            for j in 0..cols {
+                data[i * cols + j] /= sum;
+            }
+        }
+        Ok(self.push(data, vec![rows, cols], Op::SoftmaxRows(a)))
+    }
+
+    /// Column slice of a 2D tensor: `[rows, cols] -> [rows, end - start]`.
+    /// Used to split Q/K/V into attention heads.
+    pub fn slice_cols(&mut self, x: TensorId, start: usize, end: usize) -> Result<TensorId> {
+        let node = self.node(x)?;
+        if node.shape.len() != 2 {
+            return shape_err(format!("slice_cols needs 2D, got {:?}", node.shape));
+        }
+        let (rows, cols) = (node.shape[0], node.shape[1]);
+        if start >= end || end > cols {
+            return shape_err(format!(
+                "slice_cols range {start}..{end} invalid for {cols} columns"
+            ));
+        }
+        let x_data = node.data.clone();
+        let width = end - start;
+        let mut data = vec![0.0f32; rows * width];
+        for i in 0..rows {
+            data[i * width..(i + 1) * width]
+                .copy_from_slice(&x_data[i * cols + start..i * cols + end]);
+        }
+        Ok(self.push(data, vec![rows, width], Op::SliceCols { x, start, end }))
+    }
+
+    /// Concatenate two 2D tensors along columns:
+    /// `[rows, a] + [rows, b] -> [rows, a + b]`. Used to join attention heads.
+    pub fn concat_cols(&mut self, a: TensorId, b: TensorId) -> Result<TensorId> {
+        let a_node = self.node(a)?;
+        let b_node = self.node(b)?;
+        if a_node.shape.len() != 2 || b_node.shape.len() != 2 {
+            return shape_err(format!(
+                "concat_cols needs 2D operands, got {:?} and {:?}",
+                a_node.shape, b_node.shape
+            ));
+        }
+        let (rows, a_cols) = (a_node.shape[0], a_node.shape[1]);
+        let b_cols = b_node.shape[1];
+        if b_node.shape[0] != rows {
+            return shape_err(format!(
+                "concat_cols row mismatch: {:?} vs {:?}",
+                a_node.shape, b_node.shape
+            ));
+        }
+        let a_data = a_node.data.clone();
+        let b_data = b_node.data.clone();
+        let width = a_cols + b_cols;
+        let mut data = vec![0.0f32; rows * width];
+        for i in 0..rows {
+            data[i * width..i * width + a_cols]
+                .copy_from_slice(&a_data[i * a_cols..(i + 1) * a_cols]);
+            data[i * width + a_cols..(i + 1) * width]
+                .copy_from_slice(&b_data[i * b_cols..(i + 1) * b_cols]);
+        }
+        Ok(self.push(data, vec![rows, width], Op::ConcatCols(a, b)))
+    }
+
     // --------------------------------------------------------------- losses
 
     /// Mean squared error between `pred` and a flat target slice of the same
@@ -514,6 +721,96 @@ impl Tape {
                         }
                     }
                 }
+                Op::Embedding { table, indices } => {
+                    let dim = self.nodes[table].shape[1];
+                    for (row, &idx) in indices.iter().enumerate() {
+                        for j in 0..dim {
+                            self.nodes[table].grad[idx * dim + j] += upstream[row * dim + j];
+                        }
+                    }
+                }
+                Op::LayerNorm {
+                    x,
+                    weight,
+                    bias,
+                    eps,
+                } => {
+                    let shape = self.nodes[x].shape.clone();
+                    let (rows, dim) = (shape[0], shape[1]);
+                    let x_data = self.nodes[x].data.clone();
+                    let w_data = self.nodes[weight].data.clone();
+                    let d = dim as f32;
+                    for i in 0..rows {
+                        let row = &x_data[i * dim..(i + 1) * dim];
+                        let (mean, inv_std) = row_mean_inv_std(row, eps);
+                        // x_hat = (x - mean) * inv_std; y = x_hat * w + b
+                        let mut dx_hat = vec![0.0f32; dim];
+                        let mut sum_dx_hat = 0.0f32;
+                        let mut sum_dx_hat_x_hat = 0.0f32;
+                        for j in 0..dim {
+                            let x_hat = (row[j] - mean) * inv_std;
+                            let dy = upstream[i * dim + j];
+                            self.nodes[weight].grad[j] += dy * x_hat;
+                            self.nodes[bias].grad[j] += dy;
+                            dx_hat[j] = dy * w_data[j];
+                            sum_dx_hat += dx_hat[j];
+                            sum_dx_hat_x_hat += dx_hat[j] * x_hat;
+                        }
+                        // dx = inv_std / d * (d*dx_hat - sum(dx_hat)
+                        //                     - x_hat * sum(dx_hat * x_hat))
+                        for j in 0..dim {
+                            let x_hat = (row[j] - mean) * inv_std;
+                            self.nodes[x].grad[i * dim + j] += inv_std / d
+                                * (d * dx_hat[j] - sum_dx_hat - x_hat * sum_dx_hat_x_hat);
+                        }
+                    }
+                }
+                Op::SoftmaxRows(a) => {
+                    let shape = self.nodes[a].shape.clone();
+                    let (rows, cols) = (shape[0], shape[1]);
+                    let out_data = self.nodes[id].data.clone();
+                    for i in 0..rows {
+                        // dx_j = p_j * (dy_j - sum_k dy_k * p_k)
+                        let mut dot = 0.0f32;
+                        for j in 0..cols {
+                            dot += upstream[i * cols + j] * out_data[i * cols + j];
+                        }
+                        for j in 0..cols {
+                            let p = out_data[i * cols + j];
+                            self.nodes[a].grad[i * cols + j] += p * (upstream[i * cols + j] - dot);
+                        }
+                    }
+                }
+                Op::Gelu(a) => {
+                    let a_data = self.nodes[a].data.clone();
+                    for i in 0..upstream.len() {
+                        self.nodes[a].grad[i] += upstream[i] * gelu_derivative(a_data[i]);
+                    }
+                }
+                Op::SliceCols { x, start, end } => {
+                    let cols = self.nodes[x].shape[1];
+                    let width = end - start;
+                    let rows = upstream.len() / width;
+                    for i in 0..rows {
+                        for j in 0..width {
+                            self.nodes[x].grad[i * cols + start + j] += upstream[i * width + j];
+                        }
+                    }
+                }
+                Op::ConcatCols(a, b) => {
+                    let a_cols = self.nodes[a].shape[1];
+                    let b_cols = self.nodes[b].shape[1];
+                    let width = a_cols + b_cols;
+                    let rows = upstream.len() / width;
+                    for i in 0..rows {
+                        for j in 0..a_cols {
+                            self.nodes[a].grad[i * a_cols + j] += upstream[i * width + j];
+                        }
+                        for j in 0..b_cols {
+                            self.nodes[b].grad[i * b_cols + j] += upstream[i * width + a_cols + j];
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -537,6 +834,27 @@ impl Tape {
             }
         }
     }
+}
+
+/// Row mean and `1 / sqrt(var + eps)` with biased variance (layer norm).
+fn row_mean_inv_std(row: &[f32], eps: f32) -> (f32, f32) {
+    let d = row.len() as f32;
+    let mean = row.iter().sum::<f32>() / d;
+    let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d;
+    (mean, 1.0 / (var + eps).sqrt())
+}
+
+const GELU_C: f32 = 0.797_884_6; // sqrt(2/pi)
+
+fn gelu_forward(x: f32) -> f32 {
+    0.5 * x * (1.0 + (GELU_C * (x + 0.044715 * x * x * x)).tanh())
+}
+
+fn gelu_derivative(x: f32) -> f32 {
+    let inner = GELU_C * (x + 0.044715 * x * x * x);
+    let tanh_inner = inner.tanh();
+    let d_inner = GELU_C * (1.0 + 3.0 * 0.044715 * x * x);
+    0.5 * (1.0 + tanh_inner) + 0.5 * x * (1.0 - tanh_inner * tanh_inner) * d_inner
 }
 
 fn broadcast_add_sub(

@@ -824,3 +824,360 @@ pub fn load_model_any(path: impl AsRef<Path>) -> Result<ModelFile> {
     }
     load_model(path)
 }
+
+// ------------------------------------------------------- text model file
+//
+// Tiny GPT + its byte-BPE tokenizer in one self-contained file.
+// Binary magic "MMG1", version 1 (little-endian):
+//   config: vocab_size, context, d_model, n_layer, n_head (u32 each)
+//   merges: u32 count, then (u32, u32) pairs in rank order
+//   final_loss f64, train_tokens u32
+//   params: u32 count, then per param as in the MMT1 format above.
+// JSON twin: {"format": "mm-ai-train-engine-text-model", ...} with the
+// same fields; `.json` extension selects JSON, anything else binary.
+
+use crate::gpt::{Gpt, GptConfig};
+use crate::tokenizer::Tokenizer;
+
+const TEXT_MODEL_MAGIC: &[u8; 4] = b"MMG1";
+const TEXT_MODEL_VERSION: u32 = 1;
+
+/// A trained tiny GPT plus its tokenizer and training metadata.
+#[derive(Debug, Clone)]
+pub struct TextModelFile {
+    pub config: GptConfig,
+    /// Byte-BPE merges in rank order (the whole tokenizer).
+    pub merges: Vec<(usize, usize)>,
+    pub final_loss: f64,
+    /// Number of training tokens the model was trained on.
+    pub train_tokens: usize,
+    pub params: Vec<Param>,
+}
+
+impl TextModelFile {
+    pub fn param_count(&self) -> usize {
+        self.params.iter().map(|p| p.numel()).sum()
+    }
+
+    pub fn tokenizer(&self) -> Result<Tokenizer> {
+        let tok = Tokenizer::from_merges(self.merges.clone())?;
+        if tok.vocab_size() != self.config.vocab_size {
+            return Err(Error::Checkpoint(format!(
+                "tokenizer vocab {} does not match model vocab {}",
+                tok.vocab_size(),
+                self.config.vocab_size
+            )));
+        }
+        Ok(tok)
+    }
+
+    pub fn to_gpt(&self) -> Result<Gpt> {
+        Gpt::from_params(self.config, self.params.clone())
+    }
+}
+
+fn write_params(buf: &mut Vec<u8>, params: &[Param]) {
+    buf.extend_from_slice(&(params.len() as u32).to_le_bytes());
+    for param in params {
+        write_string(buf, &param.name);
+        buf.extend_from_slice(&(param.shape.len() as u32).to_le_bytes());
+        for &dim in &param.shape {
+            buf.extend_from_slice(&(dim as u32).to_le_bytes());
+        }
+        buf.extend_from_slice(&(param.data.len() as u32).to_le_bytes());
+        for &v in &param.data {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn read_params(cursor: &mut Cursor) -> Result<Vec<Param>> {
+    let num_params = cursor.u32()? as usize;
+    let mut params = Vec::with_capacity(num_params);
+    for _ in 0..num_params {
+        let name = cursor.string()?;
+        let ndim = cursor.u32()? as usize;
+        let mut shape = Vec::with_capacity(ndim);
+        for _ in 0..ndim {
+            shape.push(cursor.u32()? as usize);
+        }
+        let numel = cursor.u32()? as usize;
+        let mut data = Vec::with_capacity(numel);
+        for _ in 0..numel {
+            data.push(cursor.f32()?);
+        }
+        params.push(Param::new(name, shape, data)?);
+    }
+    Ok(params)
+}
+
+/// Save a [`TextModelFile`] in the binary MMG1 format.
+pub fn save_text_model(path: impl AsRef<Path>, model: &TextModelFile) -> Result<()> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(TEXT_MODEL_MAGIC);
+    buf.extend_from_slice(&TEXT_MODEL_VERSION.to_le_bytes());
+    for value in [
+        model.config.vocab_size,
+        model.config.context,
+        model.config.d_model,
+        model.config.n_layer,
+        model.config.n_head,
+    ] {
+        buf.extend_from_slice(&(value as u32).to_le_bytes());
+    }
+    buf.extend_from_slice(&(model.merges.len() as u32).to_le_bytes());
+    for &(a, b) in &model.merges {
+        buf.extend_from_slice(&(a as u32).to_le_bytes());
+        buf.extend_from_slice(&(b as u32).to_le_bytes());
+    }
+    buf.extend_from_slice(&model.final_loss.to_le_bytes());
+    buf.extend_from_slice(&(model.train_tokens as u32).to_le_bytes());
+    write_params(&mut buf, &model.params);
+    create_parent_dirs(path.as_ref())?;
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+/// Load a [`TextModelFile`] saved by [`save_text_model`].
+pub fn load_text_model(path: impl AsRef<Path>) -> Result<TextModelFile> {
+    let mut bytes = Vec::new();
+    File::open(path)?.read_to_end(&mut bytes)?;
+    let mut cursor = Cursor {
+        bytes: &bytes,
+        pos: 0,
+    };
+    let magic = cursor.take(4)?;
+    if magic != TEXT_MODEL_MAGIC {
+        return Err(Error::Checkpoint(format!(
+            "bad magic {magic:?}, expected MMG1 text model file"
+        )));
+    }
+    let version = cursor.u32()?;
+    if version != TEXT_MODEL_VERSION {
+        return Err(Error::Checkpoint(format!(
+            "unsupported text model file version {version}"
+        )));
+    }
+    let config = GptConfig {
+        vocab_size: cursor.u32()? as usize,
+        context: cursor.u32()? as usize,
+        d_model: cursor.u32()? as usize,
+        n_layer: cursor.u32()? as usize,
+        n_head: cursor.u32()? as usize,
+    };
+    config.validate()?;
+    let num_merges = cursor.u32()? as usize;
+    let mut merges = Vec::with_capacity(num_merges);
+    for _ in 0..num_merges {
+        merges.push((cursor.u32()? as usize, cursor.u32()? as usize));
+    }
+    let final_loss = cursor.f64()?;
+    let train_tokens = cursor.u32()? as usize;
+    let params = read_params(&mut cursor)?;
+    if cursor.pos != bytes.len() {
+        return Err(Error::Checkpoint(format!(
+            "{} trailing bytes after text model file",
+            bytes.len() - cursor.pos
+        )));
+    }
+    let model = TextModelFile {
+        config,
+        merges,
+        final_loss,
+        train_tokens,
+        params,
+    };
+    // Validate tokenizer + architecture agree with the stored params.
+    model.tokenizer()?;
+    model.to_gpt()?;
+    Ok(model)
+}
+
+/// Save a [`TextModelFile`] as human-readable JSON.
+pub fn save_text_model_json(path: impl AsRef<Path>, model: &TextModelFile) -> Result<()> {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"format\": \"mm-ai-train-engine-text-model\",\n");
+    out.push_str("  \"version\": 1,\n");
+    out.push_str("  \"task\": \"text-generation\",\n");
+    out.push_str(&format!(
+        "  \"config\": {{\"vocab_size\": {}, \"context\": {}, \"d_model\": {}, \"n_layer\": {}, \"n_head\": {}}},\n",
+        model.config.vocab_size,
+        model.config.context,
+        model.config.d_model,
+        model.config.n_layer,
+        model.config.n_head
+    ));
+    let merges: Vec<String> = model
+        .merges
+        .iter()
+        .map(|(a, b)| format!("[{a}, {b}]"))
+        .collect();
+    out.push_str(&format!("  \"merges\": [{}],\n", merges.join(", ")));
+    out.push_str(&format!("  \"final_loss\": {:?},\n", model.final_loss));
+    out.push_str(&format!("  \"train_tokens\": {},\n", model.train_tokens));
+    out.push_str("  \"params\": [\n");
+    for (i, param) in model.params.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{\"name\": {}, \"shape\": [{}], \"data\": {}}}{}\n",
+            json_escape(&param.name),
+            param
+                .shape
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            json_f32_list(&param.data),
+            if i + 1 < model.params.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn json_as_usize(value: &Json, field: &str) -> Result<usize> {
+    match value {
+        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Ok(*n as usize),
+        _ => json_err(format!(
+            "text model json: field {field:?} must be a non-negative integer"
+        )),
+    }
+}
+
+/// Load a [`TextModelFile`] from JSON written by [`save_text_model_json`].
+pub fn load_text_model_json(path: impl AsRef<Path>) -> Result<TextModelFile> {
+    let text = std::fs::read_to_string(path)?;
+    let value = parse_json_document(&text)?;
+    let obj = match &value {
+        Json::Obj(entries) => entries,
+        _ => return json_err("text model json: top level must be an object"),
+    };
+    let format = json_as_str(json_get(obj, "format")?, "format")?;
+    if format != "mm-ai-train-engine-text-model" {
+        return json_err(format!("text model json: unknown format {format:?}"));
+    }
+    let config_obj = match json_get(obj, "config")? {
+        Json::Obj(entries) => entries,
+        _ => return json_err("text model json: config must be an object"),
+    };
+    let config = GptConfig {
+        vocab_size: json_as_usize(json_get(config_obj, "vocab_size")?, "vocab_size")?,
+        context: json_as_usize(json_get(config_obj, "context")?, "context")?,
+        d_model: json_as_usize(json_get(config_obj, "d_model")?, "d_model")?,
+        n_layer: json_as_usize(json_get(config_obj, "n_layer")?, "n_layer")?,
+        n_head: json_as_usize(json_get(config_obj, "n_head")?, "n_head")?,
+    };
+    config.validate()?;
+    let merges = match json_get(obj, "merges")? {
+        Json::Arr(items) => {
+            let mut merges = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Arr(pair) if pair.len() == 2 => merges.push((
+                        json_as_usize(&pair[0], "merges")?,
+                        json_as_usize(&pair[1], "merges")?,
+                    )),
+                    _ => return json_err("text model json: each merge must be [a, b]"),
+                }
+            }
+            merges
+        }
+        _ => return json_err("text model json: merges must be an array"),
+    };
+    let final_loss = match json_get(obj, "final_loss")? {
+        Json::Num(n) => *n,
+        _ => return json_err("text model json: final_loss must be a number"),
+    };
+    let train_tokens = json_as_usize(json_get(obj, "train_tokens")?, "train_tokens")?;
+    let param_items = match json_get(obj, "params")? {
+        Json::Arr(items) => items,
+        _ => return json_err("text model json: params must be an array"),
+    };
+    let mut params = Vec::with_capacity(param_items.len());
+    for item in param_items {
+        let entry = match item {
+            Json::Obj(entries) => entries,
+            _ => return json_err("text model json: each param must be an object"),
+        };
+        let name = json_as_str(json_get(entry, "name")?, "name")?;
+        let shape = json_as_usize_list(json_get(entry, "shape")?, "shape")?;
+        let data = json_as_f32_list(json_get(entry, "data")?, "data")?;
+        params.push(Param::new(name, shape, data)?);
+    }
+    let model = TextModelFile {
+        config,
+        merges,
+        final_loss,
+        train_tokens,
+        params,
+    };
+    model.tokenizer()?;
+    model.to_gpt()?;
+    Ok(model)
+}
+
+/// Save a text model choosing format by extension (`.json` = JSON).
+pub fn save_text_model_any(path: impl AsRef<Path>, model: &TextModelFile) -> Result<()> {
+    let path = path.as_ref();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        save_text_model_json(path, model)
+    } else {
+        save_text_model(path, model)
+    }
+}
+
+/// Load a text model saved by [`save_text_model_any`].
+pub fn load_text_model_any(path: impl AsRef<Path>) -> Result<TextModelFile> {
+    let path = path.as_ref();
+    let is_json_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json_ext {
+        return load_text_model_json(path);
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        return load_text_model_json(path);
+    }
+    load_text_model(path)
+}
+
+/// Either kind of model file this engine saves.
+#[derive(Debug, Clone)]
+pub enum AnyModelFile {
+    /// Tabular MLP model (classification / regression).
+    Mlp(ModelFile),
+    /// Tiny GPT text model.
+    Text(TextModelFile),
+}
+
+/// Load a model file of either kind, sniffing magic bytes / JSON format.
+pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(TEXT_MODEL_MAGIC) {
+        return Ok(AnyModelFile::Text(load_text_model(path)?));
+    }
+    if bytes.starts_with(MODEL_MAGIC) {
+        return Ok(AnyModelFile::Mlp(load_model(path)?));
+    }
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        let text = String::from_utf8_lossy(&bytes);
+        if text.contains("\"mm-ai-train-engine-text-model\"") {
+            return Ok(AnyModelFile::Text(load_text_model_json(path)?));
+        }
+        return Ok(AnyModelFile::Mlp(load_model_json(path)?));
+    }
+    Err(Error::Checkpoint(format!(
+        "{} is not a model file saved by mm-ai-train (bad magic)",
+        path.display()
+    )))
+}

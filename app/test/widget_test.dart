@@ -23,6 +23,20 @@ void main() {
     expect(find.text('Train a model'), findsOneWidget);
   });
 
+  testWidgets('startup first frame has no exception (phone, dark)',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 2.0;
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+    await tester.pumpWidget(const MmApp());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+    expect(find.text('Train a model'), findsOneWidget);
+  });
+
   testWidgets('desktop width uses navigation rail', (tester) async {
     tester.view.physicalSize = const Size(1200, 800);
     tester.view.devicePixelRatio = 1.0;

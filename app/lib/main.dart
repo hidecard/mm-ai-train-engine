@@ -6,6 +6,7 @@
 /// the Rust CLI (`mm-ai-train`) loads.
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -14,7 +15,29 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 import 'trainer.dart';
 
-void main() => runApp(const MmApp());
+void main() {
+  // Never exit silently on a startup/build error: show it on screen so
+  // it can be reported (the v0.1.0 APK exited immediately on a phone
+  // with nothing visible to diagnose).
+  FlutterError.onError = FlutterError.presentError;
+  ErrorWidget.builder = (details) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: Material(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: SingleChildScrollView(
+              child: Text(
+                'Mm AI Train Engine hit an error:\n\n${details.exceptionAsString()}',
+              ),
+            ),
+          ),
+        ),
+      );
+  runZonedGuarded(
+    () => runApp(const MmApp()),
+    (error, stack) => debugPrint('Uncaught error: $error\n$stack'),
+  );
+}
 
 class MmApp extends StatelessWidget {
   const MmApp({super.key});

@@ -2,7 +2,15 @@
     <application
         android:label="Mm AI Train Engine"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:extractNativeLibs="true">
+        <!-- v0.1.0 APK exited immediately on Smith's phone. Impeller's
+             Vulkan backend crashes at startup on some GPU drivers;
+             fall back to the Skia/OpenGL renderer (this is a simple
+             form/chat UI, no Impeller performance need). -->
+        <meta-data
+            android:name="io.flutter.embedding.android.EnableImpeller"
+            android:value="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

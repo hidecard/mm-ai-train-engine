@@ -17,6 +17,10 @@
 //!   (any UTF-8, incl. Myanmar; no unknown tokens).
 //! - [`gpt`] — tiny decoder-only Transformer (causal multi-head attention,
 //!   pre-LN, GELU MLP) for text / Q&A training and generation.
+//! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
+//!   for grayscale image classification.
+//! - [`image`] — PGM/PPM loaders, folder-per-class datasets, synthetic
+//!   shapes generator.
 //! - [`optim`] — SGD with momentum, AdamW.
 //! - [`data`] — [`data::Dataset`] + [`data::DataLoader`] (batching, seeded
 //!   shuffle).
@@ -57,10 +61,12 @@
 //! with a descriptive [`error::Error`] instead of panicking on bad input.
 
 pub mod checkpoint;
+pub mod cnn;
 pub mod data;
 pub mod error;
 pub mod formats;
 pub mod gpt;
+pub mod image;
 pub mod nn;
 pub mod optim;
 pub mod rng;

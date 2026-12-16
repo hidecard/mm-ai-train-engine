@@ -1157,12 +1157,17 @@ pub enum AnyModelFile {
     Mlp(ModelFile),
     /// Tiny GPT text model.
     Text(TextModelFile),
+    /// Small CNN image-classification model.
+    Image(ImageModelFile),
 }
 
 /// Load a model file of either kind, sniffing magic bytes / JSON format.
 pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
     let path = path.as_ref();
     let bytes = std::fs::read(path)?;
+    if bytes.starts_with(IMAGE_MODEL_MAGIC) {
+        return Ok(AnyModelFile::Image(load_image_model(path)?));
+    }
     if bytes.starts_with(TEXT_MODEL_MAGIC) {
         return Ok(AnyModelFile::Text(load_text_model(path)?));
     }
@@ -1171,6 +1176,9 @@ pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
     }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
         let text = String::from_utf8_lossy(&bytes);
+        if text.contains("\"mm-ai-train-engine-image-model\"") {
+            return Ok(AnyModelFile::Image(load_image_model_json(path)?));
+        }
         if text.contains("\"mm-ai-train-engine-text-model\"") {
             return Ok(AnyModelFile::Text(load_text_model_json(path)?));
         }
@@ -1180,4 +1188,276 @@ pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
         "{} is not a model file saved by mm-ai-train (bad magic)",
         path.display()
     )))
+}
+
+// ------------------------------------------------------- image model file
+//
+// Small CNN + class names in one self-contained file.
+// Binary magic "MMI1", version 1 (little-endian):
+//   config: input_size, channels1, channels2, num_classes (u32 each)
+//   class_names: string list
+//   final_loss f64, has_accuracy u8, final_accuracy f64, train_images u32
+//   params: u32 count, then per param as in the MMT1 format above.
+// JSON twin: {"format": "mm-ai-train-engine-image-model", ...}.
+
+use crate::cnn::{Cnn, CnnConfig};
+
+const IMAGE_MODEL_MAGIC: &[u8; 4] = b"MMI1";
+const IMAGE_MODEL_VERSION: u32 = 1;
+
+/// A trained CNN plus its class names and training metadata.
+#[derive(Debug, Clone)]
+pub struct ImageModelFile {
+    pub config: CnnConfig,
+    pub class_names: Vec<String>,
+    pub final_loss: f64,
+    /// Held-out (or train, if no split) accuracy at end of training.
+    pub final_accuracy: Option<f64>,
+    /// Number of training images.
+    pub train_images: usize,
+    pub params: Vec<Param>,
+}
+
+impl ImageModelFile {
+    pub fn param_count(&self) -> usize {
+        self.params.iter().map(|p| p.numel()).sum()
+    }
+
+    pub fn to_cnn(&self) -> Result<Cnn> {
+        if self.class_names.len() != self.config.num_classes {
+            return Err(Error::Checkpoint(format!(
+                "image model has {} class names for {} classes",
+                self.class_names.len(),
+                self.config.num_classes
+            )));
+        }
+        Cnn::from_params(self.config, self.params.clone())
+    }
+}
+
+fn write_params_json(out: &mut String, params: &[Param]) {
+    out.push_str("  \"params\": [\n");
+    for (i, param) in params.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{\"name\": {}, \"shape\": [{}], \"data\": {}}}{}\n",
+            json_escape(&param.name),
+            param
+                .shape
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            json_f32_list(&param.data),
+            if i + 1 < params.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+}
+
+fn read_params_json(obj: &[(String, Json)]) -> Result<Vec<Param>> {
+    let param_items = match json_get(obj, "params")? {
+        Json::Arr(items) => items,
+        _ => return json_err("model json: params must be an array"),
+    };
+    let mut params = Vec::with_capacity(param_items.len());
+    for item in param_items {
+        let entry = match item {
+            Json::Obj(entries) => entries,
+            _ => return json_err("model json: each param must be an object"),
+        };
+        let name = json_as_str(json_get(entry, "name")?, "name")?;
+        let shape = json_as_usize_list(json_get(entry, "shape")?, "shape")?;
+        let data = json_as_f32_list(json_get(entry, "data")?, "data")?;
+        params.push(Param::new(name, shape, data)?);
+    }
+    Ok(params)
+}
+
+/// Save an [`ImageModelFile`] in the binary MMI1 format.
+pub fn save_image_model(path: impl AsRef<Path>, model: &ImageModelFile) -> Result<()> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(IMAGE_MODEL_MAGIC);
+    buf.extend_from_slice(&IMAGE_MODEL_VERSION.to_le_bytes());
+    for value in [
+        model.config.input_size,
+        model.config.channels1,
+        model.config.channels2,
+        model.config.num_classes,
+    ] {
+        buf.extend_from_slice(&(value as u32).to_le_bytes());
+    }
+    write_string_list(&mut buf, &model.class_names);
+    buf.extend_from_slice(&model.final_loss.to_le_bytes());
+    buf.push(model.final_accuracy.is_some() as u8);
+    buf.extend_from_slice(&model.final_accuracy.unwrap_or(0.0).to_le_bytes());
+    buf.extend_from_slice(&(model.train_images as u32).to_le_bytes());
+    write_params(&mut buf, &model.params);
+    create_parent_dirs(path.as_ref())?;
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+/// Load an [`ImageModelFile`] saved by [`save_image_model`].
+pub fn load_image_model(path: impl AsRef<Path>) -> Result<ImageModelFile> {
+    let mut bytes = Vec::new();
+    File::open(path)?.read_to_end(&mut bytes)?;
+    let mut cursor = Cursor {
+        bytes: &bytes,
+        pos: 0,
+    };
+    let magic = cursor.take(4)?;
+    if magic != IMAGE_MODEL_MAGIC {
+        return Err(Error::Checkpoint(format!(
+            "bad magic {magic:?}, expected MMI1 image model file"
+        )));
+    }
+    let version = cursor.u32()?;
+    if version != IMAGE_MODEL_VERSION {
+        return Err(Error::Checkpoint(format!(
+            "unsupported image model file version {version}"
+        )));
+    }
+    let config = CnnConfig {
+        input_size: cursor.u32()? as usize,
+        channels1: cursor.u32()? as usize,
+        channels2: cursor.u32()? as usize,
+        num_classes: cursor.u32()? as usize,
+    };
+    config.validate()?;
+    let class_names = cursor.string_list()?;
+    let final_loss = cursor.f64()?;
+    let has_accuracy = cursor.u8()? != 0;
+    let accuracy_value = cursor.f64()?;
+    let final_accuracy = if has_accuracy {
+        Some(accuracy_value)
+    } else {
+        None
+    };
+    let train_images = cursor.u32()? as usize;
+    let params = read_params(&mut cursor)?;
+    if cursor.pos != bytes.len() {
+        return Err(Error::Checkpoint(format!(
+            "{} trailing bytes after image model file",
+            bytes.len() - cursor.pos
+        )));
+    }
+    let model = ImageModelFile {
+        config,
+        class_names,
+        final_loss,
+        final_accuracy,
+        train_images,
+        params,
+    };
+    model.to_cnn()?;
+    Ok(model)
+}
+
+/// Save an [`ImageModelFile`] as human-readable JSON.
+pub fn save_image_model_json(path: impl AsRef<Path>, model: &ImageModelFile) -> Result<()> {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str("  \"format\": \"mm-ai-train-engine-image-model\",\n");
+    out.push_str("  \"version\": 1,\n");
+    out.push_str("  \"task\": \"image-classification\",\n");
+    out.push_str(&format!(
+        "  \"config\": {{\"input_size\": {}, \"channels1\": {}, \"channels2\": {}, \"num_classes\": {}}},\n",
+        model.config.input_size,
+        model.config.channels1,
+        model.config.channels2,
+        model.config.num_classes
+    ));
+    out.push_str(&format!(
+        "  \"class_names\": {},\n",
+        json_string_list(&model.class_names)
+    ));
+    out.push_str(&format!("  \"final_loss\": {:?},\n", model.final_loss));
+    match model.final_accuracy {
+        Some(acc) => out.push_str(&format!("  \"final_accuracy\": {acc:?},\n")),
+        None => out.push_str("  \"final_accuracy\": null,\n"),
+    }
+    out.push_str(&format!("  \"train_images\": {},\n", model.train_images));
+    write_params_json(&mut out, &model.params);
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Load an [`ImageModelFile`] from JSON written by [`save_image_model_json`].
+pub fn load_image_model_json(path: impl AsRef<Path>) -> Result<ImageModelFile> {
+    let text = std::fs::read_to_string(path)?;
+    let value = parse_json_document(&text)?;
+    let obj = match &value {
+        Json::Obj(entries) => entries,
+        _ => return json_err("image model json: top level must be an object"),
+    };
+    let format = json_as_str(json_get(obj, "format")?, "format")?;
+    if format != "mm-ai-train-engine-image-model" {
+        return json_err(format!("image model json: unknown format {format:?}"));
+    }
+    let config_obj = match json_get(obj, "config")? {
+        Json::Obj(entries) => entries,
+        _ => return json_err("image model json: config must be an object"),
+    };
+    let config = CnnConfig {
+        input_size: json_as_usize(json_get(config_obj, "input_size")?, "input_size")?,
+        channels1: json_as_usize(json_get(config_obj, "channels1")?, "channels1")?,
+        channels2: json_as_usize(json_get(config_obj, "channels2")?, "channels2")?,
+        num_classes: json_as_usize(json_get(config_obj, "num_classes")?, "num_classes")?,
+    };
+    config.validate()?;
+    let class_names = json_as_string_list(json_get(obj, "class_names")?, "class_names")?;
+    let final_loss = match json_get(obj, "final_loss")? {
+        Json::Num(n) => *n,
+        _ => return json_err("image model json: final_loss must be a number"),
+    };
+    let final_accuracy = match json_get(obj, "final_accuracy")? {
+        Json::Num(n) => Some(*n),
+        Json::Null => None,
+        _ => return json_err("image model json: final_accuracy must be a number or null"),
+    };
+    let train_images = json_as_usize(json_get(obj, "train_images")?, "train_images")?;
+    let params = read_params_json(obj)?;
+    let model = ImageModelFile {
+        config,
+        class_names,
+        final_loss,
+        final_accuracy,
+        train_images,
+        params,
+    };
+    model.to_cnn()?;
+    Ok(model)
+}
+
+/// Save an image model choosing format by extension (`.json` = JSON).
+pub fn save_image_model_any(path: impl AsRef<Path>, model: &ImageModelFile) -> Result<()> {
+    let path = path.as_ref();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        save_image_model_json(path, model)
+    } else {
+        save_image_model(path, model)
+    }
+}
+
+/// Load an image model saved by [`save_image_model_any`].
+pub fn load_image_model_any(path: impl AsRef<Path>) -> Result<ImageModelFile> {
+    let path = path.as_ref();
+    let is_json_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json_ext {
+        return load_image_model_json(path);
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        return load_image_model_json(path);
+    }
+    load_image_model(path)
 }

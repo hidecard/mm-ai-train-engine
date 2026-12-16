@@ -1,0 +1,483 @@
+//! Grayscale image loading and synthetic shape data for the CNN.
+//!
+//! Supported formats (own std-only parsers, no image crate):
+//! - PGM: `P2` (ASCII) and `P5` (binary), any maxval up to 65535.
+//! - PPM: `P3` (ASCII) and `P6` (binary), converted to grayscale with
+//!   the ITU-R BT.601 luma weights `0.299 R + 0.587 G + 0.114 B`.
+//!
+//! Pixels are normalized to `0.0..=1.0`. Datasets are **folder-per-class**:
+//! one sub-directory per class, image files inside it:
+//!
+//! ```text
+//! data/
+//!   circle/  img001.pgm  img002.ppm ...
+//!   square/  ...
+//!   triangle/ ...
+//! ```
+//!
+//! Class order is alphabetical by folder name; files are sorted by name,
+//! so loading is deterministic. Every image is resized (bilinear) to the
+//! model's fixed square input size — aspect ratio is not preserved.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{shape_err, Error, Result};
+use crate::rng::Rng;
+
+/// A grayscale image, pixels normalized to `0.0..=1.0`, row-major.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrayImage {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<f32>,
+}
+
+impl GrayImage {
+    pub fn new(width: usize, height: usize, pixels: Vec<f32>) -> Result<Self> {
+        if width == 0 || height == 0 || pixels.len() != width * height {
+            return shape_err(format!(
+                "image {width}x{height} needs {} pixels, got {}",
+                width * height,
+                pixels.len()
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Bilinear resize to `size x size` (aspect ratio not preserved).
+    pub fn resized_square(&self, size: usize) -> GrayImage {
+        if self.width == size && self.height == size {
+            return self.clone();
+        }
+        let mut pixels = vec![0.0f32; size * size];
+        for oy in 0..size {
+            // Map output pixel centers back into source coordinates.
+            let sy = (oy as f32 + 0.5) * self.height as f32 / size as f32 - 0.5;
+            let y0 = sy.floor().clamp(0.0, (self.height - 1) as f32) as usize;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+            for ox in 0..size {
+                let sx = (ox as f32 + 0.5) * self.width as f32 / size as f32 - 0.5;
+                let x0 = sx.floor().clamp(0.0, (self.width - 1) as f32) as usize;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+                let top = self.pixels[y0 * self.width + x0] * (1.0 - fx)
+                    + self.pixels[y0 * self.width + x1] * fx;
+                let bottom = self.pixels[y1 * self.width + x0] * (1.0 - fx)
+                    + self.pixels[y1 * self.width + x1] * fx;
+                pixels[oy * size + ox] = top * (1.0 - fy) + bottom * fy;
+            }
+        }
+        GrayImage {
+            width: size,
+            height: size,
+            pixels,
+        }
+    }
+}
+
+fn image_err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error::ShapeMismatch(msg.into()))
+}
+
+/// Whitespace/comment-skipping tokenizer over the PNM header (and ASCII
+/// raster). `#` starts a comment to end-of-line, per the Netpbm spec.
+struct PnmReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PnmReader<'a> {
+    fn next_token(&mut self) -> Option<String> {
+        loop {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'#' {
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && !self.bytes[self.pos].is_ascii_whitespace()
+            && self.bytes[self.pos] != b'#'
+        {
+            self.pos += 1;
+        }
+        Some(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+    }
+
+    fn next_usize(&mut self, what: &str) -> Result<usize> {
+        let token = self
+            .next_token()
+            .ok_or_else(|| Error::ShapeMismatch(format!("image: missing {what}")))?;
+        token
+            .parse::<usize>()
+            .map_err(|_| Error::ShapeMismatch(format!("image: bad {what} {token:?}")))
+    }
+
+    /// After the header, exactly one whitespace byte precedes a binary
+    /// raster; `next_token` stopped on it, so step over it.
+    fn binary_raster(&mut self) -> &'a [u8] {
+        if self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+        &self.bytes[self.pos..]
+    }
+}
+
+/// Parse a PGM (P2/P5) or PPM (P3/P6) image from bytes, as grayscale
+/// normalized to `0.0..=1.0`.
+pub fn parse_pnm(bytes: &[u8]) -> Result<GrayImage> {
+    let mut reader = PnmReader { bytes, pos: 0 };
+    let magic = reader
+        .next_token()
+        .ok_or_else(|| Error::ShapeMismatch("image: empty file".into()))?;
+    let (color, binary) = match magic.as_str() {
+        "P2" => (false, false),
+        "P5" => (false, true),
+        "P3" => (true, false),
+        "P6" => (true, true),
+        other => {
+            return image_err(format!(
+                "unsupported image format {other:?}: use PGM (P2/P5) or PPM (P3/P6)"
+            ))
+        }
+    };
+    let width = reader.next_usize("width")?;
+    let height = reader.next_usize("height")?;
+    let maxval = reader.next_usize("maxval")?;
+    if width == 0 || height == 0 {
+        return image_err(format!("image: bad dimensions {width}x{height}"));
+    }
+    if maxval == 0 || maxval > 65535 {
+        return image_err(format!("image: bad maxval {maxval} (must be 1..=65535)"));
+    }
+    let channels = if color { 3 } else { 1 };
+    let count = width * height * channels;
+    let mut samples: Vec<f32> = Vec::with_capacity(count);
+    if binary {
+        let raster = reader.binary_raster();
+        if maxval < 256 {
+            if raster.len() < count {
+                return image_err(format!(
+                    "image: truncated raster ({} bytes, need {count})",
+                    raster.len()
+                ));
+            }
+            samples.extend(raster[..count].iter().map(|&b| b as f32 / maxval as f32));
+        } else {
+            if raster.len() < count * 2 {
+                return image_err(format!(
+                    "image: truncated 16-bit raster ({} bytes, need {})",
+                    raster.len(),
+                    count * 2
+                ));
+            }
+            for i in 0..count {
+                let v = u16::from_be_bytes([raster[2 * i], raster[2 * i + 1]]);
+                samples.push(v as f32 / maxval as f32);
+            }
+        }
+    } else {
+        for _ in 0..count {
+            let value = reader.next_usize("pixel value")?;
+            if value > maxval {
+                return image_err(format!("image: pixel {value} exceeds maxval {maxval}"));
+            }
+            samples.push(value as f32 / maxval as f32);
+        }
+    }
+    let pixels = if color {
+        samples
+            .chunks_exact(3)
+            .map(|rgb| 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
+            .collect()
+    } else {
+        samples
+    };
+    GrayImage::new(width, height, pixels)
+}
+
+/// Load a PGM/PPM image file as grayscale.
+pub fn load_image(path: impl AsRef<Path>) -> Result<GrayImage> {
+    let bytes = std::fs::read(path.as_ref())?;
+    parse_pnm(&bytes).map_err(|e| Error::ShapeMismatch(format!("{}: {e}", path.as_ref().display())))
+}
+
+/// Write a grayscale image as binary PGM (P5, maxval 255).
+pub fn save_pgm(path: impl AsRef<Path>, image: &GrayImage) -> Result<()> {
+    let mut buf = format!("P5\n{} {}\n255\n", image.width, image.height).into_bytes();
+    buf.extend(
+        image
+            .pixels
+            .iter()
+            .map(|&p| (p.clamp(0.0, 1.0) * 255.0).round() as u8),
+    );
+    if let Some(parent) = path.as_ref().parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, buf)?;
+    Ok(())
+}
+
+/// A labeled image dataset at a fixed square size.
+#[derive(Debug, Clone)]
+pub struct ImageDataset {
+    /// Square input size (images are `size x size`).
+    pub size: usize,
+    pub class_names: Vec<String>,
+    /// Flat normalized pixels, one `size*size` row per image.
+    pub images: Vec<Vec<f32>>,
+    pub labels: Vec<usize>,
+}
+
+impl ImageDataset {
+    pub fn len(&self) -> usize {
+        self.labels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.labels.is_empty()
+    }
+
+    pub fn num_classes(&self) -> usize {
+        self.class_names.len()
+    }
+
+    pub fn class_counts(&self) -> Vec<usize> {
+        let mut counts = vec![0usize; self.class_names.len()];
+        for &label in &self.labels {
+            counts[label] += 1;
+        }
+        counts
+    }
+}
+
+fn is_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pgm") || e.eq_ignore_ascii_case("ppm"))
+}
+
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    Ok(entries)
+}
+
+/// Load a folder-per-class dataset: each sub-directory of `root` is a
+/// class (alphabetical order), containing `.pgm`/`.ppm` images, resized
+/// to `size x size` grayscale.
+pub fn load_folder_dataset(root: impl AsRef<Path>, size: usize) -> Result<ImageDataset> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return image_err(format!(
+            "{} is not a folder-per-class dataset directory \
+             (expected one sub-folder per class with .pgm/.ppm images)",
+            root.display()
+        ));
+    }
+    let mut class_names = Vec::new();
+    let mut images = Vec::new();
+    let mut labels = Vec::new();
+    for class_dir in sorted_entries(root)? {
+        if !class_dir.is_dir() {
+            continue;
+        }
+        let class_name = class_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let label = class_names.len();
+        let mut found = 0usize;
+        for file in sorted_entries(&class_dir)? {
+            if file.is_file() && is_image_file(&file) {
+                let image = load_image(&file)?.resized_square(size);
+                images.push(image.pixels);
+                labels.push(label);
+                found += 1;
+            }
+        }
+        if found == 0 {
+            return image_err(format!(
+                "class folder {} has no .pgm/.ppm images",
+                class_dir.display()
+            ));
+        }
+        class_names.push(class_name);
+    }
+    if class_names.len() < 2 {
+        return image_err(format!(
+            "{}: need at least 2 class folders, found {}",
+            root.display(),
+            class_names.len()
+        ));
+    }
+    Ok(ImageDataset {
+        size,
+        class_names,
+        images,
+        labels,
+    })
+}
+
+// ------------------------------------------------------- synthetic shapes
+
+/// Shapes drawn by [`synthetic_shapes`].
+pub const SHAPE_CLASSES: [&str; 3] = ["circle", "square", "triangle"];
+
+/// Generate a synthetic shapes dataset: bright filled circle / square /
+/// triangle on a dark background with random position, size, brightness
+/// and pixel noise. Deterministic for a fixed `seed`. `per_class` images
+/// of each of the 3 classes at `size x size`.
+pub fn synthetic_shapes(size: usize, per_class: usize, seed: u64) -> ImageDataset {
+    let mut rng = Rng::new(seed);
+    let mut images = Vec::with_capacity(per_class * 3);
+    let mut labels = Vec::with_capacity(per_class * 3);
+    for (label, _) in SHAPE_CLASSES.iter().enumerate() {
+        for _ in 0..per_class {
+            images.push(draw_shape(size, label, &mut rng));
+            labels.push(label);
+        }
+    }
+    ImageDataset {
+        size,
+        class_names: SHAPE_CLASSES.iter().map(|s| s.to_string()).collect(),
+        images,
+        labels,
+    }
+}
+
+fn draw_shape(size: usize, label: usize, rng: &mut Rng) -> Vec<f32> {
+    let s = size as f32;
+    let cx = rng.uniform(0.35, 0.65) * s;
+    let cy = rng.uniform(0.35, 0.65) * s;
+    let r = rng.uniform(0.22, 0.36) * s;
+    let brightness = rng.uniform(0.75, 1.0);
+    let background = rng.uniform(0.0, 0.08);
+    let mut pixels = vec![0.0f32; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let inside = match label {
+                // circle
+                0 => (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r,
+                // square
+                1 => (px - cx).abs() <= r && (py - cy).abs() <= r,
+                // triangle: apex top, base bottom (barycentric sign test)
+                _ => {
+                    let (ax, ay) = (cx, cy - r);
+                    let (bx, by) = (cx - r, cy + r);
+                    let (dx, dy) = (cx + r, cy + r);
+                    let sign = |x1: f32, y1: f32, x2: f32, y2: f32| {
+                        (px - x2) * (y1 - y2) - (x1 - x2) * (py - y2)
+                    };
+                    let d1 = sign(ax, ay, bx, by);
+                    let d2 = sign(bx, by, dx, dy);
+                    let d3 = sign(dx, dy, ax, ay);
+                    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+                    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+                    !(has_neg && has_pos)
+                }
+            };
+            let base = if inside { brightness } else { background };
+            pixels[y * size + x] = (base + rng.uniform(-0.05, 0.05)).clamp(0.0, 1.0);
+        }
+    }
+    pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pgm_ascii_and_binary() {
+        let ascii = parse_pnm(b"P2\n# comment\n3 2\n255\n0 128 255 255 128 0\n").unwrap();
+        assert_eq!((ascii.width, ascii.height), (3, 2));
+        assert!((ascii.pixels[1] - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(ascii.pixels[2], 1.0);
+
+        let mut binary = b"P5\n3 2\n255\n".to_vec();
+        binary.extend([0u8, 128, 255, 255, 128, 0]);
+        assert_eq!(parse_pnm(&binary).unwrap(), ascii);
+
+        // maxval scaling + 16-bit binary.
+        let scaled = parse_pnm(b"P2\n2 1\n15\n15 3\n").unwrap();
+        assert_eq!(scaled.pixels, vec![1.0, 0.2]);
+        let mut wide = b"P5\n1 1\n65535\n".to_vec();
+        wide.extend([0x80u8, 0x00]);
+        let wide = parse_pnm(&wide).unwrap();
+        assert!((wide.pixels[0] - 32768.0 / 65535.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_ppm_converts_to_grayscale() {
+        // Pure red, green, blue, white at maxval 255.
+        let img = parse_pnm(b"P3\n4 1\n255\n255 0 0  0 255 0  0 0 255  255 255 255\n").unwrap();
+        assert!((img.pixels[0] - 0.299).abs() < 1e-6);
+        assert!((img.pixels[1] - 0.587).abs() < 1e-6);
+        assert!((img.pixels[2] - 0.114).abs() < 1e-6);
+        assert!((img.pixels[3] - 1.0).abs() < 1e-6);
+
+        let mut binary = b"P6\n1 1\n255\n".to_vec();
+        binary.extend([255u8, 0, 0]);
+        assert!((parse_pnm(&binary).unwrap().pixels[0] - 0.299).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_rejects_garbage_and_truncation() {
+        assert!(parse_pnm(b"not an image").is_err());
+        assert!(parse_pnm(b"P5\n4 4\n255\n\x01\x02").is_err());
+        assert!(parse_pnm(b"P2\n2 2\n255\n1 2 3\n").is_err());
+        assert!(parse_pnm(b"P2\n1 1\n0\n0\n").is_err());
+        assert!(parse_pnm(b"").is_err());
+    }
+
+    #[test]
+    fn resize_square_bilinear() {
+        let img = GrayImage::new(2, 2, vec![0.0, 1.0, 1.0, 0.0]).unwrap();
+        let big = img.resized_square(4);
+        assert_eq!((big.width, big.height), (4, 4));
+        assert!(big.pixels.iter().all(|p| (0.0..=1.0).contains(p)));
+        // Same size is identity.
+        assert_eq!(img.resized_square(2), img);
+        // Downscale a constant image stays constant.
+        let flat = GrayImage::new(8, 8, vec![0.5; 64]).unwrap();
+        assert!(flat
+            .resized_square(4)
+            .pixels
+            .iter()
+            .all(|p| (*p - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn synthetic_shapes_deterministic_and_balanced() {
+        let a = synthetic_shapes(16, 5, 42);
+        let b = synthetic_shapes(16, 5, 42);
+        assert_eq!(a.images, b.images);
+        assert_eq!(a.class_counts(), vec![5, 5, 5]);
+        assert_eq!(a.class_names, vec!["circle", "square", "triangle"]);
+        // Shapes are bright on dark: mean well above background, below full.
+        for image in &a.images {
+            let mean = image.iter().sum::<f32>() / image.len() as f32;
+            assert!((0.05..0.6).contains(&mean), "mean {mean}");
+        }
+    }
+}

@@ -354,3 +354,59 @@ fn gradcheck_causal_attention() {
         tape.sum(weighted)
     });
 }
+
+#[test]
+fn gradcheck_conv2d() {
+    // loss = sum(conv2d(x, w, b, stride=2, padding=1) * weights):
+    // grads wrt input, kernel and bias, with overlapping windows and
+    // zero padding both exercised. Values are small/deterministic.
+    let gen = |n: usize, seed: f32| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i as f32 + seed) * 0.37).sin()) * 0.8)
+            .collect()
+    };
+    let x = (gen(2 * 2 * 4 * 5, 1.0), vec![2, 2, 4, 5]); // [N, Cin, H, W]
+    let w = (gen(3 * 2 * 3 * 2, 7.0), vec![3, 2, 3, 2]); // [Cout, Cin, KH, KW]
+    let b = (vec![0.2, -0.4, 0.1], vec![3]);
+    // Output: Hout=(4+2-3)/2+1=2, Wout=(5+2-2)/2+1=3 -> [2, 3, 2, 3]
+    let weights = gen(2 * 3 * 2 * 3, 3.0);
+    check("conv2d", &[x, w, b], &move |tape, ids| {
+        let y = tape.conv2d(ids[0], ids[1], ids[2], 2, 1)?;
+        assert_eq!(tape.shape(y).unwrap(), &[2, 3, 2, 3]);
+        let wt = tape.leaf(weights.clone(), vec![2, 3, 2, 3])?;
+        let weighted = tape.mul(y, wt)?;
+        tape.sum(weighted)
+    });
+}
+
+#[test]
+fn gradcheck_max_pool2d_and_reshape() {
+    // Distinct values (no ties) so finite differences are valid;
+    // overlapping windows (kernel 2, stride 1) exercise grad routing.
+    let x = (
+        vec![
+            0.3, -1.2, 2.1, 0.7, //
+            1.9, -0.4, 0.2, 2.8, //
+            -2.3, 1.1, -0.9, 0.5, //
+            0.9, -1.7, 2.4, -0.1, // second sample
+            1.3, 0.4, -2.0, 1.6, //
+            -0.8, 2.2, 0.6, -1.4, //
+            2.9, -0.3, 1.8, 0.1, //
+            -1.9, 0.8, -2.6, 1.2,
+        ],
+        vec![2, 1, 4, 4],
+    );
+    check("maxpool-reshape", &[x], &|tape, ids| {
+        let pooled = tape.max_pool2d(ids[0], 2, 1)?; // [2, 1, 3, 3]
+        let flat = tape.reshape(pooled, vec![2, 9])?;
+        let w = tape.leaf(
+            vec![
+                1.0, -2.0, 0.5, 0.3, 1.5, -1.0, 2.0, 0.0, -0.5, //
+                0.7, -1.3, 0.2, 0.9, -0.4, 1.8, -0.6, 1.1, -2.2,
+            ],
+            vec![2, 9],
+        )?;
+        let weighted = tape.mul(flat, w)?;
+        tape.sum(weighted)
+    });
+}

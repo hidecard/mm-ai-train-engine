@@ -135,6 +135,7 @@ fn tiny_gpt_learns_qa_and_model_file_round_trips() {
         match load_any_model(&path).unwrap() {
             AnyModelFile::Text(_) => {}
             AnyModelFile::Mlp(_) => panic!("text model sniffed as MLP"),
+            AnyModelFile::Image(_) => panic!("text model sniffed as image"),
         }
         let _ = std::fs::remove_file(&path);
     }

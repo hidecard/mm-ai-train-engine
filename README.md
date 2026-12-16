@@ -1,6 +1,6 @@
 # Mm AI Train Engine
 
-Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL/text with custom output — no framework, no API key. Tensor + autodiff + MLP + tiny GPT (Transformer) + AdamW, cross-platform.
+Mm AI Train Engine — free offline AI training engine & CLI tool written from scratch in pure Rust. Train models from CSV/JSONL/text/images with custom output — no framework, no API key. Tensor + autodiff + MLP + tiny GPT (Transformer) + small CNN (conv2d) + AdamW, cross-platform.
 
 **Std only, zero external crates** for the engine and CLI: tensor core,
 reverse-mode autodiff (backpropagation), layers, losses, optimizers,
@@ -27,6 +27,10 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   `{"question": .., "answer": ..}` JSONL ကနေ tiny GPT train ပြီး `chat` /
   `generate` နဲ့ စမ်းလို့ရပါတယ်။ Byte-level BPE tokenizer ကိုယ်တိုင်ရေးထားတာမို့
   မြန်မာစာ အပါအဝင် UTF-8 အကုန် ရပါတယ်။ Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
+- **Image training (v0.3)** — `train-image` နဲ့ folder-per-class image
+  (`.pgm`/`.ppm`) တွေကနေ small CNN train ပြီး `predict-image` နဲ့
+  ခန့်မှန်းလို့ရပါတယ်။ Dataset မရှိသေးရင် `demo-image` က synthetic
+  shapes (circle/square/triangle) နဲ့ စမ်းပြပေးပါတယ်။
 - SQL ဆိုရင် feature/label column တွေကို SELECT လုပ်ပြီး CSV/JSONL export
   ထုတ်ပြီးမှ train ရပါမယ်။ PDF ဆိုရင် text extract လုပ်ပြီး JSONL ပြောင်းပြီးမှ
   `train-text` နဲ့ train ရပါမယ်။
@@ -146,6 +150,47 @@ for learning and small personal datasets. It memorizes/pattern-matches
 your data; it is not an LLM and more epochs on a laptop will not make
 it one. Bigger `--d-model/--layers` and more data help, at CPU cost.
 
+### Image training: small CNN (v0.3)
+
+A convolutional network (conv3x3 → relu → maxpool, twice, + linear head)
+for grayscale image classification, trained from scratch on the same
+autodiff tape (conv2d/maxpool gradient-checked). Data is
+**folder-per-class** with `.pgm`/`.ppm` images (PPM is converted to
+grayscale); images are resized (bilinear) to a fixed square size.
+Class names come from folder names, or your own via `--classes`.
+A stratified held-out split reports validation accuracy.
+
+```sh
+mm-ai-train demo-image          # no dataset needed: synthetic shapes
+```
+
+```text
+mm-ai-train demo-image: synthetic shapes (circle, square, triangle), 16x16 grayscale
+data: 300 train / 150 held-out test images (generated, seed 42)
+model: CNN conv3x3(8) -> relu -> pool -> conv3x3(16) -> relu -> pool -> linear(3)
+parameters: 2019
+epoch 1/25  loss 0.947820  train accuracy 56.0%
+...
+epoch 25/25  loss 0.001702  train accuracy 100.0%
+final train loss: 0.001702
+train accuracy: 100.0%
+held-out test accuracy: 100.0% (150 images)
+```
+
+```sh
+# data/circle/*.pgm  data/square/*.pgm  data/triangle/*.pgm
+mm-ai-train train-image --data data --epochs 30 --out shapes.bin
+mm-ai-train predict-image --model shapes.bin --input test.pgm
+# input test.pgm -> prediction: circle (probabilities: circle=0.9987, ...)
+```
+
+Options: `--size --channels 8,16 --classes --val-split --lr --batch
+--seed`. `inspect` and `export` (bin ↔ JSON) work for image models too.
+Honest limits: small grayscale images only (no PNG/JPEG decoder, no
+color channels, no augmentation), CPU single-threaded, fixed two-conv
+architecture. Convert photos to PGM/PPM first (e.g. ImageMagick
+`convert photo.jpg -resize 32x32! -colorspace Gray photo.pgm`).
+
 ### You define the output, you choose the save target
 
 - `--task classification|regression` — softmax + cross-entropy, or linear + MSE.
@@ -226,6 +271,13 @@ as `Question: ...\nAnswer: ...` + `<eos>`). Train with `train-text`,
 not the numeric `train` (which rejects text records with a pointer to
 `train-text`). Raw `.txt` files work too.
 
+### Images — supported now (v0.3, small CNN)
+
+Folder-per-class `.pgm` (P2/P5) / `.ppm` (P3/P6) images; PPM becomes
+grayscale (BT.601 luma), pixels normalized to 0..1, bilinear-resized to
+`--size`. Train with `train-image`, predict with `predict-image`. No
+PNG/JPEG support — convert first, we don't pretend otherwise.
+
 ### SQL — export first (honest pipeline, no fake parser)
 
 1. `SELECT` exactly the feature columns and the label/target column.
@@ -248,17 +300,19 @@ A direct SQLite reader is a later stage; it will feed the same `Dataset`.
 
 | Module | What it does |
 |---|---|
-| `src/tape.rs` | Tensor core + reverse-mode autodiff (arena tape, backprop sweep). Ops: add/sub with bias-row broadcasting, mul, matmul, transpose, relu/tanh/sigmoid/gelu, sum/mean, scale, MSE, softmax cross-entropy, embedding, layer norm, row softmax, column slice/concat. |
+| `src/tape.rs` | Tensor core + reverse-mode autodiff (arena tape, backprop sweep). Ops: add/sub with bias-row broadcasting, mul, matmul, transpose, relu/tanh/sigmoid/gelu, sum/mean, scale, MSE, softmax cross-entropy, embedding, layer norm, row softmax, column slice/concat, conv2d, max-pool, reshape. |
 | `src/nn.rs` | `Param`, `Linear` (`y = x@W + b`), `Mlp` builder, He/Xavier init. |
 | `src/tokenizer.rs` | Byte-level BPE tokenizer trained on your text (word pre-tokenization, `<eos>` special token). |
 | `src/gpt.rs` | Tiny GPT: causal multi-head attention, pre-LN blocks, GELU MLP, AdamW training, temperature/top-k generation. |
+| `src/cnn.rs` | Small CNN: conv3x3 → relu → maxpool ×2 + linear head, AdamW training, accuracy evaluation. |
+| `src/image.rs` | PGM/PPM parsers, grayscale + bilinear resize, folder-per-class datasets, synthetic shapes generator. |
 | `src/optim.rs` | SGD with momentum, AdamW. |
 | `src/data.rs` | `Dataset` + `DataLoader` (mini-batches, seeded shuffle). |
 | `src/formats.rs` | CSV + JSONL loaders, own std-only parsers. |
-| `src/checkpoint.rs` | Binary (MMT1 MLP / MMG1 text) + JSON model files with metadata; platform-independent little-endian layout. |
+| `src/checkpoint.rs` | Binary (MMT1 MLP / MMG1 text / MMI1 image) + JSON model files with metadata; platform-independent little-endian layout. |
 | `src/train.rs` | Epoch helpers: forward → loss → backward → optimizer step. |
 | `src/rng.rs` | Deterministic xorshift64* RNG. Same seed ⇒ same run. |
-| `src/bin/mm-ai-train.rs` | The CLI tool: train / train-text / generate / chat / predict / inspect / export / bot / demo. |
+| `src/bin/mm-ai-train.rs` | The CLI tool: train / train-text / generate / chat / train-image / predict-image / demo-image / predict / inspect / export / bot / demo. |
 | `app/lib/` | Flutter app: pure-Dart model inference + trainer + two-page UI. |
 
 Errors are values: fallible operations return `Result` with clear messages
@@ -281,11 +335,17 @@ cd app && flutter analyze && flutter test
   for matmul, add-broadcast, sub/scale, mul, relu, tanh/sigmoid/transpose,
   MSE, softmax cross-entropy, a full MLP graph, and the Transformer ops:
   embedding (scatter-add), layer norm, row softmax, GELU, column
-  slice/concat, and a full causal-attention head.
+  slice/concat, a full causal-attention head, conv2d (input + kernel +
+  bias grads, stride/padding), and max-pool + reshape.
 - **Text tests**: BPE round-trip on Myanmar/English/emoji, text JSONL +
   Q&A template loading, tiny GPT learns Q&A (loss drops, correct greedy
   answers), text model binary/JSON round-trip with identical answers,
   CLI train-text → inspect → chat → export → chat end-to-end.
+- **Image tests**: PGM/PPM parsing (ASCII/binary, maxval scaling, luma),
+  folder-per-class loading, CNN held-out synthetic-shapes accuracy
+  (≥90% required, 100% in the demo), image model binary/JSON round-trip
+  with identical probabilities, CLI train-image → inspect →
+  predict-image → export end-to-end, wrong-kind model pointers.
 - **CLI end-to-end tests**: train with custom classes to a custom path →
   inspect shows the output spec → export JSON → predict/bot from JSON gives
   the same prediction as binary; regression output name; mismatch errors.
@@ -295,10 +355,11 @@ cd app && flutter analyze && flutter test
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.2)
+## Honest limitations (v0.3)
 
-- CPU only, single-threaded, `f32`; 2D-focused tensors, bias-row
-  broadcasting only; MLP + tiny GPT models (no conv yet). The GPT is
+- CPU only, single-threaded, `f32`; bias-row broadcasting only;
+  MLP + tiny GPT + small CNN models. Images are small grayscale
+  PGM/PPM only (no PNG/JPEG, no color, no augmentation). The GPT is
   tiny by design — a learning/small-data model, not an LLM. Generation
   recomputes the full context each token (no KV cache).
 - App regression training is single-output (CLI supports multi-output).
@@ -311,7 +372,9 @@ cd app && flutter analyze && flutter test
 
 1. ~~Embedding + attention / Transformer block~~ — done in v0.2
    (byte-BPE tokenizer + tiny GPT, `train-text` / `generate` / `chat`)
-2. Conv2d for image models
+2. ~~Conv2d for image models~~ — done in v0.3
+   (small CNN, PGM/PPM folder-per-class, `train-image` / `predict-image` /
+   `demo-image`)
 3. Rust core FFI inside the Flutter app (incl. text model in app);
    file picker; SQL direct reader; PDF import pipeline
 4. Telegram/web bot wrapper (needs a bot token; text chat exists since v0.2)

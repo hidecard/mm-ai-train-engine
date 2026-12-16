@@ -17,7 +17,9 @@
 //! (matrices and row vectors), which covers MLP-style models and, with
 //! embedding / layer-norm / row-softmax / slice+concat head ops, the
 //! tiny GPT in [`crate::gpt`] (a sequence is a `[tokens, d_model]` matrix).
-//! Every op returns [`Result`] — shape errors are values, not panics.
+//! Image models use 4D NCHW tensors with conv2d / max-pool / reshape ops
+//! (see [`crate::cnn`]). Every op returns [`Result`] — shape errors are
+//! values, not panics.
 
 use crate::error::{shape_err, Error, Result};
 
@@ -70,6 +72,27 @@ enum Op {
     },
     /// Concatenate two 2D tensors along columns.
     ConcatCols(TensorId, TensorId),
+    /// 2D convolution: x `[N, Cin, H, W]`, weight `[Cout, Cin, KH, KW]`,
+    /// bias `[Cout]` -> `[N, Cout, Hout, Wout]` (cross-correlation, as in
+    /// every deep-learning framework).
+    Conv2d {
+        x: TensorId,
+        weight: TensorId,
+        bias: TensorId,
+        stride: usize,
+        padding: usize,
+    },
+    /// Max pooling over square windows: `[N, C, H, W]` ->
+    /// `[N, C, Hout, Wout]`. Ties route gradient to the first maximum.
+    MaxPool2d {
+        x: TensorId,
+        kernel: usize,
+        stride: usize,
+    },
+    /// Reshape to a new shape with the same number of elements.
+    Reshape {
+        x: TensorId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -501,6 +524,200 @@ impl Tape {
         Ok(self.push(data, vec![rows, width], Op::ConcatCols(a, b)))
     }
 
+    /// 2D convolution (cross-correlation) with square stride/padding.
+    ///
+    /// `x` is `[N, Cin, H, W]`, `weight` is `[Cout, Cin, KH, KW]`,
+    /// `bias` is `[Cout]`; the result is `[N, Cout, Hout, Wout]` with
+    /// `Hout = (H + 2*padding - KH) / stride + 1` (likewise `Wout`).
+    /// Direct loops — correctness first, sized for small images.
+    pub fn conv2d(
+        &mut self,
+        x: TensorId,
+        weight: TensorId,
+        bias: TensorId,
+        stride: usize,
+        padding: usize,
+    ) -> Result<TensorId> {
+        let x_node = self.node(x)?;
+        let w_node = self.node(weight)?;
+        let b_node = self.node(bias)?;
+        if x_node.shape.len() != 4 {
+            return shape_err(format!(
+                "conv2d needs x [N, Cin, H, W], got {:?}",
+                x_node.shape
+            ));
+        }
+        if w_node.shape.len() != 4 {
+            return shape_err(format!(
+                "conv2d needs weight [Cout, Cin, KH, KW], got {:?}",
+                w_node.shape
+            ));
+        }
+        let (n, cin, h, w) = (
+            x_node.shape[0],
+            x_node.shape[1],
+            x_node.shape[2],
+            x_node.shape[3],
+        );
+        let (cout, wcin, kh, kw) = (
+            w_node.shape[0],
+            w_node.shape[1],
+            w_node.shape[2],
+            w_node.shape[3],
+        );
+        if wcin != cin {
+            return shape_err(format!(
+                "conv2d channel mismatch: x has {cin} channels, weight expects {wcin}"
+            ));
+        }
+        if b_node.shape != [cout] {
+            return shape_err(format!(
+                "conv2d bias must be [{cout}], got {:?}",
+                b_node.shape
+            ));
+        }
+        if stride == 0 {
+            return shape_err("conv2d stride must be at least 1");
+        }
+        if h + 2 * padding < kh || w + 2 * padding < kw {
+            return shape_err(format!(
+                "conv2d kernel {kh}x{kw} larger than padded input {}x{}",
+                h + 2 * padding,
+                w + 2 * padding
+            ));
+        }
+        let hout = (h + 2 * padding - kh) / stride + 1;
+        let wout = (w + 2 * padding - kw) / stride + 1;
+        let x_data = x_node.data.clone();
+        let w_data = w_node.data.clone();
+        let b_data = b_node.data.clone();
+        // Transpose weights to [Cin, KH, KW, Cout] so the output-channel
+        // loop is contiguous (cache-friendly inner loop).
+        let mut wt = vec![0.0f32; w_data.len()];
+        for co in 0..cout {
+            for ci in 0..cin {
+                for ky in 0..kh {
+                    for kx in 0..kw {
+                        wt[((ci * kh + ky) * kw + kx) * cout + co] =
+                            w_data[((co * cin + ci) * kh + ky) * kw + kx];
+                    }
+                }
+            }
+        }
+        let mut data = vec![0.0f32; n * cout * hout * wout];
+        let mut acc = vec![0.0f32; cout];
+        for ni in 0..n {
+            for oy in 0..hout {
+                for ox in 0..wout {
+                    acc.copy_from_slice(&b_data);
+                    for ci in 0..cin {
+                        for ky in 0..kh {
+                            let iy = oy * stride + ky;
+                            if iy < padding || iy >= padding + h {
+                                continue;
+                            }
+                            let iy = iy - padding;
+                            for kx in 0..kw {
+                                let ix = ox * stride + kx;
+                                if ix < padding || ix >= padding + w {
+                                    continue;
+                                }
+                                let ix = ix - padding;
+                                let xv = x_data[((ni * cin + ci) * h + iy) * w + ix];
+                                if xv == 0.0 {
+                                    continue;
+                                }
+                                let wrow = &wt[((ci * kh + ky) * kw + kx) * cout..][..cout];
+                                for co in 0..cout {
+                                    acc[co] += xv * wrow[co];
+                                }
+                            }
+                        }
+                    }
+                    for co in 0..cout {
+                        data[((ni * cout + co) * hout + oy) * wout + ox] = acc[co];
+                    }
+                }
+            }
+        }
+        Ok(self.push(
+            data,
+            vec![n, cout, hout, wout],
+            Op::Conv2d {
+                x,
+                weight,
+                bias,
+                stride,
+                padding,
+            },
+        ))
+    }
+
+    /// Max pooling with a square `kernel` window and `stride`, no padding:
+    /// `[N, C, H, W] -> [N, C, (H-kernel)/stride+1, (W-kernel)/stride+1]`.
+    pub fn max_pool2d(&mut self, x: TensorId, kernel: usize, stride: usize) -> Result<TensorId> {
+        let node = self.node(x)?;
+        if node.shape.len() != 4 {
+            return shape_err(format!(
+                "max_pool2d needs x [N, C, H, W], got {:?}",
+                node.shape
+            ));
+        }
+        let (n, c, h, w) = (node.shape[0], node.shape[1], node.shape[2], node.shape[3]);
+        if kernel == 0 || stride == 0 {
+            return shape_err("max_pool2d kernel and stride must be at least 1");
+        }
+        if kernel > h || kernel > w {
+            return shape_err(format!(
+                "max_pool2d kernel {kernel} larger than input {h}x{w}"
+            ));
+        }
+        let hout = (h - kernel) / stride + 1;
+        let wout = (w - kernel) / stride + 1;
+        let x_data = node.data.clone();
+        let mut data = vec![0.0f32; n * c * hout * wout];
+        for ni in 0..n {
+            for ci in 0..c {
+                for oy in 0..hout {
+                    for ox in 0..wout {
+                        let mut best = f32::NEG_INFINITY;
+                        for ky in 0..kernel {
+                            for kx in 0..kernel {
+                                let v = x_data
+                                    [((ni * c + ci) * h + oy * stride + ky) * w + ox * stride + kx];
+                                if v > best {
+                                    best = v;
+                                }
+                            }
+                        }
+                        data[((ni * c + ci) * hout + oy) * wout + ox] = best;
+                    }
+                }
+            }
+        }
+        Ok(self.push(
+            data,
+            vec![n, c, hout, wout],
+            Op::MaxPool2d { x, kernel, stride },
+        ))
+    }
+
+    /// Reshape to `shape` (same element count, row-major order preserved).
+    /// E.g. flatten `[N, C, H, W] -> [N, C*H*W]` before a linear head.
+    pub fn reshape(&mut self, x: TensorId, shape: Vec<usize>) -> Result<TensorId> {
+        let node = self.node(x)?;
+        let expected = numel(&shape)?;
+        if expected != node.data.len() {
+            return shape_err(format!(
+                "reshape: {:?} ({} elements) cannot become {shape:?} ({expected} elements)",
+                node.shape,
+                node.data.len()
+            ));
+        }
+        let data = node.data.clone();
+        Ok(self.push(data, shape, Op::Reshape { x }))
+    }
+
     // --------------------------------------------------------------- losses
 
     /// Mean squared error between `pred` and a flat target slice of the same
@@ -811,6 +1028,126 @@ impl Tape {
                         }
                     }
                 }
+                Op::Conv2d {
+                    x,
+                    weight,
+                    bias,
+                    stride,
+                    padding,
+                } => {
+                    let x_shape = self.nodes[x].shape.clone();
+                    let w_shape = self.nodes[weight].shape.clone();
+                    let (n, cin, h, w) = (x_shape[0], x_shape[1], x_shape[2], x_shape[3]);
+                    let (cout, kh, kw) = (w_shape[0], w_shape[2], w_shape[3]);
+                    let hout = (h + 2 * padding - kh) / stride + 1;
+                    let wout = (w + 2 * padding - kw) / stride + 1;
+                    let x_data = self.nodes[x].data.clone();
+                    let w_data = self.nodes[weight].data.clone();
+                    // Transposed weights [Cin, KH, KW, Cout] and a matching
+                    // transposed grad accumulator, scattered back at the end,
+                    // so the output-channel inner loop is contiguous.
+                    let mut wt = vec![0.0f32; w_data.len()];
+                    for co in 0..cout {
+                        for ci in 0..cin {
+                            for ky in 0..kh {
+                                for kx in 0..kw {
+                                    wt[((ci * kh + ky) * kw + kx) * cout + co] =
+                                        w_data[((co * cin + ci) * kh + ky) * kw + kx];
+                                }
+                            }
+                        }
+                    }
+                    let mut dwt = vec![0.0f32; w_data.len()];
+                    let mut g_row = vec![0.0f32; cout];
+                    for ni in 0..n {
+                        for oy in 0..hout {
+                            for ox in 0..wout {
+                                for co in 0..cout {
+                                    g_row[co] =
+                                        upstream[((ni * cout + co) * hout + oy) * wout + ox];
+                                }
+                                if g_row.iter().all(|&g| g == 0.0) {
+                                    continue;
+                                }
+                                for co in 0..cout {
+                                    self.nodes[bias].grad[co] += g_row[co];
+                                }
+                                for ci in 0..cin {
+                                    for ky in 0..kh {
+                                        let iy = oy * stride + ky;
+                                        if iy < padding || iy >= padding + h {
+                                            continue;
+                                        }
+                                        let iy = iy - padding;
+                                        for kx in 0..kw {
+                                            let ix = ox * stride + kx;
+                                            if ix < padding || ix >= padding + w {
+                                                continue;
+                                            }
+                                            let ix = ix - padding;
+                                            let x_idx = ((ni * cin + ci) * h + iy) * w + ix;
+                                            let xv = x_data[x_idx];
+                                            let base = ((ci * kh + ky) * kw + kx) * cout;
+                                            let mut dx = 0.0f32;
+                                            for co in 0..cout {
+                                                dwt[base + co] += g_row[co] * xv;
+                                                dx += g_row[co] * wt[base + co];
+                                            }
+                                            self.nodes[x].grad[x_idx] += dx;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for co in 0..cout {
+                        for ci in 0..cin {
+                            for ky in 0..kh {
+                                for kx in 0..kw {
+                                    self.nodes[weight].grad
+                                        [((co * cin + ci) * kh + ky) * kw + kx] +=
+                                        dwt[((ci * kh + ky) * kw + kx) * cout + co];
+                                }
+                            }
+                        }
+                    }
+                }
+                Op::MaxPool2d { x, kernel, stride } => {
+                    let x_shape = self.nodes[x].shape.clone();
+                    let (n, c, h, w) = (x_shape[0], x_shape[1], x_shape[2], x_shape[3]);
+                    let hout = (h - kernel) / stride + 1;
+                    let wout = (w - kernel) / stride + 1;
+                    let x_data = self.nodes[x].data.clone();
+                    for ni in 0..n {
+                        for ci in 0..c {
+                            for oy in 0..hout {
+                                for ox in 0..wout {
+                                    let g = upstream[((ni * c + ci) * hout + oy) * wout + ox];
+                                    // Route to the first maximum in the window.
+                                    let mut best = f32::NEG_INFINITY;
+                                    let mut best_idx = 0usize;
+                                    for ky in 0..kernel {
+                                        for kx in 0..kernel {
+                                            let idx = ((ni * c + ci) * h + oy * stride + ky) * w
+                                                + ox * stride
+                                                + kx;
+                                            if x_data[idx] > best {
+                                                best = x_data[idx];
+                                                best_idx = idx;
+                                            }
+                                        }
+                                    }
+                                    self.nodes[x].grad[best_idx] += g;
+                                }
+                            }
+                        }
+                    }
+                }
+                Op::Reshape { x, .. } => {
+                    for i in 0..upstream.len() {
+                        self.nodes[x].grad[i] += upstream[i];
+                    }
+                }
             }
         }
         Ok(())
@@ -959,6 +1296,53 @@ mod tests {
         let loss = t.softmax_cross_entropy(logits, &[1, 3]).unwrap();
         let v = t.scalar(loss).unwrap();
         assert!((v - 4.0f32.ln()).abs() < 1e-6, "{v}");
+    }
+
+    #[test]
+    fn conv2d_forward_known_values() {
+        // 3x3 image 1..9, 2x2 all-ones kernel, stride 1, no padding.
+        let mut t = Tape::new();
+        let x = t
+            .leaf(
+                vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+                vec![1, 1, 3, 3],
+            )
+            .unwrap();
+        let w = t.leaf(vec![1.0; 4], vec![1, 1, 2, 2]).unwrap();
+        let b = t.leaf(vec![0.5], vec![1]).unwrap();
+        let y = t.conv2d(x, w, b, 1, 0).unwrap();
+        assert_eq!(t.shape(y).unwrap(), &[1, 1, 2, 2]);
+        assert_eq!(t.data(y).unwrap(), &[12.5, 16.5, 24.5, 28.5]);
+        // Padding 1 keeps 3x3 with a 3x3 kernel; center sums everything.
+        let w3 = t.leaf(vec![1.0; 9], vec![1, 1, 3, 3]).unwrap();
+        let y3 = t.conv2d(x, w3, b, 1, 1).unwrap();
+        assert_eq!(t.shape(y3).unwrap(), &[1, 1, 3, 3]);
+        assert_eq!(t.data(y3).unwrap()[4], 45.5);
+        assert_eq!(t.data(y3).unwrap()[0], 12.5); // corner sees 1+2+4+5
+                                                  // Shape errors are values.
+        assert!(t.conv2d(x, w, b, 0, 0).is_err());
+        let bad_bias = t.leaf(vec![0.0, 0.0], vec![2]).unwrap();
+        assert!(t.conv2d(x, w, bad_bias, 1, 0).is_err());
+    }
+
+    #[test]
+    fn max_pool2d_and_reshape_forward() {
+        let mut t = Tape::new();
+        let x = t
+            .leaf(
+                vec![
+                    1.0, 5.0, 2.0, 3.0, 4.0, 2.0, 9.0, 1.0, 0.0, 8.0, 6.0, 7.0, 3.0, 3.0, 2.0, 4.0,
+                ],
+                vec![1, 1, 4, 4],
+            )
+            .unwrap();
+        let y = t.max_pool2d(x, 2, 2).unwrap();
+        assert_eq!(t.shape(y).unwrap(), &[1, 1, 2, 2]);
+        assert_eq!(t.data(y).unwrap(), &[5.0, 9.0, 8.0, 7.0]);
+        let flat = t.reshape(y, vec![1, 4]).unwrap();
+        assert_eq!(t.data(flat).unwrap(), &[5.0, 9.0, 8.0, 7.0]);
+        assert!(t.reshape(y, vec![1, 5]).is_err());
+        assert!(t.max_pool2d(x, 5, 1).is_err());
     }
 
     #[test]

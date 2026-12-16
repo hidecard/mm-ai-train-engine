@@ -1,8 +1,9 @@
 //! `mm-ai-train` — CLI tool for the from-scratch Rust training engine.
 //!
 //! Subcommands: `train`, `predict`, `inspect`, `export`, `bot`, `demo`
-//! for tabular MLP models, plus `train-text`, `generate`, `chat` for the
-//! tiny GPT text model.
+//! for tabular MLP models, `train-text`, `generate`, `chat` for the
+//! tiny GPT text model, and `train-image`, `predict-image`, `demo-image`
+//! for the small CNN image model.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -10,12 +11,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mm_ai_train_engine::checkpoint::{
-    load_any_model, save_model_any, save_text_model_any, AnyModelFile, ModelFile, TextModelFile,
+    load_any_model, save_image_model_any, save_model_any, save_text_model_any, AnyModelFile,
+    ImageModelFile, ModelFile, TextModelFile,
 };
+use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gpt::{Gpt, GptConfig};
+use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::rng::Rng;
@@ -34,6 +38,9 @@ COMMANDS:
     train-text Train a tiny GPT on text/Q&A data    (text model train လုပ်ရန်)
     generate  Generate text from a text model       (text ဆက်ရေးရန်)
     chat      Chat with a Q&A text model            (chat bot အနေနဲ့ စမ်းရန်)
+    train-image Train a CNN on image folders        (image model train လုပ်ရန်)
+    predict-image Predict an image's class          (image ခန့်မှန်းရန်)
+    demo-image Synthetic shapes CNN demo            (shapes demo စမ်းရန်)
     predict   Predict with a trained model          (ခန့်မှန်းရန်)
     inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
     export    Convert model file bin <-> json       (model file export လုပ်ရန်)
@@ -210,6 +217,68 @@ OPTIONS:
     --seed <n>           Random seed [default: 42]
 ";
 
+const TRAIN_IMAGE_HELP: &str = "\
+mm-ai-train train-image — train a small CNN on grayscale images
+Image folder တွေကနေ CNN model train ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train train-image --data <folder> --out <model.bin> [options]
+
+DATA (folder-per-class, .pgm/.ppm images, resized to --size):
+    data/
+      circle/   img001.pgm ...
+      square/   ...
+      triangle/ ...
+
+OPTIONS:
+    --data <folder>   Dataset folder, one sub-folder per class [required]
+    --out <path>      Model file to write [default: image-model.bin]
+                      .json extension writes human-readable JSON
+    --epochs <n>      Training epochs [default: 30]
+    --size <n>        Square input size, images resized to n x n [default: 16]
+    --channels <a,b>  Conv channels, e.g. 8,16 [default: 8,16]
+    --classes <names> Custom class names, comma-separated, in alphabetical
+                      folder order (count must match the class folders)
+    --val-split <f>   Held-out fraction per class for validation accuracy
+                      [default: 0.2; 0 disables, small classes stay in train]
+    --lr <rate>       Learning rate [default: 0.005]
+    --batch <n>       Batch size [default: 32]
+    --seed <n>        Random seed [default: 42]
+
+EXAMPLE:
+    mm-ai-train train-image --data data/shapes --epochs 30 --out shapes.bin
+    mm-ai-train predict-image --model shapes.bin --input test.pgm
+";
+
+const PREDICT_IMAGE_HELP: &str = "\
+mm-ai-train predict-image — predict an image's class with a CNN model
+Train ပြီးသား CNN model နဲ့ image class ခန့်မှန်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train predict-image --model <model.bin> --input <img.pgm|img.ppm>
+
+The image is converted to grayscale and resized to the model's input size.
+
+EXAMPLE:
+    mm-ai-train predict-image --model shapes.bin --input test.pgm
+";
+
+const DEMO_IMAGE_HELP: &str = "\
+mm-ai-train demo-image — synthetic shapes CNN demo (no dataset needed)
+Dataset မလိုဘဲ circle/square/triangle shapes ကို CNN train ပြတဲ့ demo ပါ။
+
+USAGE:
+    mm-ai-train demo-image [--epochs <n>] [--seed <n>] [--out <model.bin>]
+
+Generates synthetic shape images, trains a CNN, and reports accuracy on
+held-out generated shapes. --out also saves the trained model.
+
+OPTIONS:
+    --epochs <n>  Training epochs [default: 25]
+    --seed <n>    Random seed [default: 42]
+    --out <path>  Also save the trained model to this file
+";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -249,6 +318,18 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{CHAT_HELP}");
             Ok(())
         }
+        "train-image" if wants_help => {
+            print!("{TRAIN_IMAGE_HELP}");
+            Ok(())
+        }
+        "predict-image" if wants_help => {
+            print!("{PREDICT_IMAGE_HELP}");
+            Ok(())
+        }
+        "demo-image" if wants_help => {
+            print!("{DEMO_IMAGE_HELP}");
+            Ok(())
+        }
         "predict" if wants_help => {
             print!("{PREDICT_HELP}");
             Ok(())
@@ -273,6 +354,9 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
         "generate" => cmd_generate(rest).map_err(|e| e.to_string()),
         "chat" => cmd_chat(rest).map_err(|e| e.to_string()),
+        "train-image" => cmd_train_image(rest).map_err(|e| e.to_string()),
+        "predict-image" => cmd_predict_image(rest).map_err(|e| e.to_string()),
+        "demo-image" => cmd_demo_image(rest).map_err(|e| e.to_string()),
         "predict" => cmd_predict(rest).map_err(|e| e.to_string()),
         "inspect" => cmd_inspect(rest).map_err(|e| e.to_string()),
         "export" => cmd_export(rest).map_err(|e| e.to_string()),
@@ -993,6 +1077,29 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             println!("final train loss: {:.6}", model.final_loss);
             return Ok(());
         }
+        AnyModelFile::Image(model) => {
+            println!("model file: {model_path}");
+            println!("task: image-classification (small CNN)");
+            println!(
+                "architecture: CNN conv3x3({}) -> relu -> pool -> conv3x3({}) -> relu -> pool -> linear({})",
+                model.config.channels1, model.config.channels2, model.config.num_classes
+            );
+            println!(
+                "input: {}x{} grayscale",
+                model.config.input_size, model.config.input_size
+            );
+            println!("parameters: {}", model.param_count());
+            println!(
+                "output spec: classification, classes: {}",
+                model.class_names.join(", ")
+            );
+            println!("trained on: {} images", model.train_images);
+            println!("final train loss: {:.6}", model.final_loss);
+            if let Some(acc) = model.final_accuracy {
+                println!("final accuracy: {:.1}%", acc * 100.0);
+            }
+            return Ok(());
+        }
     };
     println!("model file: {model_path}");
     println!(
@@ -1054,6 +1161,13 @@ fn cmd_export(args: &[String]) -> Result<()> {
             save_text_model_any(out_path, &model)?;
             println!(
                 "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + GPT config + byte-BPE tokenizer)",
+                model.param_count()
+            );
+        }
+        AnyModelFile::Image(model) => {
+            save_image_model_any(out_path, &model)?;
+            println!(
+                "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + CNN config + class names)",
                 model.param_count()
             );
         }
@@ -1223,7 +1337,28 @@ fn load_mlp_model(path: &str) -> Result<ModelFile> {
         AnyModelFile::Text(_) => Err(to_engine_error(format!(
             "{path} is a text (tiny GPT) model; use `generate` or `chat`, not predict/bot"
         ))),
+        AnyModelFile::Image(_) => Err(to_engine_error(format!(
+            "{path} is an image (CNN) model; use `predict-image`, not predict/bot"
+        ))),
     }
+}
+
+fn load_image_model(path: &str) -> Result<(ImageModelFile, Cnn)> {
+    let model_file = match load_any_model(path)? {
+        AnyModelFile::Image(model) => model,
+        AnyModelFile::Mlp(_) => {
+            return Err(to_engine_error(format!(
+                "{path} is a tabular MLP model; use `predict` or `bot`, not predict-image"
+            )))
+        }
+        AnyModelFile::Text(_) => {
+            return Err(to_engine_error(format!(
+                "{path} is a text (tiny GPT) model; use `generate` or `chat`, not predict-image"
+            )))
+        }
+    };
+    let model = model_file.to_cnn()?;
+    Ok((model_file, model))
 }
 
 fn load_text_model(path: &str) -> Result<(TextModelFile, Gpt, Tokenizer)> {
@@ -1232,6 +1367,11 @@ fn load_text_model(path: &str) -> Result<(TextModelFile, Gpt, Tokenizer)> {
         AnyModelFile::Mlp(_) => {
             return Err(to_engine_error(format!(
                 "{path} is a tabular MLP model; use `predict` or `bot`, not generate/chat"
+            )))
+        }
+        AnyModelFile::Image(_) => {
+            return Err(to_engine_error(format!(
+                "{path} is an image (CNN) model; use `predict-image`, not generate/chat"
             )))
         }
     };
@@ -1432,6 +1572,285 @@ fn cmd_chat(args: &[String]) -> Result<()> {
             .to_string();
         println!("bot: {answer}");
     }
+}
+
+// ------------------------------------------------------------- train-image
+
+/// Stratified split: per class, the last `fraction` (after a seeded
+/// shuffle) goes to validation. Classes with fewer than 5 images stay
+/// entirely in training so validation never starves a class.
+fn split_dataset(
+    dataset: &ImageDataset,
+    fraction: f64,
+    seed: u64,
+) -> (ImageDataset, Option<ImageDataset>) {
+    if fraction <= 0.0 {
+        return (dataset.clone(), None);
+    }
+    let mut rng = Rng::new(seed);
+    let mut train = ImageDataset {
+        size: dataset.size,
+        class_names: dataset.class_names.clone(),
+        images: Vec::new(),
+        labels: Vec::new(),
+    };
+    let mut val = train.clone();
+    for class in 0..dataset.num_classes() {
+        let mut indices: Vec<usize> = dataset
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|(_, &label)| label == class)
+            .map(|(i, _)| i)
+            .collect();
+        rng.shuffle(&mut indices);
+        let val_count = if indices.len() >= 5 {
+            ((indices.len() as f64 * fraction).round() as usize).clamp(1, indices.len() - 1)
+        } else {
+            0
+        };
+        for (position, &index) in indices.iter().enumerate() {
+            let target = if position < val_count {
+                &mut val
+            } else {
+                &mut train
+            };
+            target.images.push(dataset.images[index].clone());
+            target.labels.push(dataset.labels[index]);
+        }
+    }
+    if val.is_empty() {
+        (train, None)
+    } else {
+        (train, Some(val))
+    }
+}
+
+fn cmd_train_image(args: &[String]) -> Result<()> {
+    let options = parse_options(
+        args,
+        &[
+            "data",
+            "out",
+            "epochs",
+            "size",
+            "channels",
+            "classes",
+            "val-split",
+            "lr",
+            "batch",
+            "seed",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let out_path = options
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "image-model.bin".to_string());
+    let epochs: usize = parse_or(&options, "epochs", 30).map_err(to_engine_error)?;
+    let size: usize = parse_or(&options, "size", 16).map_err(to_engine_error)?;
+    let lr: f32 = parse_or(&options, "lr", 0.005).map_err(to_engine_error)?;
+    let batch: usize = parse_or(&options, "batch", 32).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let val_split: f64 = parse_or(&options, "val-split", 0.2).map_err(to_engine_error)?;
+    if epochs == 0 {
+        return Err(to_engine_error("--epochs must be at least 1".into()));
+    }
+    if !(0.0..1.0).contains(&val_split) {
+        return Err(to_engine_error("--val-split must be in [0, 1)".into()));
+    }
+    let channels: Vec<usize> = match options.get("channels") {
+        Some(raw) => split_list(raw)
+            .iter()
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| to_engine_error(format!("--channels value {v:?} is not valid")))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![8, 16],
+    };
+    if channels.len() != 2 {
+        return Err(to_engine_error(
+            "--channels needs two values, e.g. 8,16".into(),
+        ));
+    }
+
+    let mut dataset = image::load_folder_dataset(&data_path, size)?;
+    if let Some(raw) = options.get("classes") {
+        let classes = split_list(raw);
+        if classes.len() != dataset.num_classes() {
+            return Err(to_engine_error(format!(
+                "--classes has {} names but {} class folders were found ({})",
+                classes.len(),
+                dataset.num_classes(),
+                dataset.class_names.join(", ")
+            )));
+        }
+        dataset.class_names = classes;
+    }
+    let counts = dataset.class_counts();
+    println!(
+        "data: {data_path} ({} images, {} classes: {})",
+        dataset.len(),
+        dataset.num_classes(),
+        dataset
+            .class_names
+            .iter()
+            .zip(&counts)
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let (train_set, val_set) = split_dataset(&dataset, val_split, seed);
+    match &val_set {
+        Some(val) => println!(
+            "split: {} train / {} validation images",
+            train_set.len(),
+            val.len()
+        ),
+        None => println!(
+            "split: {} train images (no validation split)",
+            train_set.len()
+        ),
+    }
+
+    let config = CnnConfig {
+        input_size: size,
+        channels1: channels[0],
+        channels2: channels[1],
+        num_classes: dataset.num_classes(),
+    };
+    let mut model = Cnn::new(config, &mut Rng::new(seed))?;
+    println!(
+        "model: CNN conv3x3({}) -> relu -> pool -> conv3x3({}) -> relu -> pool -> linear({}), input {}x{} grayscale",
+        channels[0], channels[1], config.num_classes, size, size
+    );
+    println!("parameters: {}", model.param_count());
+
+    let print_every = (epochs / 10).max(1);
+    let (final_loss, train_accuracy) =
+        model.train(&train_set, epochs, batch, lr, seed, |epoch, loss, acc| {
+            if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
+                println!(
+                    "epoch {epoch}/{epochs}  loss {loss:.6}  train accuracy {:.1}%",
+                    acc * 100.0
+                );
+            }
+        })?;
+    let final_accuracy = match &val_set {
+        Some(val) => {
+            let acc = model.accuracy(val)?;
+            println!("validation accuracy: {:.1}%", acc * 100.0);
+            acc
+        }
+        None => train_accuracy,
+    };
+    println!("final train loss: {final_loss:.6}");
+
+    let model_file = ImageModelFile {
+        config,
+        class_names: dataset.class_names.clone(),
+        final_loss,
+        final_accuracy: Some(final_accuracy),
+        train_images: train_set.len(),
+        params: model.params().to_vec(),
+    };
+    save_image_model_any(&out_path, &model_file)?;
+    println!("saved model to {out_path}");
+    Ok(())
+}
+
+// ----------------------------------------------------------- predict-image
+
+fn cmd_predict_image(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "input"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let input_path = required(&options, "input").map_err(to_engine_error)?;
+    let (model_file, model) = load_image_model(model_path)?;
+    let image = image::load_image(input_path)?.resized_square(model_file.config.input_size);
+    let probs = model.predict_proba(&image.pixels)?;
+    let best = argmax(&probs);
+    let prob_str = model_file
+        .class_names
+        .iter()
+        .zip(&probs)
+        .map(|(name, p)| format!("{name}={p:.4}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "input {input_path} -> prediction: {} (probabilities: {prob_str})",
+        model_file.class_names[best]
+    );
+    Ok(())
+}
+
+// -------------------------------------------------------------- demo-image
+
+fn cmd_demo_image(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["epochs", "seed", "out"]).map_err(to_engine_error)?;
+    let epochs: usize = parse_or(&options, "epochs", 25).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    if epochs == 0 {
+        return Err(to_engine_error("--epochs must be at least 1".into()));
+    }
+    let size = 16;
+    // Different seeds for train/test so held-out shapes are truly unseen.
+    let train_set = image::synthetic_shapes(size, 100, seed);
+    let test_set = image::synthetic_shapes(size, 50, seed.wrapping_add(1_000_000));
+    println!(
+        "mm-ai-train demo-image: synthetic shapes ({}), {}x{} grayscale",
+        train_set.class_names.join(", "),
+        size,
+        size
+    );
+    println!(
+        "data: {} train / {} held-out test images (generated, seed {seed})",
+        train_set.len(),
+        test_set.len()
+    );
+    let config = CnnConfig {
+        input_size: size,
+        channels1: 8,
+        channels2: 16,
+        num_classes: train_set.num_classes(),
+    };
+    let mut model = Cnn::new(config, &mut Rng::new(seed))?;
+    println!("model: CNN conv3x3(8) -> relu -> pool -> conv3x3(16) -> relu -> pool -> linear(3)");
+    println!("parameters: {}", model.param_count());
+    let print_every = (epochs / 5).max(1);
+    let (final_loss, train_accuracy) =
+        model.train(&train_set, epochs, 32, 0.005, seed, |epoch, loss, acc| {
+            if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
+                println!(
+                    "epoch {epoch}/{epochs}  loss {loss:.6}  train accuracy {:.1}%",
+                    acc * 100.0
+                );
+            }
+        })?;
+    let test_accuracy = model.accuracy(&test_set)?;
+    println!("final train loss: {final_loss:.6}");
+    println!("train accuracy: {:.1}%", train_accuracy * 100.0);
+    println!(
+        "held-out test accuracy: {:.1}% ({} images)",
+        test_accuracy * 100.0,
+        test_set.len()
+    );
+    if let Some(out_path) = options.get("out") {
+        let model_file = ImageModelFile {
+            config,
+            class_names: train_set.class_names.clone(),
+            final_loss,
+            final_accuracy: Some(test_accuracy),
+            train_images: train_set.len(),
+            params: model.params().to_vec(),
+        };
+        save_image_model_any(out_path, &model_file)?;
+        println!("saved model to {out_path}");
+    }
+    Ok(())
 }
 
 fn to_engine_error(message: String) -> mm_ai_train_engine::error::Error {

@@ -233,9 +233,10 @@ Image folder တွေကနေ CNN model train ပေးပါတယ်။
 USAGE:
     mm-ai-train train-image --data <folder> --out <model.bin> [options]
 
-DATA (folder-per-class, .pgm/.ppm images, resized to --size):
+DATA (folder-per-class, .png/.pgm/.ppm images — formats may be mixed,
+converted to grayscale and resized to --size; JPEG not supported):
     data/
-      circle/   img001.pgm ...
+      circle/   img001.png ...
       square/   ...
       triangle/ ...
 
@@ -264,9 +265,10 @@ mm-ai-train predict-image — predict an image's class with a CNN model
 Train ပြီးသား CNN model နဲ့ image class ခန့်မှန်းပေးပါတယ်။
 
 USAGE:
-    mm-ai-train predict-image --model <model.bin> --input <img.pgm|img.ppm>
+    mm-ai-train predict-image --model <model.bin> --input <img.png|img.pgm|img.ppm>
 
-The image is converted to grayscale and resized to the model's input size.
+The image (PNG/PGM/PPM; JPEG not supported) is converted to grayscale
+(alpha composited onto white) and resized to the model's input size.
 
 EXAMPLE:
     mm-ai-train predict-image --model shapes.bin --input test.pgm

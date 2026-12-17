@@ -19,8 +19,9 @@
 //!   pre-LN, GELU MLP) for text / Q&A training and generation.
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
 //!   for grayscale image classification.
-//! - [`image`] — PGM/PPM loaders, folder-per-class datasets, synthetic
-//!   shapes generator.
+//! - [`image`] — PNG/PGM/PPM loading, folder-per-class datasets,
+//!   synthetic shapes generator.
+//! - [`png`] — PNG decoder (gray/RGB/RGBA/palette, filters, Adam7).
 //! - [`optim`] — SGD with momentum, AdamW.
 //! - [`data`] — [`data::Dataset`] + [`data::DataLoader`] (batching, seeded
 //!   shuffle).
@@ -74,6 +75,7 @@ pub mod inflate;
 pub mod nn;
 pub mod optim;
 pub mod pdf;
+pub mod png;
 pub mod rng;
 pub mod sqlite;
 pub mod tape;

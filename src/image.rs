@@ -1,16 +1,20 @@
 //! Grayscale image loading and synthetic shape data for the CNN.
 //!
 //! Supported formats (own std-only parsers, no image crate):
+//! - PNG: see [`crate::png`] (gray/RGB/RGBA/palette/gray+alpha,
+//!   1-16 bit, filters, Adam7; alpha composited onto white).
 //! - PGM: `P2` (ASCII) and `P5` (binary), any maxval up to 65535.
 //! - PPM: `P3` (ASCII) and `P6` (binary), converted to grayscale with
 //!   the ITU-R BT.601 luma weights `0.299 R + 0.587 G + 0.114 B`.
+//!
+//! JPEG is not supported (no decoder — convert to PNG/PGM first).
 //!
 //! Pixels are normalized to `0.0..=1.0`. Datasets are **folder-per-class**:
 //! one sub-directory per class, image files inside it:
 //!
 //! ```text
 //! data/
-//!   circle/  img001.pgm  img002.ppm ...
+//!   circle/  img001.png  img002.pgm ...
 //!   square/  ...
 //!   triangle/ ...
 //! ```
@@ -151,7 +155,7 @@ pub fn parse_pnm(bytes: &[u8]) -> Result<GrayImage> {
         "P6" => (true, true),
         other => {
             return image_err(format!(
-                "unsupported image format {other:?}: use PGM (P2/P5) or PPM (P3/P6)"
+                "unsupported image format {other:?}: use PNG, PGM (P2/P5) or PPM (P3/P6)"
             ))
         }
     };
@@ -210,10 +214,21 @@ pub fn parse_pnm(bytes: &[u8]) -> Result<GrayImage> {
     GrayImage::new(width, height, pixels)
 }
 
-/// Load a PGM/PPM image file as grayscale.
+/// Load a PNG/PGM/PPM image file as grayscale (format sniffed from
+/// the file contents, not the extension).
 pub fn load_image(path: impl AsRef<Path>) -> Result<GrayImage> {
     let bytes = std::fs::read(path.as_ref())?;
-    parse_pnm(&bytes).map_err(|e| Error::ShapeMismatch(format!("{}: {e}", path.as_ref().display())))
+    parse_image(&bytes)
+        .map_err(|e| Error::ShapeMismatch(format!("{}: {e}", path.as_ref().display())))
+}
+
+/// Parse PNG or PNM (PGM/PPM) image bytes as grayscale.
+pub fn parse_image(bytes: &[u8]) -> Result<GrayImage> {
+    if crate::png::is_png(bytes) {
+        crate::png::parse_png(bytes)
+    } else {
+        parse_pnm(bytes)
+    }
 }
 
 /// Write a grayscale image as binary PGM (P5, maxval 255).
@@ -268,9 +283,11 @@ impl ImageDataset {
 }
 
 fn is_image_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("pgm") || e.eq_ignore_ascii_case("ppm"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("png")
+            || e.eq_ignore_ascii_case("pgm")
+            || e.eq_ignore_ascii_case("ppm")
+    })
 }
 
 fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -282,14 +299,15 @@ fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Load a folder-per-class dataset: each sub-directory of `root` is a
-/// class (alphabetical order), containing `.pgm`/`.ppm` images, resized
+/// class (alphabetical order), containing `.png`/`.pgm`/`.ppm` images
+/// (formats may be mixed), resized
 /// to `size x size` grayscale.
 pub fn load_folder_dataset(root: impl AsRef<Path>, size: usize) -> Result<ImageDataset> {
     let root = root.as_ref();
     if !root.is_dir() {
         return image_err(format!(
             "{} is not a folder-per-class dataset directory \
-             (expected one sub-folder per class with .pgm/.ppm images)",
+             (expected one sub-folder per class with .png/.pgm/.ppm images)",
             root.display()
         ));
     }
@@ -316,7 +334,7 @@ pub fn load_folder_dataset(root: impl AsRef<Path>, size: usize) -> Result<ImageD
         }
         if found == 0 {
             return image_err(format!(
-                "class folder {} has no .pgm/.ppm images",
+                "class folder {} has no .png/.pgm/.ppm images",
                 class_dir.display()
             ));
         }

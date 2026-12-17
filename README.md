@@ -27,10 +27,12 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   `{"question": .., "answer": ..}` JSONL ကနေ tiny GPT train ပြီး `chat` /
   `generate` နဲ့ စမ်းလို့ရပါတယ်။ Byte-level BPE tokenizer ကိုယ်တိုင်ရေးထားတာမို့
   မြန်မာစာ အပါအဝင် UTF-8 အကုန် ရပါတယ်။ Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
-- **Image training (v0.3)** — `train-image` နဲ့ folder-per-class image
-  (`.pgm`/`.ppm`) တွေကနေ small CNN train ပြီး `predict-image` နဲ့
-  ခန့်မှန်းလို့ရပါတယ်။ Dataset မရှိသေးရင် `demo-image` က synthetic
-  shapes (circle/square/triangle) နဲ့ စမ်းပြပေးပါတယ်။
+- **Image training (v0.3, PNG v0.5)** — `train-image` folder-per-class
+  image (`.png`/`.pgm`/`.ppm`) small CNN train, `predict-image` predict.
+  Dataset `demo-image` synthetic shapes (circle/square/triangle).
+  JPEG မရသေးပါ — PNG အရင်ပြောင်းပါ။
+- **App model save (v0.5)** — Train page **Save model JSON file**
+  train model file device storage save (copy လည်း ရတုန်းပါ)။
 - **SQLite + PDF (v0.4)** — SQLite `.db` file ကို တိုက်ရိုက် train လို့ရပြီး
   (`tables` နဲ့ table/column ကြည့်လို့ရ)၊ PDF ကနေ text extract လုပ်ပြီး
   `train-text` နဲ့ တန်း� train လို့ရပါတယ်။ App မှာလည်း CSV/model JSON file
@@ -151,13 +153,14 @@ for learning and small personal datasets. It memorizes/pattern-matches
 your data; it is not an LLM and more epochs on a laptop will not make
 it one. Bigger `--d-model/--layers` and more data help, at CPU cost.
 
-### Image training: small CNN (v0.3)
+### Image training: small CNN (v0.3, PNG in v0.5)
 
 A convolutional network (conv3x3 → relu → maxpool, twice, + linear head)
 for grayscale image classification, trained from scratch on the same
 autodiff tape (conv2d/maxpool gradient-checked). Data is
-**folder-per-class** with `.pgm`/`.ppm` images (PPM is converted to
-grayscale); images are resized (bilinear) to a fixed square size.
+**folder-per-class** with `.png`/`.pgm`/`.ppm` images (formats may be
+mixed in one dataset; color is converted to grayscale, alpha composited
+onto white); images are resized (bilinear) to a fixed square size.
 Class names come from folder names, or your own via `--classes`.
 A stratified held-out split reports validation accuracy.
 
@@ -179,18 +182,21 @@ held-out test accuracy: 100.0% (150 images)
 ```
 
 ```sh
-# data/circle/*.pgm  data/square/*.pgm  data/triangle/*.pgm
+# data/circle/*.png  data/square/*.png  data/triangle/*.png
 mm-ai-train train-image --data data --epochs 30 --out shapes.bin
-mm-ai-train predict-image --model shapes.bin --input test.pgm
-# input test.pgm -> prediction: circle (probabilities: circle=0.9987, ...)
+mm-ai-train predict-image --model shapes.bin --input test.png
+# input test.png -> prediction: circle (probabilities: circle=0.9320, ...)
 ```
 
 Options: `--size --channels 8,16 --classes --val-split --lr --batch
 --seed`. `inspect` and `export` (bin ↔ JSON) work for image models too.
-Honest limits: small grayscale images only (no PNG/JPEG decoder, no
-color channels, no augmentation), CPU single-threaded, fixed two-conv
-architecture. Convert photos to PGM/PPM first (e.g. ImageMagick
-`convert photo.jpg -resize 32x32! -colorspace Gray photo.pgm`).
+PNG decoding is our own std-only parser (`src/png.rs`, reusing the
+DEFLATE decoder): grayscale/RGB/RGBA/palette/gray+alpha, 1-16 bit,
+all scanline filters, Adam7 interlace, CRC verified, alpha composited
+onto white. Honest limits: the model input is still small grayscale
+(no color channels, no augmentation), CPU single-threaded, fixed
+two-conv architecture, and **JPEG is not supported** — convert photos
+to PNG first (e.g. ImageMagick `convert photo.jpg photo.png`).
 
 ### You define the output, you choose the save target
 
@@ -223,7 +229,9 @@ one pub dependency (`file_picker`, for picking CSV/model files).
   (classification/regression), custom class names / output name, hidden
   units, epochs, learning rate. Training really runs on-device (pure Dart
   MLP + Adam) with live epoch loss/accuracy and a loss sparkline, Stop
-  button, then **Use in Bot** or **Export model JSON** (copy to clipboard).
+  button, then **Use in Bot**, **Export model JSON** (copy to clipboard),
+  or **Save model JSON file** (save dialog — write the model file
+  straight to device storage, app 1.2.0).
 - **Bot page** — chat bubbles; the bot greets in Myanmar + English, shows
   the active model/task/classes, asks each feature by name one by one
   (validates numbers, re-asks on bad input), answers with the class name +
@@ -273,12 +281,15 @@ as `Question: ...\nAnswer: ...` + `<eos>`). Train with `train-text`,
 not the numeric `train` (which rejects text records with a pointer to
 `train-text`). Raw `.txt` files work too.
 
-### Images — supported now (v0.3, small CNN)
+### Images — supported now (v0.3 CNN, v0.5 PNG)
 
-Folder-per-class `.pgm` (P2/P5) / `.ppm` (P3/P6) images; PPM becomes
-grayscale (BT.601 luma), pixels normalized to 0..1, bilinear-resized to
-`--size`. Train with `train-image`, predict with `predict-image`. No
-PNG/JPEG support — convert first, we don't pretend otherwise.
+Folder-per-class `.png` / `.pgm` (P2/P5) / `.ppm` (P3/P6) images, mixed
+formats allowed. PNG: own decoder (gray/RGB/RGBA/palette/gray+alpha,
+1-16 bit, filters, Adam7, CRC checked). Color becomes grayscale
+(BT.601 luma), alpha is composited onto white, pixels normalized to
+0..1, bilinear-resized to `--size`. Train with `train-image`, predict
+with `predict-image`. JPEG is **not** supported — convert to PNG first,
+we don't pretend otherwise.
 
 ### SQLite — supported now (v0.4, direct reader)
 
@@ -328,7 +339,8 @@ not teach question answering.
 | `src/tokenizer.rs` | Byte-level BPE tokenizer trained on your text (word pre-tokenization, `<eos>` special token). |
 | `src/gpt.rs` | Tiny GPT: causal multi-head attention, pre-LN blocks, GELU MLP, AdamW training, temperature/top-k generation. |
 | `src/cnn.rs` | Small CNN: conv3x3 → relu → maxpool ×2 + linear head, AdamW training, accuracy evaluation. |
-| `src/image.rs` | PGM/PPM parsers, grayscale + bilinear resize, folder-per-class datasets, synthetic shapes generator. |
+| `src/image.rs` | PNG/PGM/PPM loading, grayscale + bilinear resize, folder-per-class datasets, synthetic shapes generator. |
+| `src/png.rs` | PNG decoder: chunks + CRC, gray/RGB/RGBA/palette/gray+alpha, 1-16 bit, scanline filters, Adam7. |
 | `src/optim.rs` | SGD with momentum, AdamW. |
 | `src/data.rs` | `Dataset` + `DataLoader` (mini-batches, seeded shuffle). |
 | `src/formats.rs` | CSV + JSONL loaders, own std-only parsers. |
@@ -368,7 +380,10 @@ cd app && flutter analyze && flutter test
   answers), text model binary/JSON round-trip with identical answers,
   CLI train-text → inspect → chat → export → chat end-to-end.
 - **Image tests**: PGM/PPM parsing (ASCII/binary, maxval scaling, luma),
-  folder-per-class loading, CNN held-out synthetic-shapes accuracy
+  PNG decoding (in-test encoder: all filters incl. Paeth, RGB/RGBA
+  alpha-on-white, palette + tRNS, gray+alpha, 16-bit, 1/2/4-bit,
+  Adam7, CRC/truncation errors), mixed PNG/PGM/PPM folder loading,
+  CLI train-image/predict-image on PNGs, CNN held-out accuracy
   (≥90% required, 100% in the demo), image model binary/JSON round-trip
   with identical probabilities, CLI train-image → inspect →
   predict-image → export end-to-end, wrong-kind model pointers.
@@ -383,16 +398,18 @@ cd app && flutter analyze && flutter test
   hex strings, Myanmar UTF-8, no-text/encrypted errors) and
   `extract-pdf` / `train-text --data file.pdf` CLI end-to-end.
 - **App tests**: Dart trainer loss/accuracy, CSV errors, widget navigation
-  (phone + desktop), and inference test vectors — Dart probabilities for the
+  (phone + desktop), file-picker and save-to-file flows with fakes
+  (phone light + dark, cancel/error paths), and inference test vectors — Dart probabilities for the
   bundled sample model match the Rust CLI outputs to 1e-5. A Dart-trained
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.4)
+## Honest limitations (v0.5)
 
 - CPU only, single-threaded, `f32`; bias-row broadcasting only;
-  MLP + tiny GPT + small CNN models. Images are small grayscale
-  PGM/PPM only (no PNG/JPEG, no color, no augmentation). The GPT is
+  MLP + tiny GPT + small CNN models. Image model input is small
+  grayscale (PNG/PGM/PPM in; no JPEG decoder, no color channels, no
+  augmentation; PNG gamma/color profiles ignored). The GPT is
   tiny by design — a learning/small-data model, not an LLM. Generation
   recomputes the full context each token (no KV cache).
 - App regression training is single-output (CLI supports multi-output).
@@ -414,8 +431,10 @@ cd app && flutter analyze && flutter test
 3. ~~File picker; SQL direct reader; PDF import pipeline~~ — done in v0.4
    (app CSV/model file picking, SQLite `train`/`tables`, PDF
    `extract-pdf` + `train-text --data file.pdf`).
-   Rust core FFI inside the Flutter app (incl. text model in app) remains.
-4. Telegram/web bot wrapper (needs a bot token; text chat exists since v0.2)
+   ~~PNG image support; app save-model-to-file~~ — done in v0.5.
+   Rust core FFI inside the Flutter app (incl. text model in app) is next.
+4. Telegram/web bot wrapper — deferred by Smith (needs a bot token;
+   text chat exists since v0.2)
 5. GPU backend, f16/mixed precision, safetensors/ONNX export, KV cache
 6. GUI wrapper for the CLI; iOS app
 

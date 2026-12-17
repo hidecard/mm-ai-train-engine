@@ -41,10 +41,16 @@ void main() {
 }
 
 class MmApp extends StatelessWidget {
-  const MmApp({super.key, this.pickTextFile = pickTextFileWithFilePicker});
+  const MmApp({
+    super.key,
+    this.pickTextFile = pickTextFileWithFilePicker,
+    this.saveTextFile = saveTextFileWithFilePicker,
+  });
 
-  /// Injectable so widget tests can fake picking (no platform channel).
+  /// Injectable so widget tests can fake picking/saving (no platform
+  /// channel).
   final TextFilePicker pickTextFile;
+  final TextFileSaver saveTextFile;
 
   @override
   Widget build(BuildContext context) {
@@ -60,16 +66,20 @@ class MmApp extends StatelessWidget {
         useMaterial3: true,
       ),
       themeMode: ThemeMode.system,
-      home: HomePage(pickTextFile: pickTextFile),
+      home: HomePage(pickTextFile: pickTextFile, saveTextFile: saveTextFile),
     );
   }
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage(
-      {super.key, this.pickTextFile = pickTextFileWithFilePicker});
+  const HomePage({
+    super.key,
+    this.pickTextFile = pickTextFileWithFilePicker,
+    this.saveTextFile = saveTextFileWithFilePicker,
+  });
 
   final TextFilePicker pickTextFile;
+  final TextFileSaver saveTextFile;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -111,7 +121,11 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final pages = [
-      TrainPage(onUseInBot: _useInBot, pickTextFile: widget.pickTextFile),
+      TrainPage(
+        onUseInBot: _useInBot,
+        pickTextFile: widget.pickTextFile,
+        saveTextFile: widget.saveTextFile,
+      ),
       BotPage(
         model: _activeModel,
         modelName: _activeModelName,
@@ -168,9 +182,11 @@ class TrainPage extends StatefulWidget {
     super.key,
     required this.onUseInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
+    this.saveTextFile = saveTextFileWithFilePicker,
   });
   final void Function(MmModel model, String name) onUseInBot;
   final TextFilePicker pickTextFile;
+  final TextFileSaver saveTextFile;
 
   @override
   State<TrainPage> createState() => _TrainPageState();
@@ -346,6 +362,33 @@ class _TrainPageState extends State<TrainPage> {
     );
   }
 
+  Future<void> _saveJson() async {
+    final model = _trainedModel;
+    if (model == null) return;
+    // Suggested file name from the model name, made file-safe.
+    final base = _modelNameController.text
+        .trim()
+        .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    final fileName = '${base.isEmpty ? 'model' : base}.json';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveTextFile(
+        fileName: fileName,
+        text: model.toJsonString(),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not save model file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved model JSON to $savedPath')));
+  }
+
   @override
   Widget build(BuildContext context) {
     final last = _history.isEmpty ? null : _history.last;
@@ -517,6 +560,7 @@ class _TrainPageState extends State<TrainPage> {
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 8,
                     children: [
                       FilledButton.icon(
                         onPressed: () => widget.onUseInBot(
@@ -528,6 +572,11 @@ class _TrainPageState extends State<TrainPage> {
                         onPressed: _exportJson,
                         icon: const Icon(Icons.download),
                         label: const Text('Export model JSON'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveJson,
+                        icon: const Icon(Icons.save_alt),
+                        label: const Text('Save model JSON file'),
                       ),
                     ],
                   ),

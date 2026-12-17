@@ -1,13 +1,14 @@
-/// Picking a text file (CSV for training, model JSON for the bot).
+/// Picking/saving text files (CSV for training, model JSON for the bot).
 ///
-/// The UI depends only on [TextFilePicker], so widget tests can inject a
-/// fake and never touch a platform channel. The default implementation
+/// The UI depends only on [TextFilePicker]/[TextFileSaver], so widget
+/// tests can inject fakes and never touch a platform channel. The default implementation
 /// uses file_picker and reads the file's bytes (`withData`), which works
 /// the same on Android (Storage Access Framework, no storage permission
 /// needed), desktop, and web — no file path is ever required.
 library;
 
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 
@@ -51,4 +52,30 @@ Future<PickedTextFile?> pickTextFileWithFilePicker({
   var text = utf8.decode(bytes);
   if (text.startsWith('\uFEFF')) text = text.substring(1);
   return PickedTextFile(name: file.name, text: text);
+}
+
+/// Saves [text] to a file the user chooses, suggesting [fileName].
+///
+/// Returns the saved path (or a platform URI string on Android), or
+/// `null` when the user cancels. Throws on a real failure so the
+/// caller can show the message instead of crashing.
+typedef TextFileSaver =
+    Future<String?> Function({required String fileName, required String text});
+
+/// Default [TextFileSaver] backed by file_picker's save dialog.
+///
+/// Bytes are always passed: Android/iOS require them (the platform
+/// writes the file through the Storage Access Framework), and the
+/// desktop implementations write them to the chosen path too.
+Future<String?> saveTextFileWithFilePicker({
+  required String fileName,
+  required String text,
+}) {
+  return FilePicker.platform.saveFile(
+    dialogTitle: 'Save model JSON',
+    fileName: fileName,
+    type: FileType.custom,
+    allowedExtensions: const ['json'],
+    bytes: Uint8List.fromList(utf8.encode(text)),
+  );
 }

@@ -18,13 +18,16 @@ use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
+use mm_ai_train_engine::gguf::Quantization;
 use mm_ai_train_engine::gpt::{Gpt, GptConfig};
 use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::pdf;
 use mm_ai_train_engine::rng::Rng;
+use mm_ai_train_engine::serve::{serve, ServeConfig};
 use mm_ai_train_engine::sqlite::{Database, Value};
+use mm_ai_train_engine::telegram::run_bot;
 use mm_ai_train_engine::tokenizer::{Tokenizer, EOS_ID};
 use mm_ai_train_engine::train::{accuracy, train_epoch_classification, train_epoch_regression};
 
@@ -49,6 +52,8 @@ COMMANDS:
     inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
     export    Convert model file bin/json/gguf       (model file export လုပ်ရန်)
     bot       Interactive prediction bot            (bot အနေနဲ့ စမ်းရန်)
+    serve     Web chat server for a model           (web chat ဖွင့်ရန်)
+    telegram  Telegram bot for a model              (Telegram bot သုံးရန်)
     demo      XOR end-to-end demo                   (စမ်းသပ် demo)
 
 Run `mm-ai-train <command> --help` for command options.
@@ -145,6 +150,7 @@ inspect and bot can load either format.
 EXAMPLE:
     mm-ai-train export --model my-model.bin --out my-model.json
     mm-ai-train export --model qa-model.bin --out qa-model.gguf
+    mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0
 
 GGUF note: .gguf is the real GGUF v3 container, but the architecture
 is custom (mmte-mlp/mmte-gpt/mmte-cnn), so llama.cpp/other GGUF
@@ -241,8 +247,8 @@ Image folder တွေကနေ CNN model train ပေးပါတယ်။
 USAGE:
     mm-ai-train train-image --data <folder> --out <model.bin> [options]
 
-DATA (folder-per-class, .png/.pgm/.ppm images — formats may be mixed,
-converted to grayscale and resized to --size; JPEG not supported):
+DATA (folder-per-class, .png/.jpg/.jpeg/.pgm/.ppm images — formats may
+be mixed, converted to grayscale and resized to --size; baseline JPEG):
     data/
       circle/   img001.png ...
       square/   ...
@@ -273,9 +279,9 @@ mm-ai-train predict-image — predict an image's class with a CNN model
 Train ပြီးသား CNN model နဲ့ image class ခန့်မှန်းပေးပါတယ်။
 
 USAGE:
-    mm-ai-train predict-image --model <model.bin> --input <img.png|img.pgm|img.ppm>
+    mm-ai-train predict-image --model <model.bin> --input <img.png|img.jpg|img.pgm|img.ppm>
 
-The image (PNG/PGM/PPM; JPEG not supported) is converted to grayscale
+The image (PNG/baseline JPEG/PGM/PPM) is converted to grayscale
 (alpha composited onto white) and resized to the model's input size.
 
 EXAMPLE:
@@ -336,6 +342,36 @@ fn main() -> ExitCode {
         }
     }
 }
+
+const SERVE_HELP: &str = "mm-ai-train serve — web chat server for a trained model
+Model ကို web chat page အဖြစ် ဖွင့်ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train serve --model <model.bin|json|gguf> [--host 127.0.0.1] [--port 8080]
+
+Open http://127.0.0.1:8080 in a browser. Text models chat, MLP models
+predict from feature inputs. API: GET /api/info, POST /api/chat,
+POST /api/predict. Default bind is localhost only; --host 0.0.0.0 exposes
+it on your network with NO auth/TLS — use a reverse proxy for public use.
+
+EXAMPLE:
+    mm-ai-train serve --model qa-model.gguf --port 8080
+";
+
+const TELEGRAM_HELP: &str = "mm-ai-train telegram — Telegram bot for a trained model
+Model ကို Telegram bot အဖြစ် သုံးနိုင်ပါတယ်။
+
+USAGE:
+    mm-ai-train telegram --model <model.bin|json|gguf> [--token <TOKEN>] [--api-base <URL>]
+
+Token from @BotFather; pass --token or set TELEGRAM_BOT_TOKEN (preferred,
+keeps it out of shell history). Requires system curl for HTTPS.
+Text models answer questions; MLP models predict from comma-separated
+feature values. /start and /help are supported.
+
+EXAMPLE:
+    TELEGRAM_BOT_TOKEN=123:abc mm-ai-train telegram --model qa-model.gguf
+";
 
 fn run(args: &[String]) -> std::result::Result<(), String> {
     let Some(command) = args.first() else {
@@ -401,6 +437,14 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{BOT_HELP}");
             Ok(())
         }
+        "serve" if wants_help => {
+            print!("{SERVE_HELP}");
+            Ok(())
+        }
+        "telegram" if wants_help => {
+            print!("{TELEGRAM_HELP}");
+            Ok(())
+        }
         "demo" if wants_help => {
             print!("{DEMO_HELP}");
             Ok(())
@@ -418,6 +462,8 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "inspect" => cmd_inspect(rest).map_err(|e| e.to_string()),
         "export" => cmd_export(rest).map_err(|e| e.to_string()),
         "bot" => cmd_bot(rest).map_err(|e| e.to_string()),
+        "serve" => cmd_serve(rest).map_err(|e| e.to_string()),
+        "telegram" => cmd_telegram(rest).map_err(|e| e.to_string()),
         "demo" => cmd_demo().map_err(|e| e.to_string()),
         other => Err(format!("unknown command {other:?}\n\n{MAIN_HELP}")),
     }
@@ -1447,26 +1493,54 @@ fn join_floats(values: &[f32]) -> String {
 // ------------------------------------------------------------------ export
 
 fn cmd_export(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["model", "out"]).map_err(to_engine_error)?;
+    let options = parse_options(args, &["model", "out", "quantize"]).map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let out_path = required(&options, "out").map_err(to_engine_error)?;
+    let quant = match options.get("quantize").map(|v| v.as_str()) {
+        None | Some("f32") => Quantization::F32,
+        Some("q8_0") | Some("q8") => {
+            if !out_path.to_lowercase().ends_with(".gguf") {
+                return Err(to_engine_error(
+                    "--quantize q8_0 needs a .gguf output file".to_string(),
+                ));
+            }
+            Quantization::Q8_0
+        }
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "unknown --quantize {other:?} (use f32 or q8_0)"
+            )))
+        }
+    };
     match load_any_model(model_path)? {
         AnyModelFile::Mlp(model) => {
-            save_model_any(out_path, &model)?;
+            if quant == Quantization::Q8_0 {
+                mm_ai_train_engine::gguf::save_mlp_gguf_quantized(out_path, &model, quant)?;
+            } else {
+                save_model_any(out_path, &model)?;
+            }
             println!(
                 "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + architecture + features + normalization + output spec)",
                 model.param_count()
             );
         }
         AnyModelFile::Text(model) => {
-            save_text_model_any(out_path, &model)?;
+            if quant == Quantization::Q8_0 {
+                mm_ai_train_engine::gguf::save_text_gguf_quantized(out_path, &model, quant)?;
+            } else {
+                save_text_model_any(out_path, &model)?;
+            }
             println!(
                 "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + GPT config + byte-BPE tokenizer)",
                 model.param_count()
             );
         }
         AnyModelFile::Image(model) => {
-            save_image_model_any(out_path, &model)?;
+            if quant == Quantization::Q8_0 {
+                mm_ai_train_engine::gguf::save_image_gguf_quantized(out_path, &model, quant)?;
+            } else {
+                save_image_model_any(out_path, &model)?;
+            }
             println!(
                 "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + CNN config + class names)",
                 model.param_count()
@@ -1591,6 +1665,45 @@ fn cmd_bot(args: &[String]) -> Result<()> {
 }
 
 // -------------------------------------------------------------------- demo
+
+fn cmd_serve(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "host", "port"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let host = options
+        .get("host")
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port: u16 = options
+        .get("port")
+        .map(|v| {
+            v.parse()
+                .map_err(|_| to_engine_error(format!("bad --port {v:?}")))
+        })
+        .transpose()?
+        .unwrap_or(8080);
+    if host == "0.0.0.0" || host == "::" {
+        eprintln!("warning: binding {host} exposes the model on your network with no auth/TLS");
+    }
+    serve(load_any_model(model_path)?, ServeConfig::new(host, port))
+}
+
+fn cmd_telegram(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "token", "api-base"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let token = options
+        .get("token")
+        .cloned()
+        .or_else(|| std::env::var("TELEGRAM_BOT_TOKEN").ok())
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            to_engine_error(
+                "missing Telegram token: pass --token or set TELEGRAM_BOT_TOKEN (from @BotFather)"
+                    .to_string(),
+            )
+        })?;
+    let api_base = options.get("api-base").cloned().unwrap_or_default();
+    run_bot(load_any_model(model_path)?, &token, &api_base)
+}
 
 fn cmd_demo() -> Result<()> {
     println!("mm-ai-train demo: XOR with MLP [2, 16, 1] (tanh, AdamW, MSE)");

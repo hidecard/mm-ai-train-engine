@@ -19,7 +19,7 @@ use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gguf::Quantization;
-use mm_ai_train_engine::gpt::{Gpt, GptConfig};
+use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
 use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
@@ -150,7 +150,7 @@ inspect and bot can load either format.
 EXAMPLE:
     mm-ai-train export --model my-model.bin --out my-model.json
     mm-ai-train export --model qa-model.bin --out qa-model.gguf
-    mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0
+    mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0|q4_0
 
 GGUF note: .gguf is the real GGUF v3 container, but the architecture
 is custom (mmte-mlp/mmte-gpt/mmte-cnn), so llama.cpp/other GGUF
@@ -197,6 +197,9 @@ OPTIONS:
     --vocab <n>       Byte-BPE vocabulary size [default: 512]
     --lr <rate>       Learning rate [default: 0.003]
     --seed <n>        Random seed [default: 42]
+    --mask-prompt <true|false>
+                      Q&A only: train loss on answer tokens only,
+                      prompt masked out [default: true]
 
 EXAMPLE:
     mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
@@ -1498,23 +1501,23 @@ fn cmd_export(args: &[String]) -> Result<()> {
     let out_path = required(&options, "out").map_err(to_engine_error)?;
     let quant = match options.get("quantize").map(|v| v.as_str()) {
         None | Some("f32") => Quantization::F32,
-        Some("q8_0") | Some("q8") => {
+        Some(name @ ("q8_0" | "q8" | "q4_0" | "q4")) => {
             if !out_path.to_lowercase().ends_with(".gguf") {
-                return Err(to_engine_error(
-                    "--quantize q8_0 needs a .gguf output file".to_string(),
-                ));
+                return Err(to_engine_error(format!(
+                    "--quantize {name} needs a .gguf output file"
+                )));
             }
-            Quantization::Q8_0
+            Quantization::from_name(name).expect("known quantization name")
         }
         Some(other) => {
             return Err(to_engine_error(format!(
-                "unknown --quantize {other:?} (use f32 or q8_0)"
+                "unknown --quantize {other:?} (use f32, q8_0 or q4_0)"
             )))
         }
     };
     match load_any_model(model_path)? {
         AnyModelFile::Mlp(model) => {
-            if quant == Quantization::Q8_0 {
+            if quant != Quantization::F32 {
                 mm_ai_train_engine::gguf::save_mlp_gguf_quantized(out_path, &model, quant)?;
             } else {
                 save_model_any(out_path, &model)?;
@@ -1525,7 +1528,7 @@ fn cmd_export(args: &[String]) -> Result<()> {
             );
         }
         AnyModelFile::Text(model) => {
-            if quant == Quantization::Q8_0 {
+            if quant != Quantization::F32 {
                 mm_ai_train_engine::gguf::save_text_gguf_quantized(out_path, &model, quant)?;
             } else {
                 save_text_model_any(out_path, &model)?;
@@ -1536,7 +1539,7 @@ fn cmd_export(args: &[String]) -> Result<()> {
             );
         }
         AnyModelFile::Image(model) => {
-            if quant == Quantization::Q8_0 {
+            if quant != Quantization::F32 {
                 mm_ai_train_engine::gguf::save_image_gguf_quantized(out_path, &model, quant)?;
             } else {
                 save_image_model_any(out_path, &model)?;
@@ -1798,7 +1801,17 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     let options = parse_options(
         args,
         &[
-            "data", "out", "epochs", "layers", "heads", "d-model", "context", "vocab", "lr", "seed",
+            "data",
+            "out",
+            "epochs",
+            "layers",
+            "heads",
+            "d-model",
+            "context",
+            "vocab",
+            "lr",
+            "seed",
+            "mask-prompt",
         ],
     )
     .map_err(to_engine_error)?;
@@ -1817,6 +1830,15 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     let vocab: usize = parse_or(&options, "vocab", 512).map_err(to_engine_error)?;
     let lr: f32 = parse_or(&options, "lr", 0.003).map_err(to_engine_error)?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let mask_prompt = match options.get("mask-prompt").map(|v| v.as_str()) {
+        None | Some("true") | Some("yes") | Some("1") => true,
+        Some("false") | Some("no") | Some("0") => false,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "--mask-prompt takes true or false, got {other:?}"
+            )))
+        }
+    };
     if epochs == 0 {
         return Err(to_engine_error("--epochs must be at least 1".into()));
     }
@@ -1827,22 +1849,24 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
         .unwrap_or("")
         .to_ascii_lowercase();
     // Each document is encoded and terminated with <eos>.
-    let documents: Vec<String> = match extension.as_str() {
+    let records: Vec<formats::TextDocument> = match extension.as_str() {
         "txt" | "text" | "md" => {
             let text = std::fs::read_to_string(&data_path)?;
             if text.trim().is_empty() {
                 return Err(to_engine_error(format!("{data_path} is empty")));
             }
-            vec![text]
+            vec![formats::TextDocument::Text(text)]
         }
-        "jsonl" | "ndjson" => formats::text_documents_from_jsonl(&data_path)?,
+        "jsonl" | "ndjson" => {
+            formats::text_records_from_jsonl_str(&std::fs::read_to_string(&data_path)?)?
+        }
         "pdf" => {
             let text = pdf::extract_text_from_file(&data_path)?;
             println!(
                 "extracted {} characters of text from PDF",
                 text.chars().count()
             );
-            vec![text]
+            vec![formats::TextDocument::Text(text)]
         }
         _ => {
             return Err(to_engine_error(format!(
@@ -1852,19 +1876,32 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
         }
     };
 
+    let documents: Vec<String> = records.iter().map(|r| r.text()).collect();
     let corpus = documents.join("\n");
     let tokenizer = Tokenizer::train(&corpus, vocab)?;
     // One sequence per document, each terminated with <eos>, so Q&A
     // models learn to answer the question rather than memorize order.
-    let sequences: Vec<Vec<usize>> = documents
+    // With --mask-prompt (default), Q&A prompt tokens condition the model
+    // but contribute no loss; only answer + <eos> tokens are trained on.
+    let sequences: Vec<MaskedSequence> = records
         .iter()
-        .map(|document| {
-            let mut seq = tokenizer.encode(document);
-            seq.push(EOS_ID);
-            seq
+        .map(|record| match record {
+            formats::TextDocument::Qa { question, answer } if mask_prompt => {
+                let prompt_tokens = tokenizer.encode(&formats::qa_prompt(question));
+                let prompt_len = prompt_tokens.len();
+                let mut seq = prompt_tokens;
+                seq.extend(tokenizer.encode(&format!(" {}", answer.trim())));
+                seq.push(EOS_ID);
+                MaskedSequence::with_prompt_len(seq, prompt_len)
+            }
+            _ => {
+                let mut seq = tokenizer.encode(&record.text());
+                seq.push(EOS_ID);
+                Ok(MaskedSequence::unmasked(seq))
+            }
         })
-        .collect();
-    let token_count: usize = sequences.iter().map(|seq| seq.len()).sum();
+        .collect::<Result<Vec<_>>>()?;
+    let token_count: usize = sequences.iter().map(|seq| seq.tokens.len()).sum();
     if token_count < 2 {
         return Err(to_engine_error("not enough text to train on".into()));
     }
@@ -1892,11 +1929,12 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     println!("parameters: {}", model.param_count());
 
     let print_every = (epochs / 10).max(1);
-    let final_loss = model.train_on_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
-        if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
-            println!("epoch {epoch}/{epochs}  loss {loss:.6}");
-        }
-    })?;
+    let final_loss =
+        model.train_on_masked_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
+            if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
+                println!("epoch {epoch}/{epochs}  loss {loss:.6}");
+            }
+        })?;
     println!("final train loss: {final_loss:.6}");
 
     let model_file = TextModelFile {
@@ -2215,6 +2253,15 @@ fn cmd_demo_image(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["epochs", "seed", "out"]).map_err(to_engine_error)?;
     let epochs: usize = parse_or(&options, "epochs", 25).map_err(to_engine_error)?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let mask_prompt = match options.get("mask-prompt").map(|v| v.as_str()) {
+        None | Some("true") | Some("yes") | Some("1") => true,
+        Some("false") | Some("no") | Some("0") => false,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "--mask-prompt takes true or false, got {other:?}"
+            )))
+        }
+    };
     if epochs == 0 {
         return Err(to_engine_error("--epochs must be at least 1".into()));
     }
@@ -2242,6 +2289,9 @@ fn cmd_demo_image(args: &[String]) -> Result<()> {
     let mut model = Cnn::new(config, &mut Rng::new(seed))?;
     println!("model: CNN conv3x3(8) -> relu -> pool -> conv3x3(16) -> relu -> pool -> linear(3)");
     println!("parameters: {}", model.param_count());
+    if mask_prompt {
+        println!("loss masking: Q&A prompts masked (answer-only loss; not comparable to --mask-prompt false)");
+    }
     let print_every = (epochs / 5).max(1);
     let (final_loss, train_accuracy) =
         model.train(&train_set, epochs, 32, 0.005, seed, |epoch, loss, acc| {

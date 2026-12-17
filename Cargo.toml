@@ -15,3 +15,15 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [profile.release]
 opt-level = 3
+
+# The test suite trains real (tiny) models end to end. At opt-level 0
+# that takes many minutes on CI runners and makes timing-sensitive
+# tests (socket read timeouts, bench medians) flaky under parallel
+# load, especially on slower x86 runners. Optimize the test profile
+# while keeping debug/overflow assertions on, so coverage and checks
+# are unchanged — only the wall clock shrinks.
+[profile.test]
+opt-level = 2
+debug = false
+debug-assertions = true
+overflow-checks = true

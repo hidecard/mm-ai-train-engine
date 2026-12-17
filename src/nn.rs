@@ -6,9 +6,26 @@
 //! can copy gradients straight back into the parameters and let an optimizer
 //! update them.
 
-use crate::error::{shape_err, Result};
+use crate::error::{shape_err, Error, Result};
 use crate::rng::Rng;
 use crate::tape::{Tape, TensorId};
+
+/// Largest total parameter count a model constructor will allocate.
+/// Model dimensions come from files (checkpoint/GGUF/JSON headers),
+/// so a tiny corrupt file must not be able to demand unbounded
+/// allocation before its tensors are checked. 256M parameters is
+/// far beyond this engine's tiny-model scope (data + grad = 2 GiB).
+pub(crate) const MAX_MODEL_PARAMS: usize = 256 * 1024 * 1024;
+
+/// Checked total-parameter validation shared by model constructors.
+pub(crate) fn check_param_total(total: Option<usize>, what: &str) -> Result<()> {
+    match total {
+        Some(n) if n <= MAX_MODEL_PARAMS => Ok(()),
+        _ => Err(Error::ShapeMismatch(format!(
+            "{what} is implausibly large (limit {MAX_MODEL_PARAMS} parameters)"
+        ))),
+    }
+}
 
 /// A trainable parameter tensor (weights or biases) plus its gradient.
 #[derive(Debug, Clone)]
@@ -21,7 +38,14 @@ pub struct Param {
 
 impl Param {
     pub fn new(name: impl Into<String>, shape: Vec<usize>, data: Vec<f32>) -> Result<Self> {
-        let expected: usize = shape.iter().product();
+        // Checked: shape dims come from files and their product can
+        // overflow usize (panic in debug, wrap in release).
+        let expected = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                Error::ShapeMismatch(format!("param shape {shape:?} element count overflow"))
+            })?;
         if data.len() != expected {
             return shape_err(format!(
                 "param data length {} does not match shape {shape:?}",
@@ -190,6 +214,24 @@ impl Mlp {
         if sizes.contains(&0) {
             return shape_err(format!("Mlp sizes must be non-zero: {sizes:?}"));
         }
+        if sizes.len() > 4096 {
+            return shape_err(format!("Mlp has {} layers (limit 4096)", sizes.len()));
+        }
+        let mut total = 0usize;
+        for pair in sizes.windows(2) {
+            total = match pair[0]
+                .checked_mul(pair[1])
+                .and_then(|w| w.checked_add(pair[1]))
+                .and_then(|layer| total.checked_add(layer))
+            {
+                Some(n) => n,
+                None => {
+                    check_param_total(None, "Mlp architecture")?;
+                    unreachable!("check_param_total(None) always errors")
+                }
+            };
+        }
+        check_param_total(Some(total), "Mlp architecture")?;
         let mut params = Vec::new();
         let mut layers = Vec::new();
         for i in 0..sizes.len() - 1 {
@@ -305,7 +347,7 @@ impl Mlp {
 
     /// Inference helper: run a flat batch of inputs, return flat outputs.
     pub fn predict(&self, inputs: &[f32], batch: usize) -> Result<Vec<f32>> {
-        if inputs.len() != batch * self.input_dim {
+        if batch.checked_mul(self.input_dim) != Some(inputs.len()) {
             return shape_err(format!(
                 "predict: {} values for batch {batch} x input_dim {}",
                 inputs.len(),

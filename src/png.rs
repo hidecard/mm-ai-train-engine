@@ -56,12 +56,16 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
+#[cfg(test)]
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+    crc32_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
         crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
-    crc ^ 0xFFFF_FFFF
+    crc
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -122,7 +126,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<GrayImage> {
         let data_end = data_start
             .checked_add(len)
             .ok_or_else(|| Error::ShapeMismatch("PNG: chunk length overflow".into()))?;
-        if data_end + 4 > bytes.len() {
+        if data_end.checked_add(4).is_none_or(|end| end > bytes.len()) {
             return png_err(format!(
                 "truncated {} chunk ({} bytes declared)",
                 String::from_utf8_lossy(&kind),
@@ -131,10 +135,9 @@ pub fn parse_png(bytes: &[u8]) -> Result<GrayImage> {
         }
         let data = &bytes[data_start..data_end];
         let stored_crc = u32::from_be_bytes(bytes[data_end..data_end + 4].try_into().unwrap());
-        let mut crc_input = Vec::with_capacity(4 + len);
-        crc_input.extend_from_slice(&kind);
-        crc_input.extend_from_slice(data);
-        if crc32(&crc_input) != stored_crc {
+        // Incremental CRC: no need to copy the chunk to checksum it.
+        let crc = crc32_update(crc32_update(0xFFFF_FFFF, &kind), data) ^ 0xFFFF_FFFF;
+        if crc != stored_crc {
             return png_err(format!(
                 "CRC mismatch in {} chunk (file is corrupt)",
                 String::from_utf8_lossy(&kind)
@@ -283,14 +286,34 @@ fn decode_pixels(
     let bits_per_pixel = channels * header.bit_depth as usize;
     // Filter "left" distance in bytes (ceil of bytes per pixel, min 1).
     let filter_bpp = bits_per_pixel.div_ceil(8).max(1);
-    let mut pixels = vec![0.0f32; header.width * header.height];
-    let mut offset = 0usize;
 
     let passes: &[(usize, usize, usize, usize)] = if header.interlaced {
         &ADAM7
     } else {
         &[(0, 0, 1, 1)]
     };
+    // Verify the decompressed data actually holds every scanline
+    // before allocating the pixel frame: declared dimensions alone
+    // (up to the 64M-pixel cap) must not force a huge allocation
+    // for a file whose IDAT is tiny.
+    let mut expected_raw = 0usize;
+    for &(x0, y0, dx, dy) in passes {
+        if header.width <= x0 || header.height <= y0 {
+            continue;
+        }
+        let pass_w = (header.width - x0).div_ceil(dx);
+        let pass_h = (header.height - y0).div_ceil(dy);
+        let row_bytes = (pass_w * bits_per_pixel).div_ceil(8);
+        expected_raw += pass_h * (1 + row_bytes);
+    }
+    if raw.len() < expected_raw {
+        return png_err(format!(
+            "truncated image data (need {expected_raw} bytes, have {})",
+            raw.len()
+        ));
+    }
+    let mut pixels = vec![0.0f32; header.width * header.height];
+    let mut offset = 0usize;
     for &(x0, y0, dx, dy) in passes {
         if header.width <= x0 || header.height <= y0 {
             continue; // empty pass contributes no scanlines

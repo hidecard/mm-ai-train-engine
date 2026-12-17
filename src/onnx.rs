@@ -545,6 +545,19 @@ fn onnx_err<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Checkpoint(format!("onnx: {}", msg.into())))
 }
 
+/// Cap on repeated-message counts (nodes, initializers, ...). Each
+/// entry can be 2 bytes on the wire but ~100 bytes parsed, so an
+/// uncapped count amplifies a small file ~50x in memory. This
+/// engine exports tiny MLP graphs; 1M entries is far beyond that.
+const MAX_ITEMS: usize = 1_000_000;
+
+fn check_items<T>(items: &[T], what: &str) -> Result<()> {
+    if items.len() >= MAX_ITEMS {
+        return onnx_err(format!("too many {what} (limit {MAX_ITEMS})"));
+    }
+    Ok(())
+}
+
 struct PbReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -652,6 +665,11 @@ impl<'a> PbReader<'a> {
                 let bytes = self.bytes()?;
                 let mut sub = PbReader::new(bytes);
                 while sub.remaining() > 0 {
+                    // Cap during the loop, not after: packed varints
+                    // are 1 byte each but i64s in memory (8x).
+                    if out.len() >= MAX_ITEMS {
+                        return onnx_err(format!("packed int64 field exceeds {MAX_ITEMS} values"));
+                    }
                     out.push(sub.varint()? as i64);
                 }
             }
@@ -669,6 +687,9 @@ impl<'a> PbReader<'a> {
                 let bytes = self.bytes()?;
                 if bytes.len() % 4 != 0 {
                     return onnx_err("packed float field length is not a multiple of 4");
+                }
+                if out.len() + bytes.len() / 4 > MAX_ITEMS {
+                    return onnx_err(format!("packed float field exceeds {MAX_ITEMS} values"));
                 }
                 for chunk in bytes.chunks_exact(4) {
                     out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
@@ -718,8 +739,14 @@ pub fn parse_onnx_model(bytes: &[u8]) -> Result<OnnxModel> {
                 have_graph = true;
                 model.graph = parse_graph(r.bytes()?)?;
             }
-            (8, 2) => model.opsets.push(parse_opset(r.bytes()?)?),
-            (14, 2) => model.metadata.push(parse_string_string_entry(r.bytes()?)?),
+            (8, 2) => {
+                check_items(&model.opsets, "opsets")?;
+                model.opsets.push(parse_opset(r.bytes()?)?);
+            }
+            (14, 2) => {
+                check_items(&model.metadata, "metadata entries")?;
+                model.metadata.push(parse_string_string_entry(r.bytes()?)?);
+            }
             _ => r.skip(wire)?,
         }
     }
@@ -772,11 +799,23 @@ fn parse_graph(bytes: &[u8]) -> Result<OnnxGraph> {
     while r.remaining() > 0 {
         let (field, wire) = r.tag()?;
         match (field, wire) {
-            (1, 2) => graph.nodes.push(parse_node(r.bytes()?)?),
+            (1, 2) => {
+                check_items(&graph.nodes, "graph nodes")?;
+                graph.nodes.push(parse_node(r.bytes()?)?);
+            }
             (2, 2) => graph.name = r.string()?,
-            (5, 2) => graph.initializers.push(parse_tensor(r.bytes()?)?),
-            (11, 2) => graph.inputs.push(parse_value_info(r.bytes()?)?),
-            (12, 2) => graph.outputs.push(parse_value_info(r.bytes()?)?),
+            (5, 2) => {
+                check_items(&graph.initializers, "initializers")?;
+                graph.initializers.push(parse_tensor(r.bytes()?)?);
+            }
+            (11, 2) => {
+                check_items(&graph.inputs, "graph inputs")?;
+                graph.inputs.push(parse_value_info(r.bytes()?)?);
+            }
+            (12, 2) => {
+                check_items(&graph.outputs, "graph outputs")?;
+                graph.outputs.push(parse_value_info(r.bytes()?)?);
+            }
             _ => r.skip(wire)?,
         }
     }
@@ -795,11 +834,20 @@ fn parse_node(bytes: &[u8]) -> Result<OnnxNode> {
     while r.remaining() > 0 {
         let (field, wire) = r.tag()?;
         match (field, wire) {
-            (1, 2) => node.inputs.push(r.string()?),
-            (2, 2) => node.outputs.push(r.string()?),
+            (1, 2) => {
+                check_items(&node.inputs, "node inputs")?;
+                node.inputs.push(r.string()?);
+            }
+            (2, 2) => {
+                check_items(&node.outputs, "node outputs")?;
+                node.outputs.push(r.string()?);
+            }
             (3, 2) => node.name = r.string()?,
             (4, 2) => node.op_type = r.string()?,
-            (5, 2) => node.attributes.push(parse_attribute(r.bytes()?)?),
+            (5, 2) => {
+                check_items(&node.attributes, "node attributes")?;
+                node.attributes.push(parse_attribute(r.bytes()?)?);
+            }
             _ => r.skip(wire)?,
         }
     }
@@ -825,6 +873,12 @@ fn parse_attribute(bytes: &[u8]) -> Result<OnnxAttribute> {
             (8, _) => r.packed_or_single_i64(wire, &mut attr.ints)?,
             _ => r.skip(wire)?,
         }
+    }
+    if attr.ints.len() > MAX_ITEMS || attr.floats.len() > MAX_ITEMS {
+        return onnx_err(format!(
+            "attribute {:?} has too many values (limit {MAX_ITEMS})",
+            attr.name
+        ));
     }
     Ok(attr)
 }
@@ -861,6 +915,13 @@ fn parse_tensor(bytes: &[u8]) -> Result<OnnxTensor> {
             }
             _ => r.skip(wire)?,
         }
+    }
+    if tensor.dims.len() > 128 {
+        return onnx_err(format!(
+            "tensor {:?} has {} dims (limit 128)",
+            tensor.name,
+            tensor.dims.len()
+        ));
     }
     if !raw_values.is_empty() && !float_values.is_empty() {
         return onnx_err(format!(
@@ -911,7 +972,14 @@ fn parse_type_proto(bytes: &[u8], info: &mut OnnxValueInfo) -> Result<()> {
                             while shape.remaining() > 0 {
                                 let (f, w) = shape.tag()?;
                                 match (f, w) {
-                                    (1, 2) => info.dims.push(parse_dimension(shape.bytes()?)?),
+                                    (1, 2) => {
+                                        if info.dims.len() >= 128 {
+                                            return onnx_err(
+                                                "value info shape has too many dims (limit 128)",
+                                            );
+                                        }
+                                        info.dims.push(parse_dimension(shape.bytes()?)?);
+                                    }
                                     _ => shape.skip(w)?,
                                 }
                             }

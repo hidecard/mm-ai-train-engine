@@ -31,7 +31,7 @@
 //! it is not an LLM and will not become one by training longer on a laptop.
 
 use crate::error::{shape_err, Error, Result};
-use crate::nn::Param;
+use crate::nn::{check_param_total, Param};
 use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
 use crate::schedule::{clip_grad_norm, LrSchedule};
@@ -65,10 +65,36 @@ impl GptConfig {
                 self.d_model, self.n_head
             ));
         }
-        Ok(())
+        if self.n_layer > 4096 {
+            return shape_err(format!(
+                "gpt n_layer {} is implausibly large (limit 4096)",
+                self.n_layer
+            ));
+        }
+        // Total parameters, checked: config dims come from model
+        // files, and Gpt::new allocates every parameter up front.
+        let (v, ctx, d, layers) = (self.vocab_size, self.context, self.d_model, self.n_layer);
+        let total = (|| {
+            let d2 = d.checked_mul(d)?;
+            // Per block: 2 layer norms (4d), q/k/v/proj (4*(d^2+d)),
+            // fc (4d^2+4d), mlp proj (4d^2+d).
+            let per_layer = 12usize
+                .checked_mul(d2)?
+                .checked_add(13usize.checked_mul(d)?)?;
+            v.checked_mul(d)? // tok_emb
+                .checked_add(ctx.checked_mul(d)?)? // pos_emb
+                .checked_add(layers.checked_mul(per_layer)?)?
+                .checked_add(2usize.checked_mul(d)?)? // ln_f
+                .checked_add(d.checked_mul(v)?)? // head weight
+                .checked_add(v) // head bias
+        })();
+        check_param_total(total, "gpt config")
     }
 
     pub fn head_dim(&self) -> usize {
+        if self.n_head == 0 {
+            return 0;
+        }
         self.d_model / self.n_head
     }
 }

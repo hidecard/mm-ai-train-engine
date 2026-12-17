@@ -9,6 +9,9 @@
 use crate::error::{shape_err, Result};
 use crate::rng::{Rng, RngState};
 
+/// Largest accepted class id + 1 (see `Dataset::classification`).
+const MAX_CLASSES: usize = 1 << 20;
+
 /// In-memory dataset of `(features, label/target)` rows.
 #[derive(Debug, Clone)]
 pub struct Dataset {
@@ -31,6 +34,16 @@ impl Dataset {
                 inputs.len(),
                 labels.len()
             ));
+        }
+        // A label near usize::MAX would overflow `max_label + 1`
+        // class-count math downstream (and no model can have that
+        // many classes); reject implausible class ids at the door.
+        if let Some(&label) = labels.iter().max() {
+            if label >= MAX_CLASSES {
+                return shape_err(format!(
+                    "class label {label} is implausibly large (limit {MAX_CLASSES} classes)"
+                ));
+            }
         }
         Ok(Self {
             inputs,

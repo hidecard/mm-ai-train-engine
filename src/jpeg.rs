@@ -556,6 +556,7 @@ impl Decoder {
         }
         let mut components = Vec::with_capacity(ncomp);
         let (mut h_max, mut v_max) = (1usize, 1usize);
+        let mut sampling_sum = 0usize;
         for c in 0..ncomp {
             let id = body[6 + 3 * c];
             let h = (body[7 + 3 * c] >> 4) as usize;
@@ -572,6 +573,7 @@ impl Decoder {
             }
             h_max = h_max.max(h);
             v_max = v_max.max(v);
+            sampling_sum += h * v;
             components.push(Component {
                 id,
                 h,
@@ -589,6 +591,14 @@ impl Decoder {
                 dc_next_ah: -1,
                 ac_next_ah: [-1; 64],
             });
+        }
+        // The JPEG spec caps sum(Hi*Vi) at 10. Without it, three
+        // 4x4-sampled components at the pixel cap would allocate
+        // ~768 MiB of progressive coefficient grids from a tiny file.
+        if sampling_sum > 10 {
+            return jpeg_err(format!(
+                "sampling factors sum to {sampling_sum} (JPEG limit is 10)"
+            ));
         }
         for comp in &mut components {
             comp.pw = (width * comp.h).div_ceil(h_max);
@@ -753,7 +763,13 @@ impl Decoder {
         }
         let diff = reader.receive_extend(cat)?;
         let frame = self.frame.as_mut().unwrap();
-        frame.components[comp_idx].dc_pred += diff;
+        // Checked like the progressive path: many blocks of maximum
+        // DC diff would otherwise overflow i32 (panic in debug).
+        frame.components[comp_idx].dc_pred =
+            frame.components[comp_idx]
+                .dc_pred
+                .checked_add(diff)
+                .ok_or_else(|| Error::ShapeMismatch("JPEG: DC coefficient out of range".into()))?;
         let dc = frame.components[comp_idx].dc_pred;
         block[0] = dc as f32 * quant[0] as f32;
 

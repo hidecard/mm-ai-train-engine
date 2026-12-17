@@ -15,7 +15,7 @@
 
 use crate::error::{shape_err, Result};
 use crate::image::ImageDataset;
-use crate::nn::Param;
+use crate::nn::{check_param_total, Param};
 use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
 use crate::tape::{Tape, TensorId};
@@ -45,7 +45,20 @@ impl CnnConfig {
                 "cnn channels must be non-zero and num_classes at least 2: {self:?}"
             ));
         }
-        Ok(())
+        // Total parameters, checked: config dims come from model
+        // files, and Cnn::new allocates every parameter up front.
+        let (c1, c2, classes) = (self.channels1, self.channels2, self.num_classes);
+        let pooled = self.pooled_size();
+        let total = (|| {
+            let flat = c2.checked_mul(pooled)?.checked_mul(pooled)?;
+            c1.checked_mul(9)? // conv1 weight
+                .checked_add(c1)?
+                .checked_add(c2.checked_mul(c1)?.checked_mul(9)?)? // conv2
+                .checked_add(c2)?
+                .checked_add(flat.checked_mul(classes)?)? // head
+                .checked_add(classes)
+        })();
+        check_param_total(total, "cnn config")
     }
 
     /// Spatial size after both 2x2 stride-2 pools.
@@ -55,7 +68,10 @@ impl CnnConfig {
 
     /// Flattened feature count feeding the linear head.
     pub fn flat_dim(&self) -> usize {
-        self.channels2 * self.pooled_size() * self.pooled_size()
+        // Saturating: callable on an unvalidated config from a file.
+        self.channels2
+            .saturating_mul(self.pooled_size())
+            .saturating_mul(self.pooled_size())
     }
 }
 
@@ -160,7 +176,8 @@ impl Cnn {
         batch: usize,
     ) -> Result<(TensorId, Vec<TensorId>)> {
         let size = self.config.input_size;
-        if batch == 0 || images.len() != batch * size * size {
+        let expected = batch.checked_mul(size).and_then(|n| n.checked_mul(size));
+        if batch == 0 || expected != Some(images.len()) {
             return shape_err(format!(
                 "cnn forward: {} pixels for batch {batch} of {size}x{size} images",
                 images.len()

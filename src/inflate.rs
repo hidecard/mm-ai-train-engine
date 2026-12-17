@@ -189,7 +189,7 @@ const CLEN_ORDER: [usize; 19] = [
 ];
 
 fn check_cap(out_len: usize, adding: usize) -> Result<()> {
-    if out_len + adding > MAX_OUTPUT {
+    if out_len.checked_add(adding).is_none_or(|n| n > MAX_OUTPUT) {
         return err(format!(
             "decompressed output exceeds the {} MiB safety cap",
             MAX_OUTPUT / (1024 * 1024)

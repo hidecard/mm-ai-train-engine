@@ -52,14 +52,36 @@ impl Tokenizer {
     /// Build from a merge list (e.g. loaded from a model file). Validates
     /// that every merge only references earlier token ids.
     pub fn from_merges(merges: Vec<(usize, usize)>) -> Result<Self> {
+        // Merge lists come from model files. A chain of
+        // (prev, prev) merges doubles the token byte length each
+        // step, so without caps a few dozen merges demand
+        // terabytes. Trained merges never cross the 32-byte
+        // pre-tokenize chunk cap, so these limits are generous.
+        const MAX_MERGES: usize = 1_000_000;
+        const MAX_TOKEN_BYTES: usize = 8192;
+        const MAX_TOTAL_TOKEN_BYTES: usize = 64 * 1024 * 1024;
+        if merges.len() > MAX_MERGES {
+            return Err(Error::Checkpoint(format!(
+                "tokenizer has {} merges (limit {MAX_MERGES})",
+                merges.len()
+            )));
+        }
         let mut token_bytes: Vec<Vec<u8>> = (0..256).map(|b| vec![b as u8]).collect();
         token_bytes.push(Vec::new()); // <eos>
+        let mut total_bytes = 256usize;
         for (i, &(a, b)) in merges.iter().enumerate() {
             let new_id = FIRST_MERGE_ID + i;
             if a >= new_id || b >= new_id {
                 return Err(Error::Checkpoint(format!(
                     "tokenizer merge {i} references token ({a}, {b}) \
                      which is not defined before id {new_id}"
+                )));
+            }
+            let len = token_bytes[a].len() + token_bytes[b].len();
+            total_bytes += len;
+            if len > MAX_TOKEN_BYTES || total_bytes > MAX_TOTAL_TOKEN_BYTES {
+                return Err(Error::Checkpoint(format!(
+                    "tokenizer merge {i} expands to {len} bytes (limit {MAX_TOKEN_BYTES} per token)"
                 )));
             }
             let mut bytes = token_bytes[a].clone();

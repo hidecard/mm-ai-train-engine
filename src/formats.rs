@@ -41,6 +41,9 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
     let mut chars = text.chars().peekable();
     let mut in_quotes = false;
     let mut field_quoted = false;
+    // Tracked incrementally: checking `field.trim().is_empty()` on
+    // every quote is quadratic on a long field full of quotes.
+    let mut field_has_non_ws = false;
 
     while let Some(c) = chars.next() {
         if in_quotes {
@@ -54,7 +57,7 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
             } else {
                 field.push(c);
             }
-        } else if c == '"' && field.trim().is_empty() && !field_quoted {
+        } else if c == '"' && !field_has_non_ws && !field_quoted {
             in_quotes = true;
             field_quoted = true;
             field.clear();
@@ -62,6 +65,7 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
             record.push(finish_field(&field, field_quoted));
             field.clear();
             field_quoted = false;
+            field_has_non_ws = false;
         } else if c == '\n' || c == '\r' {
             if c == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
@@ -69,6 +73,7 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
             record.push(finish_field(&field, field_quoted));
             field.clear();
             field_quoted = false;
+            field_has_non_ws = false;
             // Skip completely empty lines.
             if !(record.len() == 1 && record[0].is_empty()) {
                 records.push(std::mem::take(&mut record));
@@ -76,6 +81,9 @@ fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
                 record.clear();
             }
         } else {
+            if !c.is_whitespace() {
+                field_has_non_ws = true;
+            }
             field.push(c);
         }
     }
@@ -248,7 +256,13 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: usize,
+    depth: usize,
 }
+
+/// Maximum JSON nesting depth. Without a cap, `[[[[...` recurses
+/// until the stack overflows (an abort, not an error); real records
+/// and model files nest a handful of levels.
+const MAX_JSON_DEPTH: usize = 128;
 
 impl JsonParser<'_> {
     fn err<T>(&self, msg: &str) -> Result<T> {
@@ -283,8 +297,19 @@ impl JsonParser<'_> {
     fn parse_value(&mut self) -> Result<Json> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{' | b'[') => {
+                if self.depth >= MAX_JSON_DEPTH {
+                    return self.err("JSON nested too deeply");
+                }
+                self.depth += 1;
+                let value = if self.peek() == Some(b'{') {
+                    self.parse_object()
+                } else {
+                    self.parse_array()
+                };
+                self.depth -= 1;
+                value
+            }
             Some(b'"') => Ok(Json::Str(self.parse_string()?)),
             Some(b't') => self.parse_literal("true", Json::Bool(true)),
             Some(b'f') => self.parse_literal("false", Json::Bool(false)),
@@ -475,6 +500,7 @@ pub(crate) fn parse_json_document(text: &str) -> Result<Json> {
         bytes: text.as_bytes(),
         pos: 0,
         line: 1,
+        depth: 0,
     };
     let value = parser.parse_value()?;
     parser.skip_ws();
@@ -489,6 +515,7 @@ fn parse_json_line(line: &str, line_no: usize) -> Result<Json> {
         bytes: line.as_bytes(),
         pos: 0,
         line: line_no,
+        depth: 0,
     };
     let value = parser.parse_value()?;
     parser.skip_ws();

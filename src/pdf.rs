@@ -64,6 +64,11 @@ pub fn extract_text(bytes: &[u8]) -> Result<String> {
     let mut pages: Vec<String> = Vec::new();
     let mut streams_seen = 0usize;
     let mut decode_failures = 0usize;
+    // Cumulative cap across streams: inflate caps each stream, but
+    // many streams in one file must not expand without bound.
+    const MAX_TOTAL_STREAM_BYTES: usize = 64 * 1024 * 1024;
+    let mut total_stream_bytes = 0usize;
+    let mut total_text_bytes = 0usize;
 
     for stream in find_streams(bytes) {
         streams_seen += 1;
@@ -86,6 +91,13 @@ pub fn extract_text(bytes: &[u8]) -> Result<String> {
             },
             Filter::Other => continue,
         };
+        total_stream_bytes += data.len();
+        if total_stream_bytes > MAX_TOTAL_STREAM_BYTES {
+            return err(format!(
+                "content streams expand past the {} MiB safety cap",
+                MAX_TOTAL_STREAM_BYTES / (1024 * 1024)
+            ));
+        }
         // Content streams show text inside BT..ET. Requiring a text
         // operator keeps binary font/image data that slipped past the
         // dictionary checks from producing garbage.
@@ -93,6 +105,13 @@ pub fn extract_text(bytes: &[u8]) -> Result<String> {
             continue;
         }
         let text = extract_from_content(&data);
+        total_text_bytes += text.len();
+        if total_text_bytes > MAX_TOTAL_STREAM_BYTES {
+            return err(format!(
+                "extracted text exceeds the {} MiB safety cap",
+                MAX_TOTAL_STREAM_BYTES / (1024 * 1024)
+            ));
+        }
         if !text.trim().is_empty() {
             pages.push(text);
         }
@@ -192,7 +211,7 @@ fn find_streams(bytes: &[u8]) -> Vec<Stream<'_>> {
 
         let endstream = find(&bytes[data_start..], b"endstream").map(|p| data_start + p);
         let data_end = match (dict_length(dict), endstream) {
-            (Some(len), _) if data_start + len <= bytes.len() => data_start + len,
+            (Some(len), _) if len <= bytes.len() - data_start => data_start + len,
             (_, Some(end)) => {
                 // The EOL before endstream is not part of the data.
                 let mut end = end;
@@ -349,7 +368,7 @@ fn extract_from_content(data: &[u8]) -> String {
                 i += if data.get(i + 1) == Some(&b'>') { 2 } else { 1 };
             }
             b'[' => {
-                let (array, next) = parse_array(data, i);
+                let (array, next) = parse_array(data, i, 0);
                 stack.push(Operand::Array(array));
                 i = next;
             }
@@ -368,6 +387,12 @@ fn extract_from_content(data: &[u8]) -> String {
                 let start = i;
                 while i < data.len() && !is_delimiter(data[i]) {
                     i += 1;
+                }
+                if start == i {
+                    // Stray delimiter (')', '{', '}'): skip it.
+                    // Without this the loop never advances.
+                    i += 1;
+                    continue;
                 }
                 let word = &data[start..i];
                 if let Ok(text) = std::str::from_utf8(word) {
@@ -523,7 +548,29 @@ fn parse_hex_string(data: &[u8], start: usize) -> (Vec<u8>, usize) {
 /// Parse `[...]` starting at `start`; collects string/number operands
 /// (nested arrays are flattened). Returns the items and the index just
 /// past the closing `]`.
-fn parse_array(data: &[u8], start: usize) -> (Vec<Operand>, usize) {
+fn parse_array(data: &[u8], start: usize, depth: usize) -> (Vec<Operand>, usize) {
+    // Depth cap: `[[[[...` must not recurse until the stack
+    // overflows. Past the cap, skip to the matching ']' (bracket
+    // counting only; the content is malformed anyway) and yield
+    // nothing.
+    if depth > 64 {
+        let mut level = 0usize;
+        let mut i = start;
+        while i < data.len() {
+            match data[i] {
+                b'[' => level += 1,
+                b']' => {
+                    level -= 1;
+                    if level == 0 {
+                        return (Vec::new(), i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return (Vec::new(), i);
+    }
     let mut items = Vec::new();
     let mut i = start + 1;
     while i < data.len() {
@@ -540,7 +587,7 @@ fn parse_array(data: &[u8], start: usize) -> (Vec<Operand>, usize) {
                 i = next;
             }
             b'[' => {
-                let (nested, next) = parse_array(data, i);
+                let (nested, next) = parse_array(data, i, depth + 1);
                 items.extend(nested);
                 i = next;
             }

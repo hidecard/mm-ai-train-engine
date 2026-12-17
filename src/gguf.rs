@@ -30,7 +30,7 @@ use crate::checkpoint::{create_parent_dirs, ImageModelFile, ModelFile, TextModel
 use crate::cnn::CnnConfig;
 use crate::error::{Error, Result};
 use crate::gpt::GptConfig;
-use crate::nn::{Activation, Param};
+use crate::nn::{Activation, Param, MAX_MODEL_PARAMS};
 
 const MAGIC: &[u8; 4] = b"GGUF";
 const VERSION: u32 = 3;
@@ -732,6 +732,7 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
         numel: usize,
     }
     let mut infos = Vec::with_capacity(tensor_count as usize);
+    let mut total_numel = 0usize;
     for _ in 0..tensor_count {
         let name = reader.string()?;
         let n_dims = reader.u32()? as usize;
@@ -752,7 +753,8 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
                 "tensor {name:?} has type {tensor_type}; only F32 (0), Q4_0 (2) and Q8_0 (8) are supported"
             ));
         }
-        let offset = reader.u64()? as usize;
+        let offset = usize::try_from(reader.u64()?)
+            .map_err(|_| Error::Checkpoint("gguf: tensor offset overflow".into()))?;
         let numel = dims
             .iter()
             .try_fold(1usize, |acc, dim| acc.checked_mul(*dim))
@@ -767,6 +769,17 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
             };
             return err(format!(
                 "tensor {name:?} is {type_name} but has {numel} elements, not a multiple of 32"
+            ));
+        }
+        // Tensors may alias the same data bytes, so the file size
+        // does not bound the materialized element count; cap the
+        // total (each element becomes an f32 plus a grad f32).
+        total_numel = total_numel
+            .checked_add(numel)
+            .ok_or_else(|| Error::Checkpoint("gguf: total tensor element count overflow".into()))?;
+        if total_numel > MAX_MODEL_PARAMS {
+            return err(format!(
+                "tensors hold {total_numel} elements in total (limit {MAX_MODEL_PARAMS})"
             ));
         }
         dims.reverse(); // back to row-major shape

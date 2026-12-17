@@ -159,7 +159,7 @@ fn load_params_inner(path: impl AsRef<Path>, params: &mut [Param]) -> Result<Opt
             )));
         }
         let ndim = cursor.u32()? as usize;
-        let mut shape = Vec::with_capacity(ndim);
+        let mut shape = Vec::with_capacity(cursor.capped_capacity(ndim, 4));
         for _ in 0..ndim {
             shape.push(cursor.u32()? as usize);
         }
@@ -191,14 +191,29 @@ struct Cursor<'a> {
 
 impl Cursor<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8]> {
-        if self.pos + n > self.bytes.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| Error::Checkpoint("checkpoint length overflow".into()))?;
+        if end > self.bytes.len() {
             return Err(Error::Checkpoint(
                 "unexpected end of checkpoint file".into(),
             ));
         }
-        let slice = &self.bytes[self.pos..self.pos + n];
-        self.pos += n;
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
         Ok(slice)
+    }
+
+    /// Capacity to reserve for a declared element `count` where each
+    /// element occupies at least `min_bytes_each` bytes in the file.
+    /// Declared counts come from the file: reserving `count` blindly
+    /// lets a 20-byte file demand tens of gigabytes (allocation
+    /// failure aborts the process). The read loop still errors on
+    /// EOF for a count the file cannot back.
+    fn capped_capacity(&self, count: usize, min_bytes_each: usize) -> usize {
+        let remaining = self.bytes.len() - self.pos;
+        count.min(remaining / min_bytes_each.max(1) + 1)
     }
 
     fn u32(&mut self) -> Result<u32> {
@@ -244,7 +259,7 @@ impl Cursor<'_> {
 
     fn string_list(&mut self) -> Result<Vec<String>> {
         let count = self.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(self.capped_capacity(count, 4));
         for _ in 0..count {
             out.push(self.string()?);
         }
@@ -253,7 +268,7 @@ impl Cursor<'_> {
 
     fn f32_list(&mut self) -> Result<Vec<f32>> {
         let count = self.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(self.capped_capacity(count, 4));
         for _ in 0..count {
             out.push(self.f32()?);
         }
@@ -494,7 +509,10 @@ fn read_resume_section(cursor: &mut Cursor, params: &[Param]) -> Result<Option<R
         )));
     }
     let section_len = cursor.u32()? as usize;
-    let section_end = cursor.pos + section_len;
+    let section_end = cursor
+        .pos
+        .checked_add(section_len)
+        .ok_or_else(|| Error::Checkpoint("resume section length overflow".into()))?;
     if section_end != cursor.bytes.len() {
         return Err(Error::Checkpoint(format!(
             "resume section length {section_len} does not end at end of file"
@@ -919,7 +937,7 @@ fn load_model_inner(path: impl AsRef<Path>) -> Result<(ModelFile, Option<ResumeS
         }
     };
     let num_sizes = cursor.u32()? as usize;
-    let mut sizes = Vec::with_capacity(num_sizes);
+    let mut sizes = Vec::with_capacity(cursor.capped_capacity(num_sizes, 4));
     for _ in 0..num_sizes {
         sizes.push(cursor.u32()? as usize);
     }
@@ -940,16 +958,16 @@ fn load_model_inner(path: impl AsRef<Path>) -> Result<(ModelFile, Option<ResumeS
         None
     };
     let num_params = cursor.u32()? as usize;
-    let mut params = Vec::with_capacity(num_params);
+    let mut params = Vec::with_capacity(cursor.capped_capacity(num_params, 12));
     for _ in 0..num_params {
         let name = cursor.string()?;
         let ndim = cursor.u32()? as usize;
-        let mut shape = Vec::with_capacity(ndim);
+        let mut shape = Vec::with_capacity(cursor.capped_capacity(ndim, 4));
         for _ in 0..ndim {
             shape.push(cursor.u32()? as usize);
         }
         let numel = cursor.u32()? as usize;
-        let mut data = Vec::with_capacity(numel);
+        let mut data = Vec::with_capacity(cursor.capped_capacity(numel, 4));
         for _ in 0..numel {
             data.push(cursor.f32()?);
         }
@@ -1178,7 +1196,9 @@ fn json_as_usize_list(value: &Json, field: &str) -> Result<Vec<usize>> {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => out.push(*n as usize),
+                    Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => {
+                        out.push(*n as usize)
+                    }
                     _ => {
                         return json_err(format!(
                             "model json: field {field:?} must contain non-negative integers"
@@ -1703,16 +1723,16 @@ fn write_params(buf: &mut Vec<u8>, params: &[Param]) {
 
 fn read_params(cursor: &mut Cursor) -> Result<Vec<Param>> {
     let num_params = cursor.u32()? as usize;
-    let mut params = Vec::with_capacity(num_params);
+    let mut params = Vec::with_capacity(cursor.capped_capacity(num_params, 12));
     for _ in 0..num_params {
         let name = cursor.string()?;
         let ndim = cursor.u32()? as usize;
-        let mut shape = Vec::with_capacity(ndim);
+        let mut shape = Vec::with_capacity(cursor.capped_capacity(ndim, 4));
         for _ in 0..ndim {
             shape.push(cursor.u32()? as usize);
         }
         let numel = cursor.u32()? as usize;
-        let mut data = Vec::with_capacity(numel);
+        let mut data = Vec::with_capacity(cursor.capped_capacity(numel, 4));
         for _ in 0..numel {
             data.push(cursor.f32()?);
         }
@@ -1778,7 +1798,7 @@ pub fn load_text_model(path: impl AsRef<Path>) -> Result<TextModelFile> {
     };
     config.validate()?;
     let num_merges = cursor.u32()? as usize;
-    let mut merges = Vec::with_capacity(num_merges);
+    let mut merges = Vec::with_capacity(cursor.capped_capacity(num_merges, 8));
     for _ in 0..num_merges {
         merges.push((cursor.u32()? as usize, cursor.u32()? as usize));
     }
@@ -1850,7 +1870,7 @@ pub fn save_text_model_json(path: impl AsRef<Path>, model: &TextModelFile) -> Re
 
 fn json_as_usize(value: &Json, field: &str) -> Result<usize> {
     match value {
-        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Ok(*n as usize),
+        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 => Ok(*n as usize),
         _ => json_err(format!(
             "text model json: field {field:?} must be a non-negative integer"
         )),

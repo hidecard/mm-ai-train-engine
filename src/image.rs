@@ -42,10 +42,14 @@ pub struct GrayImage {
 
 impl GrayImage {
     pub fn new(width: usize, height: usize, pixels: Vec<f32>) -> Result<Self> {
-        if width == 0 || height == 0 || pixels.len() != width * height {
+        // Checked: dimensions may come from a file header.
+        let expected = width.checked_mul(height);
+        if width == 0 || height == 0 || expected != Some(pixels.len()) {
             return shape_err(format!(
                 "image {width}x{height} needs {} pixels, got {}",
-                width * height,
+                expected
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "an overflowing number of".into()),
                 pixels.len()
             ));
         }
@@ -293,8 +297,19 @@ pub fn parse_pnm(bytes: &[u8]) -> Result<GrayImage> {
         return image_err(format!("image: bad maxval {maxval} (must be 1..=65535)"));
     }
     let channels = if color { 3 } else { 1 };
-    let count = width * height * channels;
-    let mut samples: Vec<f32> = Vec::with_capacity(count);
+    // Checked + capped like PNG/JPEG: declared dimensions must not
+    // overflow or force a huge allocation ahead of the raster.
+    const MAX_PIXELS: usize = 64 * 1024 * 1024;
+    let pixels = width.checked_mul(height).ok_or_else(|| {
+        Error::ShapeMismatch(format!("image: dimensions {width}x{height} overflow"))
+    })?;
+    if pixels > MAX_PIXELS {
+        return image_err(format!(
+            "image: {width}x{height} too large (limit {MAX_PIXELS} pixels)"
+        ));
+    }
+    let count = pixels * channels;
+    let mut samples: Vec<f32> = Vec::new();
     if binary {
         let raster = reader.binary_raster();
         if maxval < 256 {
@@ -304,21 +319,26 @@ pub fn parse_pnm(bytes: &[u8]) -> Result<GrayImage> {
                     raster.len()
                 ));
             }
+            samples.reserve(count);
             samples.extend(raster[..count].iter().map(|&b| b as f32 / maxval as f32));
         } else {
-            if raster.len() < count * 2 {
+            if raster.len() / 2 < count {
                 return image_err(format!(
                     "image: truncated 16-bit raster ({} bytes, need {})",
                     raster.len(),
                     count * 2
                 ));
             }
+            samples.reserve(count);
             for i in 0..count {
                 let v = u16::from_be_bytes([raster[2 * i], raster[2 * i + 1]]);
                 samples.push(v as f32 / maxval as f32);
             }
         }
     } else {
+        // Each ASCII sample needs at least a digit plus a separator
+        // in the input; don't reserve beyond what the file can hold.
+        samples.reserve(count.min(bytes.len() / 2 + 1));
         for _ in 0..count {
             let value = reader.next_usize("pixel value")?;
             if value > maxval {

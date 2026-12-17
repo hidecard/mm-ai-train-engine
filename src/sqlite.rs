@@ -459,12 +459,21 @@ impl Database {
             ));
         }
         let mut cell_offsets = Vec::with_capacity(cell_count);
+        let mut seen_offsets = HashSet::new();
         for i in 0..cell_count {
             let at = ptr_array_at + 2 * i;
             let offset = u16::from_be_bytes([page[at], page[at + 1]]) as usize;
             if offset < ptr_array_end || offset >= page.len() {
                 return sqlite_err(format!(
                     "cell {i} on page {page_no} points at offset {offset}, outside the cell content area (corrupt?)"
+                ));
+            }
+            // A valid page never points two cells at one offset;
+            // accepting duplicates lets a small page amplify into
+            // many copies of one large payload.
+            if !seen_offsets.insert(offset) {
+                return sqlite_err(format!(
+                    "page {page_no} points two cells at offset {offset} (corrupt?)"
                 ));
             }
             cell_offsets.push(offset);
@@ -1040,6 +1049,18 @@ fn default_literal(rest: &[Token]) -> Value {
 }
 
 fn literal_value(tokens: &[Token]) -> Option<Value> {
+    // Unwrap DEFAULT ((((...)))) iteratively with a depth cap:
+    // recursing per paren overflows the stack on a crafted schema.
+    let mut tokens = tokens;
+    let mut depth = 0usize;
+    while matches!(tokens.first(), Some(Token::Punct('('))) {
+        depth += 1;
+        if depth > 128 {
+            return None;
+        }
+        let close = matching_paren(tokens, 0)?;
+        tokens = &tokens[1..close];
+    }
     match tokens.first()? {
         Token::Str(s) => Some(Value::Text(s.clone())),
         Token::Blob(b) => Some(Value::Blob(b.clone())),
@@ -1052,11 +1073,7 @@ fn literal_value(tokens: &[Token]) -> Option<Value> {
             Some(Token::Number(n)) => parse_number_literal(n, false),
             _ => None,
         },
-        Token::Punct('(') => {
-            // DEFAULT (literal); other constraints may follow the ')'.
-            let close = matching_paren(tokens, 0)?;
-            literal_value(&tokens[1..close])
-        }
+        Token::Punct('(') => None, // unreachable: unwrapped above
         Token::Word(w) => match w.to_ascii_uppercase().as_str() {
             "TRUE" => Some(Value::Integer(1)),
             "FALSE" => Some(Value::Integer(0)),
@@ -1074,10 +1091,17 @@ fn parse_number_literal(text: &str, negate: bool) -> Option<Value> {
         .or_else(|| cleaned.strip_prefix("0X"))
     {
         let n = i64::from_str_radix(hex, 16).ok()?;
-        return Some(Value::Integer(if negate { -n } else { n }));
+        // -i64::MIN overflows; fall back to Real for that one value.
+        return Some(match if negate { n.checked_neg() } else { Some(n) } {
+            Some(v) => Value::Integer(v),
+            None => Value::Real(-(n as f64)),
+        });
     }
     if let Ok(n) = cleaned.parse::<i64>() {
-        return Some(Value::Integer(if negate { -n } else { n }));
+        return Some(match if negate { n.checked_neg() } else { Some(n) } {
+            Some(v) => Value::Integer(v),
+            None => Value::Real(-(n as f64)),
+        });
     }
     let x = cleaned.parse::<f64>().ok()?;
     Some(Value::Real(if negate { -x } else { x }))
@@ -1286,6 +1310,14 @@ fn parse_create_table(sql: &str) -> Result<ParsedTable> {
     }
     if columns.is_empty() {
         return sqlite_err("CREATE TABLE statement declares no stored columns");
+    }
+    // SQLite's default SQLITE_MAX_COLUMN is 2000. Beyond that, the
+    // row-padding in read_table (rows x columns) amplifies badly.
+    if columns.len() > 2000 {
+        return sqlite_err(format!(
+            "CREATE TABLE statement declares {} columns (limit 2000)",
+            columns.len()
+        ));
     }
 
     // Resolve the rowid alias: a single INTEGER PRIMARY KEY column,

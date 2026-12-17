@@ -16,10 +16,21 @@
 //! is next-token cross-entropy with AdamW and global-norm gradient
 //! clipping. Everything is deterministic for a fixed seed.
 //!
+//! Generation ([`Gpt::generate`]) uses a per-layer KV cache
+//! ([`KvCache`]): each new token is decoded incrementally against the
+//! cached keys/values instead of recomputing the whole prefix.
+//! [`Gpt::generate_uncached`] keeps the original full-prefix path as a
+//! reference; both produce the same greedy output, including when the
+//! context window slides (see `generate` for how sliding is handled).
+//!
+//! Training optionally masks the loss per token ([`MaskedSequence`]):
+//! only unmasked tokens contribute as targets, which is what Q&A
+//! fine-tuning wants — condition on the question, learn the answer.
+//!
 //! This is a *tiny* CPU model for learning and small personal datasets —
 //! it is not an LLM and will not become one by training longer on a laptop.
 
-use crate::error::{shape_err, Result};
+use crate::error::{shape_err, Error, Result};
 use crate::nn::Param;
 use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
@@ -58,6 +69,130 @@ impl GptConfig {
 
     pub fn head_dim(&self) -> usize {
         self.d_model / self.n_head
+    }
+}
+
+/// A token sequence with a per-token loss mask, for training where only
+/// some tokens should be learned as targets (Q&A: learn the answer,
+/// merely condition on the question).
+///
+/// `loss_mask[i]` says whether `tokens[i]` contributes to the loss **as
+/// a target** — i.e. whether the prediction made at position `i - 1`
+/// is scored against it. Two consequences worth knowing:
+///
+/// - `loss_mask[0]` is never used (nothing predicts the first token).
+/// - The first answer token *does* contribute when it is unmasked,
+///   even though it is predicted from the last prompt token. So for a
+///   prompt of length `P` followed by an answer, the mask is
+///   `false` for the first `P` tokens and `true` for the rest —
+///   exactly what [`MaskedSequence::with_prompt_len`] builds.
+///
+/// Masked tokens still act as *inputs*: they are attended to and
+/// condition later predictions. Masking removes their loss/gradient
+/// contribution as targets, not their presence in the context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaskedSequence {
+    pub tokens: Vec<usize>,
+    /// Same length as `tokens`; see the type docs for the semantics.
+    pub loss_mask: Vec<bool>,
+}
+
+impl MaskedSequence {
+    /// Build from tokens and a same-length mask (`true` = contributes
+    /// as a target).
+    pub fn new(tokens: Vec<usize>, loss_mask: Vec<bool>) -> Result<Self> {
+        if tokens.len() != loss_mask.len() {
+            return shape_err(format!(
+                "masked sequence: {} tokens but {} mask entries",
+                tokens.len(),
+                loss_mask.len()
+            ));
+        }
+        Ok(Self { tokens, loss_mask })
+    }
+
+    /// Every token contributes — plain-text training, unchanged.
+    pub fn unmasked(tokens: Vec<usize>) -> Self {
+        let loss_mask = vec![true; tokens.len()];
+        Self { tokens, loss_mask }
+    }
+
+    /// The first `prompt_len` tokens are prompt (masked out as
+    /// targets); the remaining tokens — answer plus `<eos>` — are
+    /// learned. `prompt_len` may equal the token count (nothing to
+    /// learn; training skips such a sequence) but not exceed it.
+    pub fn with_prompt_len(tokens: Vec<usize>, prompt_len: usize) -> Result<Self> {
+        if prompt_len > tokens.len() {
+            return shape_err(format!(
+                "masked sequence: prompt_len {prompt_len} exceeds {} tokens",
+                tokens.len()
+            ));
+        }
+        let loss_mask = (0..tokens.len()).map(|i| i >= prompt_len).collect();
+        Ok(Self { tokens, loss_mask })
+    }
+
+    /// How many tokens actually contribute to the loss as targets
+    /// (unmasked tokens after the first position).
+    pub fn contributing_targets(&self) -> usize {
+        self.loss_mask.iter().skip(1).filter(|&&m| m).count()
+    }
+
+    /// The sub-sequence `tokens[start..end]` with its mask slice.
+    /// Used when a long sequence is split into context windows; note
+    /// the first token of a window becomes pure context (its mask
+    /// entry is then the never-used position-0 entry).
+    fn window(&self, start: usize, end: usize) -> MaskedSequence {
+        MaskedSequence {
+            tokens: self.tokens[start..end].to_vec(),
+            loss_mask: self.loss_mask[start..end].to_vec(),
+        }
+    }
+}
+
+/// Per-layer key/value cache for incremental decoding.
+///
+/// Created by [`Gpt::new_cache`], filled one token at a time by
+/// [`Gpt::decode_step`] / [`Gpt::prefill`]. The cache holds, for every
+/// layer, the K and V row of each token decoded so far, so decoding a
+/// new token costs O(context) attention work instead of recomputing
+/// the whole prefix. Memory is
+/// `2 * n_layer * len * d_model` floats.
+///
+/// A cache is tied to the model (config *and* weights) that filled it:
+/// do not reuse it with a different model, and discard it if the
+/// weights change (e.g. after a training step). Using it with a model
+/// of a different config is an error.
+#[derive(Debug, Clone)]
+pub struct KvCache {
+    config: GptConfig,
+    /// `keys[layer]` is flat `[len, d_model]`, one row per token.
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+    len: usize,
+}
+
+impl KvCache {
+    /// Tokens decoded into the cache so far.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Maximum tokens the cache can hold (the model's context).
+    pub fn capacity(&self) -> usize {
+        self.config.context
+    }
+
+    /// Drop all cached K/V, keeping the allocations for reuse.
+    pub fn clear(&mut self) {
+        for rows in self.keys.iter_mut().chain(self.values.iter_mut()) {
+            rows.clear();
+        }
+        self.len = 0;
     }
 }
 
@@ -384,6 +519,83 @@ impl Gpt {
         Ok(tape.data(logits)?.to_vec())
     }
 
+    /// Mean next-token cross-entropy of `tokens` (every token after
+    /// the first is a target), without updating the model.
+    pub fn loss(&self, tokens: &[usize]) -> Result<f32> {
+        self.loss_masked(&MaskedSequence::unmasked(tokens.to_vec()))
+    }
+
+    /// Mean next-token cross-entropy over the *unmasked* targets of
+    /// `sequence` only (see [`MaskedSequence`]), without updating the
+    /// model. Errors if no token contributes as a target.
+    pub fn loss_masked(&self, sequence: &MaskedSequence) -> Result<f32> {
+        let mut tape = Tape::new();
+        let (loss_id, _) = self.masked_loss_id(&mut tape, sequence)?;
+        tape.scalar(loss_id)
+    }
+
+    /// Build the (masked) loss on a tape: forward over
+    /// `tokens[..n-1]`, cross-entropy against `tokens[1..]`, averaged
+    /// over unmasked targets only. Returns `(loss_id, param_leaf_ids)`.
+    fn masked_loss_id(
+        &self,
+        tape: &mut Tape,
+        sequence: &MaskedSequence,
+    ) -> Result<(TensorId, Vec<TensorId>)> {
+        let tokens = &sequence.tokens;
+        if tokens.len() < 2 {
+            return shape_err("gpt loss/train_step needs at least 2 tokens");
+        }
+        if sequence.loss_mask.len() != tokens.len() {
+            return shape_err(format!(
+                "masked sequence: {} tokens but {} mask entries",
+                tokens.len(),
+                sequence.loss_mask.len()
+            ));
+        }
+        // Row i of the logits predicts tokens[i + 1]; it contributes
+        // iff loss_mask[i + 1] is set.
+        let rows = tokens.len() - 1;
+        let contributing = sequence.contributing_targets();
+        if contributing == 0 {
+            return shape_err(
+                "gpt masked loss: no unmasked target tokens (mask masks out every target)",
+            );
+        }
+        let (logits, leaf_ids) = self.forward(tape, &tokens[..rows])?;
+        if contributing == rows {
+            // Nothing masked: the original plain-text path, bit for bit.
+            let loss_id = tape.softmax_cross_entropy(logits, &tokens[1..])?;
+            return Ok((loss_id, leaf_ids));
+        }
+        // Masked rows: zero their logits before cross-entropy. A zero
+        // logit row has uniform softmax, so its cross-entropy is the
+        // constant ln(vocab) whatever the target, and the gradient
+        // reaching the real logits is multiplied by the same 0 — the
+        // masked target contributes neither loss nor gradient. The
+        // tape loss is the mean over all `rows`; rescale it to the
+        // mean over contributing rows and subtract the constant the
+        // masked rows added:
+        //   loss = rows/contributing * tape_loss
+        //          - (rows - contributing)/contributing * ln(vocab)
+        let vocab = self.config.vocab_size;
+        let mut row_mask = vec![0.0f32; rows * vocab];
+        for i in 0..rows {
+            if sequence.loss_mask[i + 1] {
+                row_mask[i * vocab..(i + 1) * vocab].fill(1.0);
+            }
+        }
+        let row_mask_id = tape.leaf(row_mask, vec![rows, vocab])?;
+        let masked_logits = tape.mul(logits, row_mask_id)?;
+        let mean_all = tape.softmax_cross_entropy(masked_logits, &tokens[1..])?;
+        let scale = rows as f32 / contributing as f32;
+        let scaled = tape.scale(mean_all, scale)?;
+        let constant = -((rows - contributing) as f32 / contributing as f32) * (vocab as f32).ln();
+        let constant_id = tape.leaf(vec![constant], vec![1])?;
+        let loss_id = tape.add(scaled, constant_id)?;
+        Ok((loss_id, leaf_ids))
+    }
+
     /// One training step on a window: inputs `tokens[..T]`, targets
     /// `tokens[1..=T]` (next-token prediction). Returns the loss.
     pub fn train_step(
@@ -392,14 +604,26 @@ impl Gpt {
         optimizer: &mut AdamW,
         grad_clip: f32,
     ) -> Result<f32> {
-        if tokens.len() < 2 {
-            return shape_err("gpt train_step needs at least 2 tokens");
-        }
-        // inputs = tokens[..n-1], targets = tokens[1..n]
-        let inputs = &tokens[..tokens.len() - 1];
+        self.train_step_masked(
+            &MaskedSequence::unmasked(tokens.to_vec()),
+            optimizer,
+            grad_clip,
+        )
+    }
+
+    /// One training step like [`Gpt::train_step`], but only unmasked
+    /// tokens contribute to the loss as targets (see
+    /// [`MaskedSequence`]). The loss is the mean over contributing
+    /// targets. Errors — without touching the model — if no token
+    /// contributes.
+    pub fn train_step_masked(
+        &mut self,
+        sequence: &MaskedSequence,
+        optimizer: &mut AdamW,
+        grad_clip: f32,
+    ) -> Result<f32> {
         let mut tape = Tape::new();
-        let (logits, leaf_ids) = self.forward(&mut tape, inputs)?;
-        let loss_id = tape.softmax_cross_entropy(logits, &tokens[1..])?;
+        let (loss_id, leaf_ids) = self.masked_loss_id(&mut tape, sequence)?;
         let loss = tape.scalar(loss_id)?;
         tape.backward(loss_id)?;
         self.zero_grad();
@@ -437,10 +661,46 @@ impl Gpt {
         epochs: usize,
         lr: f32,
         seed: u64,
+        on_epoch: impl FnMut(usize, f64),
+    ) -> Result<f64> {
+        let masked: Vec<MaskedSequence> = sequences
+            .iter()
+            .map(|seq| MaskedSequence::unmasked(seq.clone()))
+            .collect();
+        self.train_on_masked_sequences(&masked, epochs, lr, seed, on_epoch)
+    }
+
+    /// Train on independent masked sequences (e.g. one Q&A document
+    /// each, prompt masked out via [`MaskedSequence::with_prompt_len`])
+    /// for `epochs` passes. Same loop as [`Gpt::train_on_sequences`]:
+    /// deterministic per-epoch shuffle, sequences longer than
+    /// `context + 1` split into random-offset windows (tokens and mask
+    /// sliced together). A sequence or window with no contributing
+    /// target (e.g. prompt-only) is skipped; it is an error if no
+    /// sequence contributes at all. Each step's loss is the mean over
+    /// that step's contributing targets, and `on_epoch` receives the
+    /// mean of step losses. Returns the final epoch mean loss.
+    pub fn train_on_masked_sequences(
+        &mut self,
+        sequences: &[MaskedSequence],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
         mut on_epoch: impl FnMut(usize, f64),
     ) -> Result<f64> {
-        if sequences.iter().all(|seq| seq.len() < 2) {
-            return shape_err("gpt training needs at least one sequence of 2+ tokens");
+        for sequence in sequences {
+            if sequence.loss_mask.len() != sequence.tokens.len() {
+                return shape_err(format!(
+                    "masked sequence: {} tokens but {} mask entries",
+                    sequence.tokens.len(),
+                    sequence.loss_mask.len()
+                ));
+            }
+        }
+        if sequences.iter().all(|seq| seq.contributing_targets() == 0) {
+            return shape_err(
+                "gpt training needs at least one sequence with an unmasked target token",
+            );
         }
         let window = self.config.context + 1;
         let mut optimizer = AdamW::new(lr).with_weight_decay(0.01);
@@ -453,28 +713,35 @@ impl Gpt {
             let mut steps = 0usize;
             for &index in &order {
                 let sequence = &sequences[index];
-                if sequence.len() < 2 {
+                if sequence.tokens.len() < 2 {
                     continue;
                 }
-                if sequence.len() <= window {
-                    total += self.train_step(sequence, &mut optimizer, 1.0)? as f64;
-                    steps += 1;
+                if sequence.tokens.len() <= window {
+                    if sequence.contributing_targets() > 0 {
+                        total += self.train_step_masked(sequence, &mut optimizer, 1.0)? as f64;
+                        steps += 1;
+                    }
                 } else {
                     // Random-offset windows so positions do not memorize
                     // one fixed chunking of a long text.
                     let offset = rng.below(window);
                     let mut start = offset;
                     if start > 0 {
-                        total +=
-                            self.train_step(&sequence[..start + 1], &mut optimizer, 1.0)? as f64;
-                        steps += 1;
-                    }
-                    while start + 1 < sequence.len() {
-                        let end = (start + window).min(sequence.len());
-                        if end - start >= 2 {
-                            total +=
-                                self.train_step(&sequence[start..end], &mut optimizer, 1.0)? as f64;
+                        let first = sequence.window(0, start + 1);
+                        if first.contributing_targets() > 0 {
+                            total += self.train_step_masked(&first, &mut optimizer, 1.0)? as f64;
                             steps += 1;
+                        }
+                    }
+                    while start + 1 < sequence.tokens.len() {
+                        let end = (start + window).min(sequence.tokens.len());
+                        if end - start >= 2 {
+                            let chunk = sequence.window(start, end);
+                            if chunk.contributing_targets() > 0 {
+                                total +=
+                                    self.train_step_masked(&chunk, &mut optimizer, 1.0)? as f64;
+                                steps += 1;
+                            }
                         }
                         start += window - 1;
                     }
@@ -486,11 +753,248 @@ impl Gpt {
         Ok(final_loss)
     }
 
-    /// Generate up to `max_tokens` new tokens continuing `prompt`.
+    /// A fresh, empty KV cache for this model (see [`KvCache`]).
+    pub fn new_cache(&self) -> KvCache {
+        KvCache {
+            config: self.config,
+            keys: vec![Vec::new(); self.config.n_layer],
+            values: vec![Vec::new(); self.config.n_layer],
+            len: 0,
+        }
+    }
+
+    /// Decode one `token` incrementally: append its per-layer K/V to
+    /// `cache` (at position `cache.len()`) and return the next-token
+    /// logits `[vocab]` after it. This is the KV-cached equivalent of
+    /// the last row of `logits(&tokens_so_far)` — same values up to
+    /// float rounding — at O(context) attention cost instead of
+    /// recomputing the prefix.
+    ///
+    /// Errors, leaving the cache unchanged, if the cache is full
+    /// (`cache.len() == context`), was created for a different config,
+    /// or `token` is outside the vocabulary. A full cache cannot be
+    /// slid in place: position embeddings are absolute and deeper
+    /// layers' K/V already attended to the dropped token, so sliding
+    /// means clearing and re-prefilling the new window (which is what
+    /// [`Gpt::generate`] does).
+    pub fn decode_step(&self, cache: &mut KvCache, token: usize) -> Result<Vec<f32>> {
+        let cfg = self.config;
+        if cache.config != cfg {
+            return shape_err(format!(
+                "kv cache config {:?} does not match model config {cfg:?}",
+                cache.config
+            ));
+        }
+        if token >= cfg.vocab_size {
+            return Err(Error::InvalidLabel {
+                label: token,
+                num_classes: cfg.vocab_size,
+            });
+        }
+        if cache.len >= cfg.context {
+            return shape_err(format!(
+                "kv cache full: {} tokens at context {}; clear and re-prefill to slide",
+                cache.len, cfg.context
+            ));
+        }
+        Ok(self.decode_token(cache, token))
+    }
+
+    /// Prefill `cache` with `tokens` (the prompt), decoding each in
+    /// turn, and return the next-token logits after the last one.
+    /// Errors, leaving the cache unchanged, if `tokens` is empty,
+    /// would overflow the context, or holds an out-of-vocabulary id.
+    pub fn prefill(&self, cache: &mut KvCache, tokens: &[usize]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return shape_err("gpt prefill: tokens must be non-empty");
+        }
+        if cache.config != self.config {
+            return shape_err(format!(
+                "kv cache config {:?} does not match model config {:?}",
+                cache.config, self.config
+            ));
+        }
+        if cache.len + tokens.len() > self.config.context {
+            return shape_err(format!(
+                "gpt prefill: {} cached + {} new tokens exceed context {}",
+                cache.len,
+                tokens.len(),
+                self.config.context
+            ));
+        }
+        for &token in tokens {
+            if token >= self.config.vocab_size {
+                return Err(Error::InvalidLabel {
+                    label: token,
+                    num_classes: self.config.vocab_size,
+                });
+            }
+        }
+        let mut logits = Vec::new();
+        for &token in tokens {
+            logits = self.decode_token(cache, token);
+        }
+        Ok(logits)
+    }
+
+    /// One incremental decode step; callers have validated the token,
+    /// the cache config, and that the cache is not full.
+    fn decode_token(&self, cache: &mut KvCache, token: usize) -> Vec<f32> {
+        let cfg = self.config;
+        let d = cfg.d_model;
+        let head_dim = cfg.head_dim();
+        let position = cache.len;
+        let param = |idx: usize| self.params[idx].data.as_slice();
+
+        // x = tok_emb[token] + pos_emb[position]
+        let tok_emb = param(self.tok_emb);
+        let pos_emb = param(self.pos_emb);
+        let mut x: Vec<f32> = (0..d)
+            .map(|j| tok_emb[token * d + j] + pos_emb[position * d + j])
+            .collect();
+
+        for (layer, block) in self.blocks.iter().enumerate() {
+            // x = x + attention(ln1(x)), attending over cached K/V
+            // plus this token's own K/V (causal by construction).
+            let h = layer_norm_row(&x, param(block.ln1_w), param(block.ln1_b));
+            let q = linear_row(&h, param(block.q_w), param(block.q_b), d);
+            let k = linear_row(&h, param(block.k_w), param(block.k_b), d);
+            let v = linear_row(&h, param(block.v_w), param(block.v_b), d);
+            cache.keys[layer].extend_from_slice(&k);
+            cache.values[layer].extend_from_slice(&v);
+            let keys = &cache.keys[layer];
+            let values = &cache.values[layer];
+            let attended = position + 1; // cached rows including current
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let mut joined = vec![0.0f32; d];
+            for head in 0..cfg.n_head {
+                let offset = head * head_dim;
+                // scores[j] = (q_head . k_j_head) * scale, as in the
+                // tape path (dot first, then scale).
+                let mut scores = vec![0.0f32; attended];
+                for (j, score) in scores.iter_mut().enumerate() {
+                    let k_row = &keys[j * d + offset..j * d + offset + head_dim];
+                    let mut dot = 0.0f32;
+                    for p in 0..head_dim {
+                        dot += q[offset + p] * k_row[p];
+                    }
+                    *score = dot * scale;
+                }
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for score in scores.iter_mut() {
+                    *score = (*score - max).exp();
+                    sum += *score;
+                }
+                for score in scores.iter_mut() {
+                    *score /= sum;
+                }
+                // joined_head = sum_j weight[j] * v_j_head
+                for (j, &weight) in scores.iter().enumerate() {
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let v_row = &values[j * d + offset..j * d + offset + head_dim];
+                    for p in 0..head_dim {
+                        joined[offset + p] += weight * v_row[p];
+                    }
+                }
+            }
+            let attn = linear_row(
+                &joined,
+                param(block.attn_proj_w),
+                param(block.attn_proj_b),
+                d,
+            );
+            for (dst, src) in x.iter_mut().zip(&attn) {
+                *dst += src;
+            }
+
+            // x = x + mlp(ln2(x))
+            let h = layer_norm_row(&x, param(block.ln2_w), param(block.ln2_b));
+            let fc = linear_row(&h, param(block.fc_w), param(block.fc_b), 4 * d);
+            let fc: Vec<f32> = fc.iter().map(|&v| gelu(v)).collect();
+            let mlp = linear_row(&fc, param(block.mlp_proj_w), param(block.mlp_proj_b), d);
+            for (dst, src) in x.iter_mut().zip(&mlp) {
+                *dst += src;
+            }
+        }
+        cache.len += 1;
+
+        let x = layer_norm_row(&x, param(self.ln_f_w), param(self.ln_f_b));
+        linear_row(&x, param(self.head_w), param(self.head_b), cfg.vocab_size)
+    }
+
+    /// Generate up to `max_tokens` new tokens continuing `prompt`,
+    /// decoding incrementally with a KV cache: the prompt is prefilled
+    /// once, then each generated token is one [`Gpt::decode_step`]
+    /// instead of a full-prefix forward.
+    ///
     /// `temperature <= 0` means greedy decoding; `top_k == 0` disables
-    /// top-k filtering. Stops early on `<eos>` (not included in output).
-    /// Returns only the newly generated tokens.
+    /// top-k filtering. Stops early on `<eos>` (not included in
+    /// output). Returns only the newly generated tokens. Greedy output
+    /// is identical to [`Gpt::generate_uncached`].
+    ///
+    /// Context sliding matches the uncached path exactly: only the
+    /// last `context` tokens are ever in the window, at positions
+    /// `0..context`. Once the cache is full, the next token would
+    /// shift every position and drop the oldest token — cached K/V
+    /// cannot be reused across that (absolute position embeddings,
+    /// and deeper K/V already attended to the dropped token) — so
+    /// the cache is cleared and the slid window re-prefilled. Within
+    /// the context, generation is incremental; a prompt already at or
+    /// over the context therefore re-prefills per token, same cost
+    /// order as the uncached path, with identical output.
     pub fn generate(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        if prompt.is_empty() {
+            return shape_err("gpt generate: prompt must be non-empty");
+        }
+        let context = self.config.context;
+        // The live window: the last `context` tokens, as the uncached
+        // path would slice them. Kept so a slide can re-prefill it.
+        let start = prompt.len().saturating_sub(context);
+        let mut window: Vec<usize> = prompt[start..].to_vec();
+        let mut generated = Vec::new();
+        if max_tokens == 0 {
+            return Ok(generated);
+        }
+        let mut cache = self.new_cache();
+        let mut logits = self.prefill(&mut cache, &window)?;
+        for step in 0..max_tokens {
+            let next = sample_token(&logits, temperature, top_k, rng);
+            if next == EOS_ID {
+                break;
+            }
+            generated.push(next);
+            if step + 1 == max_tokens {
+                break;
+            }
+            if cache.len() < context {
+                logits = self.decode_step(&mut cache, next)?;
+                window.push(next);
+            } else {
+                // Window slides: drop the oldest token, positions
+                // reset, cache invalid — re-prefill the new window.
+                window.remove(0);
+                window.push(next);
+                cache.clear();
+                logits = self.prefill(&mut cache, &window)?;
+            }
+        }
+        Ok(generated)
+    }
+
+    /// [`Gpt::generate`] without the KV cache: recomputes the full
+    /// (windowed) prefix on the tape for every token. Kept as the
+    /// reference path the cached decoder is checked against.
+    pub fn generate_uncached(
         &self,
         prompt: &[usize],
         max_tokens: usize,
@@ -517,6 +1021,45 @@ impl Gpt {
         }
         Ok(generated)
     }
+}
+
+/// `y = x @ weight + bias` for one row: `x [in]`, `weight [in, out]`
+/// row-major, `bias [out]`. Accumulation order mirrors the tape
+/// matmul (input index outer), bias added last.
+fn linear_row(x: &[f32], weight: &[f32], bias: &[f32], out_dim: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; out_dim];
+    for (p, &x_p) in x.iter().enumerate() {
+        if x_p == 0.0 {
+            continue;
+        }
+        let w_row = &weight[p * out_dim..(p + 1) * out_dim];
+        for (dst, &w) in y.iter_mut().zip(w_row) {
+            *dst += x_p * w;
+        }
+    }
+    for (dst, &b) in y.iter_mut().zip(bias) {
+        *dst += b;
+    }
+    y
+}
+
+/// Layer norm of one row, same formula/order as the tape op.
+fn layer_norm_row(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
+    let d = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / d;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d;
+    let inv_std = 1.0 / (var + LN_EPS).sqrt();
+    x.iter()
+        .zip(weight)
+        .zip(bias)
+        .map(|((&v, &w), &b)| (v - mean) * inv_std * w + b)
+        .collect()
+}
+
+/// GELU (tanh approximation), same constants as the tape op.
+fn gelu(x: f32) -> f32 {
+    const GELU_C: f32 = 0.797_884_6; // sqrt(2/pi)
+    0.5 * x * (1.0 + (GELU_C * (x + 0.044715 * x * x * x)).tanh())
 }
 
 fn clip_grad_norm(params: &mut [Param], max_norm: f32) {

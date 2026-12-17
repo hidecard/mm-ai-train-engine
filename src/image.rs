@@ -6,8 +6,12 @@
 //! - PGM: `P2` (ASCII) and `P5` (binary), any maxval up to 65535.
 //! - PPM: `P3` (ASCII) and `P6` (binary), converted to grayscale with
 //!   the ITU-R BT.601 luma weights `0.299 R + 0.587 G + 0.114 B`.
+//! - JPEG: see [`crate::jpeg`] (baseline and progressive Huffman).
 //!
-//! JPEG is not supported (no decoder — convert to PNG/PGM first).
+//! EXIF orientation (JPEG APP1 / PNG `eXIf`, tag `0x0112`) is applied
+//! on load, so phone photos are seen upright by training/prediction;
+//! orientations 5-8 swap width and height. Malformed EXIF is ignored
+//! (pixels returned as stored) rather than failing the image.
 //!
 //! Pixels are normalized to `0.0..=1.0`. Datasets are **folder-per-class**:
 //! one sub-directory per class, image files inside it:
@@ -81,6 +85,126 @@ impl GrayImage {
             height: size,
             pixels,
         }
+    }
+}
+
+// ------------------------------------------------------- EXIF orientation
+
+/// Parse the EXIF orientation tag (`0x0112`, values 1..=8) from a TIFF
+/// blob — the payload of a JPEG APP1 `Exif\0\0` segment (prefix
+/// optional here) or a PNG `eXIf` chunk (bare TIFF). Both byte orders
+/// are supported; IFD0 is searched first, then the Exif sub-IFD
+/// (tag `0x8769`) if IFD0 has no orientation. Anything malformed or
+/// out of range yields `None` (caller keeps pixels as stored) — EXIF
+/// problems never fail an otherwise decodable image.
+pub(crate) fn exif_orientation(tiff: &[u8]) -> Option<u8> {
+    let tiff = tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff);
+    let little = match tiff.get(..4)? {
+        b"II\x2A\0" => true,
+        b"MM\0\x2A" => false,
+        _ => return None,
+    };
+    let u16_at = |off: usize| -> Option<u16> {
+        let b = tiff.get(off..off.checked_add(2)?)?;
+        Some(if little {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        let b = tiff.get(off..off.checked_add(4)?)?;
+        Some(if little {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    // Scan one IFD: returns (orientation, exif_sub_ifd_offset).
+    let scan_ifd = |off: usize| -> Option<(Option<u8>, Option<usize>)> {
+        let count = u16_at(off)? as usize;
+        let mut orientation = None;
+        let mut sub_ifd = None;
+        for i in 0..count {
+            // Stop at a truncated entry, keeping anything already
+            // found, rather than discarding the whole IFD.
+            let Some(entry) = off
+                .checked_add(2)
+                .and_then(|o| i.checked_mul(12).and_then(|d| o.checked_add(d)))
+            else {
+                break;
+            };
+            if entry.checked_add(12).map_or(true, |end| end > tiff.len()) {
+                break;
+            }
+            let tag = u16_at(entry)?;
+            let typ = u16_at(entry + 2)?;
+            let n = u32_at(entry + 4)?;
+            match tag {
+                0x0112 if orientation.is_none() => {
+                    // SHORT (type 3) is the spec type; its value sits
+                    // in the first two bytes of the value field in
+                    // file byte order. Accept LONG (type 4) too, as
+                    // some writers emit it.
+                    let value = match (typ, n) {
+                        (3, 1..) => u16_at(entry + 8)? as u32,
+                        (4, 1) => u32_at(entry + 8)?,
+                        _ => continue,
+                    };
+                    if (1..=8).contains(&value) {
+                        orientation = Some(value as u8);
+                    }
+                }
+                0x8769 if sub_ifd.is_none() && typ == 4 && n == 1 => {
+                    sub_ifd = Some(u32_at(entry + 8)? as usize);
+                }
+                _ => {}
+            }
+        }
+        Some((orientation, sub_ifd))
+    };
+    let ifd0 = u32_at(4)? as usize;
+    let (orientation, sub_ifd) = scan_ifd(ifd0)?;
+    if orientation.is_some() {
+        return orientation;
+    }
+    // Follow the Exif sub-IFD once (guarding against a self-loop).
+    let sub = sub_ifd.filter(|&s| s != ifd0)?;
+    scan_ifd(sub)?.0
+}
+
+/// Apply an EXIF orientation (1..=8) so the image is upright:
+/// 1 normal, 2 flip horizontal, 3 rotate 180, 4 flip vertical,
+/// 5 transpose (main diagonal), 6 rotate 90 CW, 7 transverse
+/// (anti-diagonal), 8 rotate 90 CCW. `None`/1/other returns the
+/// image unchanged. Orientations 5-8 swap width and height.
+pub(crate) fn apply_exif_orientation(image: GrayImage, orientation: Option<u8>) -> GrayImage {
+    let orientation = match orientation {
+        Some(o @ 2..=8) => o,
+        _ => return image,
+    };
+    let (w, h) = (image.width, image.height);
+    let (out_w, out_h) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut pixels = vec![0.0f32; out_w * out_h];
+    for y in 0..out_h {
+        for x in 0..out_w {
+            // Destination (x, y) -> source coordinates.
+            let (sx, sy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x), // 8
+            };
+            pixels[y * out_w + x] = image.pixels[sy * w + sx];
+        }
+    }
+    GrayImage {
+        width: out_w,
+        height: out_h,
+        pixels,
     }
 }
 
@@ -214,15 +338,15 @@ pub fn parse_pnm(bytes: &[u8]) -> Result<GrayImage> {
     GrayImage::new(width, height, pixels)
 }
 
-/// Load a PNG/PGM/PPM image file as grayscale (format sniffed from
-/// the file contents, not the extension).
+/// Load a PNG/JPEG/PGM/PPM image file as grayscale, EXIF orientation
+/// applied (format sniffed from the file contents, not the extension).
 pub fn load_image(path: impl AsRef<Path>) -> Result<GrayImage> {
     let bytes = std::fs::read(path.as_ref())?;
     parse_image(&bytes)
         .map_err(|e| Error::ShapeMismatch(format!("{}: {e}", path.as_ref().display())))
 }
 
-/// Parse PNG or PNM (PGM/PPM) image bytes as grayscale.
+/// Parse PNG, JPEG or PNM (PGM/PPM) image bytes as grayscale.
 pub fn parse_image(bytes: &[u8]) -> Result<GrayImage> {
     if crate::png::is_png(bytes) {
         crate::png::parse_png(bytes)
@@ -487,6 +611,81 @@ mod tests {
             .pixels
             .iter()
             .all(|p| (*p - 0.5).abs() < 1e-6));
+    }
+
+    /// Minimal TIFF with one IFD0 orientation entry, either byte order.
+    fn tiff_orientation(orientation: u16, little: bool) -> Vec<u8> {
+        let mut t = Vec::new();
+        let (u16b, u32b): (fn(u16) -> [u8; 2], fn(u32) -> [u8; 4]) = if little {
+            (u16::to_le_bytes, u32::to_le_bytes)
+        } else {
+            (u16::to_be_bytes, u32::to_be_bytes)
+        };
+        t.extend_from_slice(if little { b"II" } else { b"MM" });
+        t.extend_from_slice(&u16b(42));
+        t.extend_from_slice(&u32b(8)); // IFD0 right after header
+        t.extend_from_slice(&u16b(1)); // one entry
+        t.extend_from_slice(&u16b(0x0112)); // orientation tag
+        t.extend_from_slice(&u16b(3)); // SHORT
+        t.extend_from_slice(&u32b(1)); // count
+        t.extend_from_slice(&u16b(orientation));
+        t.extend_from_slice(&[0, 0]); // value-field padding
+        t.extend_from_slice(&u32b(0)); // next IFD
+        t
+    }
+
+    #[test]
+    fn exif_orientation_parses_both_endiannesses() {
+        for orientation in 1..=8u16 {
+            for little in [true, false] {
+                let tiff = tiff_orientation(orientation, little);
+                assert_eq!(
+                    exif_orientation(&tiff),
+                    Some(orientation as u8),
+                    "orientation {orientation} little={little}"
+                );
+                // JPEG APP1 prefix form parses the same.
+                let mut prefixed = b"Exif\0\0".to_vec();
+                prefixed.extend_from_slice(&tiff);
+                assert_eq!(exif_orientation(&prefixed), Some(orientation as u8));
+            }
+        }
+        // Out-of-range values and garbage are ignored, never errors.
+        assert_eq!(exif_orientation(&tiff_orientation(0, true)), None);
+        assert_eq!(exif_orientation(&tiff_orientation(9, false)), None);
+        assert_eq!(exif_orientation(b""), None);
+        assert_eq!(exif_orientation(b"Exif\0\0garbage!"), None);
+        assert_eq!(exif_orientation(b"II\x2A\0\xFF\xFF\xFF\xFF"), None);
+        // Every truncation of a valid TIFF: None or the value, no panic.
+        let tiff = tiff_orientation(6, true);
+        for n in 0..tiff.len() {
+            let _ = exif_orientation(&tiff[..n]);
+        }
+    }
+
+    #[test]
+    fn exif_orientation_transforms_all_eight() {
+        // 3x2: a b c / d e f as 0..=5. Expected outputs derived by
+        // hand from the EXIF orientation definitions.
+        let img = || GrayImage::new(3, 2, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+        let expected: [(usize, usize, [f32; 6]); 8] = [
+            (3, 2, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]), // 1 normal
+            (3, 2, [2.0, 1.0, 0.0, 5.0, 4.0, 3.0]), // 2 flip horizontal
+            (3, 2, [5.0, 4.0, 3.0, 2.0, 1.0, 0.0]), // 3 rotate 180
+            (3, 2, [3.0, 4.0, 5.0, 0.0, 1.0, 2.0]), // 4 flip vertical
+            (2, 3, [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]), // 5 transpose
+            (2, 3, [3.0, 0.0, 4.0, 1.0, 5.0, 2.0]), // 6 rotate 90 CW
+            (2, 3, [5.0, 2.0, 4.0, 1.0, 3.0, 0.0]), // 7 transverse
+            (2, 3, [2.0, 5.0, 1.0, 4.0, 0.0, 3.0]), // 8 rotate 90 CCW
+        ];
+        for (i, (w, h, pixels)) in expected.iter().enumerate() {
+            let out = apply_exif_orientation(img(), Some(i as u8 + 1));
+            assert_eq!((out.width, out.height), (*w, *h), "orientation {}", i + 1);
+            assert_eq!(out.pixels, pixels.to_vec(), "orientation {}", i + 1);
+        }
+        assert_eq!(apply_exif_orientation(img(), None), img());
+        assert_eq!(apply_exif_orientation(img(), Some(0)), img());
+        assert_eq!(apply_exif_orientation(img(), Some(9)), img());
     }
 
     #[test]

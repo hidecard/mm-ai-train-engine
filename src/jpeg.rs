@@ -1,13 +1,27 @@
-//! Baseline JPEG decoder (own, std-only) — images to grayscale for the CNN.
+//! JPEG decoder (own, std-only) — images to grayscale for the CNN.
 //!
 //! Supported: sequential Huffman JPEG (SOF0 baseline, SOF1 extended
-//! sequential), 8-bit samples, 1 component (grayscale) or 3 components
+//! sequential) and progressive Huffman JPEG (SOF2: spectral selection
+//! and successive approximation — DC first/refinement scans, AC
+//! first/refinement scans with EOBRUN, in any valid scan script),
+//! 8-bit samples, 1 component (grayscale) or 3 components
 //! (YCbCr, or RGB when the component ids are `R`/`G`/`B` or an Adobe
 //! APP14 segment says transform 0); chroma subsampling via per-component
 //! sampling factors (4:4:4, 4:2:2, 4:2:0, 4:1:1 and any other H/V in
 //! 1..=4), standard or custom (optimized) Huffman tables, 8- or 16-bit
-//! quantization tables, restart intervals (DRI/RSTn), and interleaved or
-//! single-component scans. APPn/COM segments are skipped.
+//! quantization tables, restart intervals (DRI/RSTn, in progressive
+//! scans too), and interleaved or single-component scans. Other
+//! APPn/COM segments are skipped.
+//!
+//! EXIF orientation (APP1 `Exif\0\0`, tag `0x0112`, either byte order)
+//! is applied, so phone photos decode upright (orientations 5-8 swap
+//! width/height); malformed EXIF is ignored. A progressive file whose
+//! later AC scans are missing still decodes from the coefficients
+//! received once every component has its DC scan (a DC-only
+//! progressive JPEG is valid, just blurry); a missing DC scan is an
+//! error. Progressive coefficients are buffered as `i32` per
+//! coefficient until the final IDCT, so a progressive decode uses
+//! roughly 4 bytes/pixel/component of coefficient memory.
 //!
 //! Conversion to grayscale: YCbCr -> RGB (JFIF coefficients, clamped),
 //! then BT.601 luma `0.299 R + 0.587 G + 0.114 B` (same as PPM/PNG),
@@ -18,16 +32,15 @@
 //! affected.
 //!
 //! Honest limits, all reported as clear errors instead of decoding
-//! wrong: progressive JPEG (SOF2), lossless (SOF3), arithmetic coding
+//! wrong: lossless (SOF3), arithmetic coding
 //! (SOF9-SOF11/SOF13-SOF15, DAC), 12-bit (or any non-8-bit) samples,
 //! 4-component CMYK/YCCK, height 0 (DNL), and hierarchical frames.
-//! EXIF orientation is ignored (pixels are returned as stored), as are
-//! embedded colour profiles. A scan that ends exactly at a complete MCU
-//! boundary without EOI is accepted. Corrupt or truncated input returns
-//! an error — this module never panics on bad input.
+//! Embedded colour profiles are ignored. A scan that ends exactly at a
+//! complete MCU boundary without EOI is accepted. Corrupt or truncated
+//! input returns an error — this module never panics on bad input.
 
 use crate::error::{Error, Result};
-use crate::image::GrayImage;
+use crate::image::{apply_exif_orientation, exif_orientation, GrayImage};
 
 /// Refuse absurd dimensions before allocating (same cap as PNG).
 const MAX_PIXELS: usize = 64 * 1024 * 1024;
@@ -54,7 +67,8 @@ pub fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8
 }
 
-/// Decode a baseline JPEG to grayscale, pixels normalized to `0.0..=1.0`.
+/// Decode a baseline or progressive JPEG to grayscale (EXIF
+/// orientation applied), pixels normalized to `0.0..=1.0`.
 pub fn decode_jpeg(bytes: &[u8]) -> Result<GrayImage> {
     if !is_jpeg(bytes) {
         return jpeg_err("missing SOI marker (not a JPEG file)");
@@ -66,6 +80,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<GrayImage> {
         frame: None,
         restart_interval: 0,
         adobe_transform: None,
+        orientation: None,
     };
     dec.run(bytes)
 }
@@ -285,8 +300,22 @@ struct Component {
     /// Decoded samples, row-major, `plane_w` wide (block-padded).
     plane: Vec<u8>,
     plane_w: usize,
+    /// Sequential frames: the component's full scan has been decoded.
     scanned: bool,
     dc_pred: i32,
+    /// Progressive frames: quantized coefficients per block, zigzag
+    /// order, on the interleaved block grid (`blocks_x` by
+    /// `blocks_y`). Single-component scans fill the top-left
+    /// `ceil(pw/8)` by `ceil(ph/8)` sub-grid; any extra dummy blocks
+    /// (only from interleaved DC scans) are never sampled.
+    coeffs: Vec<[i32; 64]>,
+    blocks_x: usize,
+    blocks_y: usize,
+    /// Progressive successive-approximation state: `-1` = initial scan
+    /// for this coefficient not seen yet, otherwise the `Ah` the next
+    /// refinement scan must carry (`0` = fully refined).
+    dc_next_ah: i16,
+    ac_next_ah: [i16; 64],
 }
 
 struct Frame {
@@ -294,6 +323,7 @@ struct Frame {
     height: usize,
     h_max: usize,
     v_max: usize,
+    progressive: bool,
     components: Vec<Component>,
 }
 
@@ -304,6 +334,7 @@ struct Decoder {
     frame: Option<Frame>,
     restart_interval: usize,
     adobe_transform: Option<u8>,
+    orientation: Option<u8>,
 }
 
 /// Read a length-prefixed segment body starting at `pos` (just past the
@@ -381,13 +412,20 @@ impl Decoder {
                 0xC0 | 0xC1 => {
                     let (body, next) = segment(bytes, pos, marker)?;
                     pos = next;
-                    self.parse_sof(body)?;
+                    self.parse_sof(body, false)?;
                 }
                 0xC2 => {
-                    return jpeg_err(
-                        "progressive JPEG (SOF2) is not supported; \
-                         re-save as baseline JPEG or convert to PNG",
-                    )
+                    let (body, next) = segment(bytes, pos, marker)?;
+                    pos = next;
+                    self.parse_sof(body, true)?;
+                }
+                0xE1 => {
+                    // APP1: EXIF (orientation) or XMP (ignored).
+                    let (body, next) = segment(bytes, pos, marker)?;
+                    pos = next;
+                    if self.orientation.is_none() && body.starts_with(b"Exif\0\0") {
+                        self.orientation = exif_orientation(body);
+                    }
                 }
                 0xC3 => return jpeg_err("lossless JPEG (SOF3) is not supported"),
                 0xC5..=0xC7 => return jpeg_err("hierarchical JPEG is not supported"),
@@ -481,7 +519,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn parse_sof(&mut self, body: &[u8]) -> Result<()> {
+    fn parse_sof(&mut self, body: &[u8], progressive: bool) -> Result<()> {
         if self.frame.is_some() {
             return jpeg_err("multiple SOF markers");
         }
@@ -545,17 +583,28 @@ impl Decoder {
                 plane_w: 0,
                 scanned: false,
                 dc_pred: 0,
+                coeffs: Vec::new(),
+                blocks_x: 0,
+                blocks_y: 0,
+                dc_next_ah: -1,
+                ac_next_ah: [-1; 64],
             });
         }
         for comp in &mut components {
             comp.pw = (width * comp.h).div_ceil(h_max);
             comp.ph = (height * comp.v).div_ceil(v_max);
+            if progressive {
+                comp.blocks_x = width.div_ceil(8 * h_max) * comp.h;
+                comp.blocks_y = height.div_ceil(8 * v_max) * comp.v;
+                comp.coeffs = vec![[0i32; 64]; comp.blocks_x * comp.blocks_y];
+            }
         }
         self.frame = Some(Frame {
             width,
             height,
             h_max,
             v_max,
+            progressive,
             components,
         });
         Ok(())
@@ -568,10 +617,14 @@ impl Decoder {
         entropy_start: usize,
         header: &[u8],
     ) -> Result<(usize, Option<u8>)> {
-        let frame = match self.frame.as_mut() {
-            Some(f) => f,
+        match self.frame.as_ref() {
+            Some(f) if f.progressive => {
+                return self.decode_scan_progressive(bytes, entropy_start, header);
+            }
+            Some(_) => {}
             None => return jpeg_err("SOS marker before SOF"),
-        };
+        }
+        let frame = self.frame.as_mut().unwrap();
         if header.is_empty() {
             return jpeg_err("truncated SOS segment");
         }
@@ -582,8 +635,8 @@ impl Decoder {
         let (ss, se, ahal) = (header[1 + 2 * ns], header[2 + 2 * ns], header[3 + 2 * ns]);
         if ss != 0 || se != 63 || ahal != 0 {
             return jpeg_err(
-                "spectral-selection / successive-approximation scan \
-                 (progressive JPEG) is not supported",
+                "progressive scan parameters (Ss/Se/Ah/Al) in a \
+                 sequential JPEG frame",
             );
         }
         // Resolve scan components: (frame index, dc table, ac table).
@@ -733,12 +786,434 @@ impl Decoder {
         Ok(block)
     }
 
+    // ------------------------------------------ progressive (SOF2) scans
+
+    /// Decode one progressive scan: DC first/refinement (interleaved
+    /// or single-component) or AC first/refinement (single-component,
+    /// spectral band `Ss..=Se`, successive approximation `Ah`/`Al`).
+    /// Coefficients accumulate in each component's `coeffs` grid; the
+    /// IDCT runs in `finish`. Follows ITU T.81 Annex F.
+    fn decode_scan_progressive(
+        &mut self,
+        bytes: &[u8],
+        entropy_start: usize,
+        header: &[u8],
+    ) -> Result<(usize, Option<u8>)> {
+        if header.is_empty() {
+            return jpeg_err("truncated SOS segment");
+        }
+        let ns = header[0] as usize;
+        let frame = self.frame.as_ref().unwrap();
+        if ns == 0 || ns > frame.components.len() || header.len() != 1 + 2 * ns + 3 {
+            return jpeg_err("bad SOS segment");
+        }
+        let (ss, se) = (header[1 + 2 * ns] as usize, header[2 + 2 * ns] as usize);
+        let (ah, al) = (header[3 + 2 * ns] >> 4, header[3 + 2 * ns] & 0x0F);
+        if ah > 13 || al > 13 {
+            return jpeg_err(format!(
+                "bad successive-approximation bits Ah={ah} Al={al} (max 13)"
+            ));
+        }
+        if ah > 0 && al != ah - 1 {
+            return jpeg_err(format!(
+                "bad successive-approximation bits Ah={ah} Al={al} (refinement needs Al = Ah-1)"
+            ));
+        }
+        if ss == 0 && se != 0 {
+            return jpeg_err("progressive DC scan must have Ss=Se=0");
+        }
+        if ss > 0 && (ns != 1 || se < ss || se > 63) {
+            return jpeg_err(format!(
+                "bad progressive AC scan (components {ns}, band Ss={ss} Se={se}; AC scans are single-component with 1<=Ss<=Se<=63)"
+            ));
+        }
+        // Resolve scan components: (frame index, dc table, ac table).
+        let mut scan: Vec<(usize, usize, usize)> = Vec::with_capacity(ns);
+        for s in 0..ns {
+            let id = header[1 + 2 * s];
+            let td = (header[2 + 2 * s] >> 4) as usize;
+            let ta = (header[2 + 2 * s] & 0x0F) as usize;
+            if td > 3 || ta > 3 {
+                return jpeg_err("Huffman table id out of range in SOS");
+            }
+            let idx = frame
+                .components
+                .iter()
+                .position(|c| c.id == id)
+                .ok_or_else(|| {
+                    Error::ShapeMismatch(format!("JPEG: SOS component id {id} not in frame"))
+                })?;
+            if scan.iter().any(|&(i, _, _)| i == idx) {
+                return jpeg_err(format!("component id {id} twice in one scan"));
+            }
+            // Only the table this scan type uses must be defined; the
+            // other nibble is padding in progressive scans.
+            if ss == 0 && self.dc_tables[td].is_none() {
+                return jpeg_err("SOS references an undefined DC Huffman table");
+            }
+            if ss > 0 && self.ac_tables[ta].is_none() {
+                return jpeg_err("SOS references an undefined AC Huffman table");
+            }
+            if self.quant[frame.components[idx].quant_id].is_none() {
+                return jpeg_err("component references an undefined quantization table");
+            }
+            scan.push((idx, td, ta));
+        }
+
+        // Successive-approximation state transitions: an initial scan
+        // (Ah=0) may cover each coefficient once; a refinement scan
+        // must continue exactly where the previous scan left off.
+        {
+            let frame = self.frame.as_mut().unwrap();
+            for &(idx, _, _) in &scan {
+                let comp = &mut frame.components[idx];
+                if ss == 0 {
+                    if ah == 0 {
+                        if comp.dc_next_ah != -1 {
+                            return jpeg_err("duplicate progressive DC initial scan");
+                        }
+                    } else if comp.dc_next_ah != ah as i16 {
+                        return jpeg_err(
+                            "progressive DC refinement scan out of order (no matching initial scan)",
+                        );
+                    }
+                    comp.dc_next_ah = al as i16;
+                    if ah == 0 {
+                        comp.dc_pred = 0;
+                    }
+                } else {
+                    for k in ss..=se {
+                        if ah == 0 {
+                            if comp.ac_next_ah[k] != -1 {
+                                return jpeg_err(
+                                    "duplicate progressive AC initial scan for a coefficient band",
+                                );
+                            }
+                        } else if comp.ac_next_ah[k] != ah as i16 {
+                            return jpeg_err(
+                                "progressive AC refinement scan out of order (no matching initial scan)",
+                            );
+                        }
+                        comp.ac_next_ah[k] = al as i16;
+                    }
+                }
+            }
+        }
+
+        // MCU geometry: interleaved (DC only) steps by the largest
+        // sampling factors; a single-component scan is block raster
+        // order over that component's own block grid.
+        let interleaved = ns > 1;
+        let frame = self.frame.as_ref().unwrap();
+        let (mcus_x, mcus_y) = if interleaved {
+            (
+                frame.width.div_ceil(8 * frame.h_max),
+                frame.height.div_ceil(8 * frame.v_max),
+            )
+        } else {
+            let c = &frame.components[scan[0].0];
+            (c.pw.div_ceil(8), c.ph.div_ceil(8))
+        };
+        let comp_hv: Vec<(usize, usize)> = frame.components.iter().map(|c| (c.h, c.v)).collect();
+
+        let mut reader = BitReader::new(bytes, entropy_start);
+        let mut eobrun: usize = 0;
+        let mut rst_expected = 0u8;
+        for mcu in 0..mcus_x * mcus_y {
+            if self.restart_interval > 0 && mcu > 0 && mcu % self.restart_interval == 0 {
+                reader.expect_restart(rst_expected)?;
+                rst_expected = (rst_expected + 1) % 8;
+                eobrun = 0;
+                let frame = self.frame.as_mut().unwrap();
+                for &(idx, _, _) in &scan {
+                    frame.components[idx].dc_pred = 0;
+                }
+            }
+            let (mx, my) = (mcu % mcus_x, mcu / mcus_x);
+            for &(idx, td, ta) in &scan {
+                let (bh, bv) = if interleaved { comp_hv[idx] } else { (1, 1) };
+                for by in 0..bv {
+                    for bx in 0..bh {
+                        let (block_x, block_y) = (mx * bh + bx, my * bv + by);
+                        self.decode_block_progressive(
+                            &mut reader,
+                            idx,
+                            block_x,
+                            block_y,
+                            td,
+                            ta,
+                            ss,
+                            se,
+                            ah,
+                            al,
+                            &mut eobrun,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok((reader.pos, reader.marker))
+    }
+
+    fn coeff_block(&mut self, comp_idx: usize, block_x: usize, block_y: usize) -> &mut [i32; 64] {
+        let comp = &mut self.frame.as_mut().unwrap().components[comp_idx];
+        let i = block_y * comp.blocks_x + block_x;
+        &mut comp.coeffs[i]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_progressive(
+        &mut self,
+        reader: &mut BitReader,
+        comp_idx: usize,
+        block_x: usize,
+        block_y: usize,
+        td: usize,
+        ta: usize,
+        ss: usize,
+        se: usize,
+        ah: u8,
+        al: u8,
+        eobrun: &mut usize,
+    ) -> Result<()> {
+        if ss == 0 {
+            // DC scan.
+            if ah == 0 {
+                let cat = reader.decode(self.dc_tables[td].as_ref().unwrap())? as u32;
+                if cat > 15 {
+                    return jpeg_err(format!("bad DC category {cat}"));
+                }
+                let diff = reader.receive_extend(cat)?;
+                let comp = &mut self.frame.as_mut().unwrap().components[comp_idx];
+                comp.dc_pred = comp.dc_pred.checked_add(diff).ok_or_else(|| {
+                    Error::ShapeMismatch("JPEG: DC coefficient out of range".into())
+                })?;
+                let value = comp.dc_pred.checked_mul(1i32 << al).ok_or_else(|| {
+                    Error::ShapeMismatch("JPEG: DC coefficient out of range".into())
+                })?;
+                let i = block_y * comp.blocks_x + block_x;
+                comp.coeffs[i][0] = value;
+            } else {
+                // DC refinement: one bit, set into the coefficient
+                // (bitwise OR is correct for negative values too:
+                // the initial scan stored the value shifted left).
+                let bit = reader.get_bits(1)?;
+                if bit == 1 {
+                    self.coeff_block(comp_idx, block_x, block_y)[0] |= 1i32 << al;
+                }
+            }
+            return Ok(());
+        }
+        if ah == 0 {
+            self.decode_ac_first(reader, comp_idx, block_x, block_y, ta, ss, se, al, eobrun)
+        } else {
+            self.decode_ac_refine(reader, comp_idx, block_x, block_y, ta, ss, se, al, eobrun)
+        }
+    }
+
+    /// AC initial scan for one block (T.81 F.10): like a sequential
+    /// AC decode restricted to the band `ss..=se`, with decoded
+    /// magnitudes shifted left by `Al`, except that EOB is run-length
+    /// coded across blocks (`eobrun` carries across blocks; restarts
+    /// reset it in the caller).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_ac_first(
+        &mut self,
+        reader: &mut BitReader,
+        comp_idx: usize,
+        block_x: usize,
+        block_y: usize,
+        ta: usize,
+        ss: usize,
+        se: usize,
+        al: u8,
+        eobrun: &mut usize,
+    ) -> Result<()> {
+        if *eobrun > 0 {
+            *eobrun -= 1;
+            return Ok(());
+        }
+        let mut k = ss;
+        while k <= se {
+            let rs = reader.decode(self.ac_tables[ta].as_ref().unwrap())?;
+            let (run, size) = ((rs >> 4) as usize, rs & 0x0F);
+            if size == 0 {
+                if run == 15 {
+                    k += 16; // ZRL
+                    if k > se + 1 {
+                        return jpeg_err("AC run past end of progressive band");
+                    }
+                    continue;
+                }
+                // EOB run: 2^run blocks, plus `run` appended bits;
+                // this block is the first of the run.
+                let mut run_len = 1usize << run;
+                if run > 0 {
+                    run_len += reader.get_bits(run as u32)? as usize;
+                }
+                *eobrun = run_len - 1;
+                break;
+            }
+            let value = reader.receive_extend(size as u32)?;
+            k += run;
+            if k > se {
+                return jpeg_err("AC run past end of progressive band");
+            }
+            self.coeff_block(comp_idx, block_x, block_y)[k] = value
+                .checked_mul(1i32 << al)
+                .ok_or_else(|| Error::ShapeMismatch("JPEG: AC coefficient out of range".into()))?;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    /// AC refinement scan for one block (T.81 F.12). Run lengths count
+    /// only still-zero coefficients; already-nonzero coefficients in
+    /// the band each consume a correction bit, emitted after the
+    /// RS/sign (or EOB/ZRL) code that terminates the run they were
+    /// skipped over. Newly nonzero coefficients become `+/- 2^Al`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_ac_refine(
+        &mut self,
+        reader: &mut BitReader,
+        comp_idx: usize,
+        block_x: usize,
+        block_y: usize,
+        ta: usize,
+        ss: usize,
+        se: usize,
+        al: u8,
+        eobrun: &mut usize,
+    ) -> Result<()> {
+        let p1 = 1i32 << al;
+        // Correction bit for one already-nonzero coefficient.
+        fn refine(coeff: &mut i32, bit: u32, p1: i32) {
+            if bit == 1 && *coeff & p1 == 0 {
+                *coeff += if *coeff > 0 { p1 } else { -p1 };
+            }
+        }
+        if *eobrun > 0 {
+            let block = self.coeff_block(comp_idx, block_x, block_y);
+            for coeff in &mut block[ss..=se] {
+                if *coeff != 0 {
+                    let bit = reader.get_bits(1)?;
+                    refine(coeff, bit, p1);
+                }
+            }
+            *eobrun -= 1;
+            return Ok(());
+        }
+        let mut k = ss;
+        while k <= se {
+            let rs = reader.decode(self.ac_tables[ta].as_ref().unwrap())?;
+            let (run, size) = ((rs >> 4) as usize, rs & 0x0F);
+            if size == 0 && run < 15 {
+                // EOB run; correction bits for the remaining nonzero
+                // coefficients of this block follow the EOB code.
+                let mut run_len = 1usize << run;
+                if run > 0 {
+                    run_len += reader.get_bits(run as u32)? as usize;
+                }
+                let block = self.coeff_block(comp_idx, block_x, block_y);
+                for coeff in &mut block[k..=se] {
+                    if *coeff != 0 {
+                        let bit = reader.get_bits(1)?;
+                        refine(coeff, bit, p1);
+                    }
+                }
+                *eobrun = run_len - 1;
+                break;
+            }
+            if size > 1 {
+                return jpeg_err(format!(
+                    "bad AC coefficient size {size} in progressive refinement scan (must be 0 or 1)"
+                ));
+            }
+            // ZRL (size 0, run 15): skip 16 zero coefficients.
+            // Otherwise: skip `run` zero coefficients, then place a
+            // newly nonzero coefficient at the next zero position.
+            // The sign bit comes right after the RS code, before the
+            // correction bits of skipped nonzero coefficients.
+            let new_value = if size == 1 {
+                if reader.get_bits(1)? == 1 {
+                    p1
+                } else {
+                    -p1
+                }
+            } else {
+                0
+            };
+            let mut zeros_left = if size == 0 { 16 } else { run };
+            let block = self.coeff_block(comp_idx, block_x, block_y);
+            loop {
+                if k > se {
+                    return jpeg_err("AC run past end of progressive band");
+                }
+                if block[k] != 0 {
+                    let bit = reader.get_bits(1)?;
+                    let coeff = &mut block[k];
+                    refine(coeff, bit, p1);
+                    k += 1;
+                    continue;
+                }
+                if zeros_left == 0 {
+                    // Placement position (new coefficient only; ZRL
+                    // breaks below as soon as its 16th zero is used).
+                    block[k] = new_value;
+                    k += 1;
+                    break;
+                }
+                zeros_left -= 1;
+                k += 1;
+                if size == 0 && zeros_left == 0 {
+                    break; // ZRL complete; later nonzero correction
+                           // bits belong to the next RS code.
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<GrayImage> {
-        let frame = match self.frame.take() {
+        let mut frame = match self.frame.take() {
             Some(f) => f,
             None => return jpeg_err("no SOF marker (no image frame)"),
         };
-        if frame.components.iter().any(|c| !c.scanned) {
+        if frame.progressive {
+            if frame.components.iter().any(|c| c.dc_next_ah < 0) {
+                return jpeg_err("truncated progressive JPEG: not all components have a DC scan");
+            }
+            // Dequantize + IDCT the accumulated coefficients into
+            // sample planes, then share the grayscale conversion.
+            let basis = idct_basis();
+            for comp in &mut frame.components {
+                let quant = match self.quant[comp.quant_id] {
+                    Some(q) => q,
+                    None => {
+                        return jpeg_err("component references an undefined quantization table")
+                    }
+                };
+                comp.plane_w = comp.blocks_x * 8;
+                comp.plane = vec![0u8; comp.plane_w * comp.blocks_y * 8];
+                for by in 0..comp.blocks_y {
+                    for bx in 0..comp.blocks_x {
+                        let coeffs = comp.coeffs[by * comp.blocks_x + bx];
+                        let mut block = [0f32; 64];
+                        for (k, &coeff) in coeffs.iter().enumerate() {
+                            block[ZIGZAG[k]] = coeff as f32 * quant[k] as f32;
+                        }
+                        idct_to_plane(
+                            &block,
+                            &basis,
+                            &mut comp.plane,
+                            comp.plane_w,
+                            bx * 8,
+                            by * 8,
+                        );
+                    }
+                }
+            }
+        } else if frame.components.iter().any(|c| !c.scanned) {
             return jpeg_err("truncated file: not all components were scanned");
         }
         let (w, h) = (frame.width, frame.height);
@@ -782,7 +1257,10 @@ impl Decoder {
                 }
             }
         }
-        GrayImage::new(w, h, pixels)
+        Ok(apply_exif_orientation(
+            GrayImage::new(w, h, pixels)?,
+            self.orientation,
+        ))
     }
 }
 

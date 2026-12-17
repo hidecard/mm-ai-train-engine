@@ -4,15 +4,17 @@
 //! - [`mmte_version`] and [`mmte_last_error`] return pointers owned by
 //!   this library. Do NOT free them. The `mmte_last_error` pointer is
 //!   valid until the next `mmte_*` call on the same thread.
-//! - [`mmte_predict_json`] returns a heap-allocated C string owned by
-//!   the caller; free it exactly once with [`mmte_free_string`].
+//! - [`mmte_predict_json`], [`mmte_chat_json`] and
+//!   [`mmte_model_info_json`] return heap-allocated C strings owned by
+//!   the caller; free each exactly once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
 //!   by the caller; free it exactly once with [`mmte_free_bytes`],
 //!   passing back the length it reported through `out_len`.
-//! - Input strings are borrowed for the duration of the call only.
+//! - Input strings and model byte buffers are borrowed for the
+//!   duration of the call only.
 //!
 //! Every function is null-safe and panic-safe (`catch_unwind`): bad
-//! input to [`mmte_predict_json`] yields a `{"error": "..."}` JSON
+//! input to the JSON functions yields a `{"error": "..."}` JSON
 //! string, bad input to [`mmte_export_gguf`] yields null, and both
 //! set [`mmte_last_error`] — never a crash across the FFI boundary.
 //! This is deliberate — the app treats the native library as an
@@ -23,9 +25,13 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::checkpoint::parse_model_json;
+use crate::checkpoint::{parse_model_json, AnyModelFile};
 use crate::formats::{object_field, parse_json_document, Json};
-use crate::gguf::{write_gguf_bytes, MetaValue};
+use crate::gguf::{
+    architecture, image_from_gguf, mlp_from_gguf, parse_gguf_bytes, text_from_gguf,
+    write_gguf_bytes, MetaValue,
+};
+use crate::serve::{ModelRuntime, CHAT_MAX_TOKENS, CHAT_TEMPERATURE, CHAT_TOP_K};
 
 static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -63,9 +69,9 @@ pub extern "C" fn mmte_last_error() -> *const c_char {
     })
 }
 
-/// Free a string returned by [`mmte_predict_json`]. Null is a no-op.
-/// Freeing any other pointer (or freeing twice) is undefined behaviour,
-/// as with C `free`.
+/// Free a string returned by [`mmte_predict_json`], [`mmte_chat_json`]
+/// or [`mmte_model_info_json`]. Null is a no-op. Freeing any other
+/// pointer (or freeing twice) is undefined behaviour, as with C `free`.
 #[no_mangle]
 pub extern "C" fn mmte_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -225,10 +231,227 @@ pub extern "C" fn mmte_predict_json(
         Ok(json) => json,
         Err(_) => error_json("mmte_predict_json: internal panic caught"),
     };
+    into_c_string(json)
+}
+
+/// Hand a JSON string to the caller (free with [`mmte_free_string`]).
+/// Null only if allocating the C string itself fails; the JSON text
+/// never contains an interior NUL because [`json_escape`] escapes it.
+fn into_c_string(json: String) -> *mut c_char {
     match CString::new(json) {
         Ok(c_string) => c_string.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// Largest GGUF model accepted over the FFI boundary. The app holds
+/// the picked file's bytes in memory and passes them on every call,
+/// so an implausible length is a caller bug, not a model to parse.
+const MAX_MODEL_BYTES: usize = 512 * 1024 * 1024;
+/// Largest chat question accepted (bytes of UTF-8). The tiny GPT's
+/// context window is far smaller; this only bounds tokenizer work.
+const MAX_QUESTION_BYTES: usize = 16 * 1024;
+/// Fixed generation seed (the CLI `chat` default), so the same model
+/// + question always gives the same answer in the app.
+const CHAT_SEED: u64 = 42;
+
+/// Borrow the caller's model byte buffer as a slice, with the
+/// null/empty/implausible-length checks every GGUF entry point needs.
+///
+/// # Safety
+/// A non-null `ptr` must point to `len` readable bytes that stay
+/// valid for the call duration (the documented FFI contract).
+unsafe fn borrow_model_bytes<'a>(
+    ptr: *const u8,
+    len: usize,
+    caller: &str,
+) -> Result<&'a [u8], String> {
+    if ptr.is_null() {
+        return Err(format!("{caller}: model_bytes is null"));
+    }
+    if len == 0 {
+        return Err(format!("{caller}: model_bytes is empty"));
+    }
+    if len > MAX_MODEL_BYTES {
+        return Err(format!(
+            "{caller}: model is {len} bytes, over the {MAX_MODEL_BYTES}-byte limit"
+        ));
+    }
+    // SAFETY: per this function's contract above.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Parse GGUF bytes into a validated model of whichever kind the
+/// `general.architecture` metadata names — the bytes twin of
+/// `checkpoint::load_any_model`, which works from a path. Returns
+/// the model plus its architecture string. Foreign GGUF files
+/// (llama.cpp etc.) are a clear error: this engine's architectures
+/// are custom (`mmte-mlp` / `mmte-gpt` / `mmte-cnn`).
+fn any_model_from_gguf_bytes(bytes: &[u8]) -> Result<(AnyModelFile, String), String> {
+    let file = parse_gguf_bytes(bytes).map_err(|e| e.to_string())?;
+    let arch = architecture(&file).map(|a| a.to_owned());
+    let model = match arch.as_deref() {
+        Some("mmte-mlp") => AnyModelFile::Mlp(mlp_from_gguf(&file).map_err(|e| e.to_string())?),
+        Some("mmte-gpt") => AnyModelFile::Text(text_from_gguf(&file).map_err(|e| e.to_string())?),
+        Some("mmte-cnn") => AnyModelFile::Image(image_from_gguf(&file).map_err(|e| e.to_string())?),
+        Some(other) => {
+            return Err(format!(
+                "gguf: architecture {other:?} is not an Mm AI Train Engine model \
+                 (expected mmte-mlp/mmte-gpt/mmte-cnn); other GGUF runners' models \
+                 cannot be loaded by this engine"
+            ))
+        }
+        None => return Err("gguf: missing general.architecture metadata".into()),
+    };
+    Ok((model, arch.expect("architecture checked above")))
+}
+
+fn model_info_inner(bytes: &[u8]) -> Result<String, String> {
+    let (model, arch) = any_model_from_gguf_bytes(bytes)?;
+    // Building the runtime validates the model end to end (tokenizer
+    // + GPT for text, MLP shapes for tabular), so a model that
+    // reports info here is one chat/predict can actually run.
+    let runtime = ModelRuntime::new(model).map_err(|e| e.to_string())?;
+    let is_text = runtime.kind() == "text";
+    // Reuse the web server's /api/info body (kind, name, task, config
+    // fields) and add the two fields the app needs to decide whether
+    // this file can chat: architecture + is_text.
+    let info = runtime.info_json();
+    let body = info.strip_suffix('}').unwrap_or(&info);
+    Ok(format!(
+        "{body},\"architecture\":{},\"is_text\":{is_text}}}",
+        json_escape(&arch)
+    ))
+}
+
+/// Describe a GGUF model held in memory, so the app can validate a
+/// picked file before entering chat mode.
+///
+/// - `model_bytes` / `model_len`: the whole `.gguf` file's bytes,
+///   borrowed for the call duration.
+///
+/// Returns a caller-owned JSON string (free with
+/// [`mmte_free_string`]): `{"kind": "text"|"mlp"|"image", "name":
+/// "...", "architecture": "mmte-gpt"|..., "is_text": bool, ...}`
+/// (plus the same config fields the web server's `/api/info`
+/// reports), or `{"error": "..."}` on any bad input — not GGUF,
+/// truncated, a foreign architecture, or tensors that do not match
+/// the metadata. Never returns null for bad input; null only if
+/// allocating the result string itself fails.
+#[no_mangle]
+pub extern "C" fn mmte_model_info_json(model_bytes: *const u8, model_len: usize) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: non-null pointers are the caller's responsibility
+        // to make valid for model_len bytes (documented contract).
+        let bytes =
+            match unsafe { borrow_model_bytes(model_bytes, model_len, "mmte_model_info_json") } {
+                Ok(bytes) => bytes,
+                Err(message) => return error_json(&message),
+            };
+        match model_info_inner(bytes) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => error_json("mmte_model_info_json: internal panic caught"),
+    };
+    into_c_string(json)
+}
+
+fn chat_inner(bytes: &[u8], question: &str) -> Result<String, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("question must be a non-empty string".into());
+    }
+    if question.len() > MAX_QUESTION_BYTES {
+        return Err(format!(
+            "question is {} bytes, over the {MAX_QUESTION_BYTES}-byte limit",
+            question.len()
+        ));
+    }
+    let (model, _arch) = any_model_from_gguf_bytes(bytes)?;
+    let runtime = ModelRuntime::new(model).map_err(|e| e.to_string())?;
+    if runtime.kind() != "text" {
+        return Err(format!(
+            "this GGUF is a {} model, not a text (mmte-gpt) model; \
+             pick a text model GGUF for chat",
+            runtime.kind()
+        ));
+    }
+    // Same Q&A prompt + generation defaults as the CLI `chat`
+    // command and the web server (serve::ModelRuntime::chat). The
+    // model is re-parsed from bytes on every call — the FFI surface
+    // stays stateless and the app owns the bytes; fine for the tiny
+    // models this engine trains, and the honest limit to know.
+    let answer = runtime
+        .chat(
+            question,
+            CHAT_MAX_TOKENS,
+            CHAT_TEMPERATURE,
+            CHAT_TOP_K,
+            CHAT_SEED,
+        )
+        .map_err(|(_status, message)| message)?;
+    Ok(format!("{{\"answer\": {}}}", json_escape(&answer)))
+}
+
+/// Answer one question with a text (tiny GPT) GGUF model held in
+/// memory — the app Bot page's text Q&A.
+///
+/// - `model_bytes` / `model_len`: the whole `.gguf` file's bytes
+///   (`general.architecture = "mmte-gpt"`, as `mm-ai-train
+///   train-text` / `export --out model.gguf` writes), borrowed for
+///   the call duration.
+/// - `question`: NUL-terminated UTF-8 question, borrowed likewise.
+///
+/// Returns a caller-owned JSON string (free with
+/// [`mmte_free_string`]): `{"answer": "..."}` (the answer may be
+/// empty if the model generates nothing — the caller shows its own
+/// "no reply" message), or `{"error": "..."}` on any bad input:
+/// null/empty/oversized buffers, non-UTF-8 or empty question, not
+/// GGUF, or a non-text (MLP/CNN/foreign) model. Generation uses the
+/// CLI `chat` defaults (80 tokens, temperature 0.7, top-k 40, seed
+/// 42), so answers are deterministic per model + question. Never
+/// returns null for bad input; null only if allocating the result
+/// string itself fails.
+#[no_mangle]
+pub extern "C" fn mmte_chat_json(
+    model_bytes: *const u8,
+    model_len: usize,
+    question: *const c_char,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if question.is_null() {
+            return error_json("mmte_chat_json: question is null");
+        }
+        // SAFETY: as in mmte_predict_json, non-null pointers must be
+        // valid for the call duration (documented contract).
+        let bytes = match unsafe { borrow_model_bytes(model_bytes, model_len, "mmte_chat_json") } {
+            Ok(bytes) => bytes,
+            Err(message) => return error_json(&message),
+        };
+        let question_text = match unsafe { CStr::from_ptr(question) }.to_str() {
+            Ok(text) => text,
+            Err(_) => return error_json("mmte_chat_json: question is not valid UTF-8"),
+        };
+        match chat_inner(bytes, question_text) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => error_json("mmte_chat_json: internal panic caught"),
+    };
+    into_c_string(json)
 }
 
 fn export_gguf_inner(model_json: &str) -> Result<Vec<u8>, String> {
@@ -597,5 +820,202 @@ mod tests {
         assert!(last_error().contains("UTF-8"), "{}", last_error());
         // Freeing null is a no-op.
         mmte_free_bytes(std::ptr::null_mut(), 0);
+    }
+
+    /// A tiny text model really trained on Q&A documents and exported
+    /// as GGUF bytes (the file `train-text --out qa.gguf` writes),
+    /// trained once per test process and shared by the chat tests.
+    fn tiny_text_gguf() -> &'static [u8] {
+        use std::sync::OnceLock;
+        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        BYTES.get_or_init(|| {
+            use crate::checkpoint::TextModelFile;
+            use crate::formats::format_qa;
+            use crate::gpt::{Gpt, GptConfig};
+            use crate::rng::Rng;
+            use crate::tokenizer::{Tokenizer, EOS_ID};
+
+            let docs = vec![
+                format_qa("What is the capital of Myanmar?", "Naypyidaw."),
+                format_qa("What is the biggest city?", "Yangon."),
+                format_qa("မင်္ဂလာပါ", "မင်္ဂလာပါ။ နေကောင်းပါသလား?"),
+                format_qa("Hello", "Hello! How are you?"),
+            ];
+            let corpus = docs.join("\n").repeat(3);
+            let tok = Tokenizer::train(&corpus, 384).unwrap();
+            let sequences: Vec<Vec<usize>> = docs
+                .iter()
+                .cycle()
+                .take(8)
+                .map(|doc| {
+                    let mut seq = tok.encode(doc);
+                    seq.push(EOS_ID);
+                    seq
+                })
+                .collect();
+            let config = GptConfig {
+                vocab_size: tok.vocab_size(),
+                context: 40,
+                d_model: 32,
+                n_layer: 2,
+                n_head: 4,
+            };
+            let mut model = Gpt::new(config, &mut Rng::new(42)).unwrap();
+            let final_loss = model
+                .train_on_sequences(&sequences, 60, 0.005, 42, |_, _| {})
+                .unwrap();
+            let file = TextModelFile {
+                config,
+                merges: tok.merges().to_vec(),
+                final_loss,
+                train_tokens: sequences.iter().map(|s| s.len()).sum(),
+                params: model.params().to_vec(),
+            };
+            let path = std::env::temp_dir().join(format!(
+                "mm-ai-train-engine-ffi-test-{}-qa.gguf",
+                std::process::id()
+            ));
+            crate::gguf::save_text_gguf(&path, &file).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(&bytes[0..4], b"GGUF");
+            bytes
+        })
+    }
+
+    fn call_chat(bytes: &[u8], question: &str) -> String {
+        let question_c = CString::new(question).unwrap();
+        let ptr = mmte_chat_json(bytes.as_ptr(), bytes.len(), question_c.as_ptr());
+        assert!(!ptr.is_null());
+        // SAFETY: ptr is a fresh mmte_chat_json result.
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        mmte_free_string(ptr);
+        text
+    }
+
+    fn call_info(bytes: &[u8]) -> String {
+        let ptr = mmte_model_info_json(bytes.as_ptr(), bytes.len());
+        assert!(!ptr.is_null());
+        // SAFETY: ptr is a fresh mmte_model_info_json result.
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        mmte_free_string(ptr);
+        text
+    }
+
+    fn json_str_field(json: &str, field: &str) -> Option<String> {
+        let value = parse_json_document(json).unwrap();
+        match &value {
+            Json::Obj(entries) => match object_field(entries, field) {
+                Some(Json::Str(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn chat_answers_from_trained_text_gguf() {
+        let bytes = tiny_text_gguf();
+        let json = call_chat(bytes, "What is the capital of Myanmar?");
+        let answer = json_str_field(&json, "answer")
+            .unwrap_or_else(|| panic!("expected answer field: {json}"));
+        assert!(answer.contains("Naypyidaw"), "answer: {answer:?}");
+        assert_eq!(last_error(), "", "success clears the last error");
+        // Deterministic: same model + question, same answer.
+        assert_eq!(call_chat(bytes, "What is the capital of Myanmar?"), json);
+        // Myanmar question round-trips through the C string + JSON.
+        let json = call_chat(bytes, "မင်္ဂလာပါ");
+        assert!(json_str_field(&json, "answer").is_some(), "{json}");
+    }
+
+    #[test]
+    fn model_info_reports_kind_name_and_is_text() {
+        let json = call_info(tiny_text_gguf());
+        assert_eq!(
+            json_str_field(&json, "kind").as_deref(),
+            Some("text"),
+            "{json}"
+        );
+        assert_eq!(
+            json_str_field(&json, "architecture").as_deref(),
+            Some("mmte-gpt"),
+            "{json}"
+        );
+        assert!(json_str_field(&json, "name").is_some(), "{json}");
+        assert!(json.contains("\"is_text\":true"), "{json}");
+        assert_eq!(last_error(), "", "success clears the last error");
+
+        // An MLP GGUF (exported through this same FFI) reports mlp.
+        let mlp_bytes = export_gguf(MODEL);
+        let json = call_info(&mlp_bytes);
+        assert_eq!(
+            json_str_field(&json, "kind").as_deref(),
+            Some("mlp"),
+            "{json}"
+        );
+        assert_eq!(
+            json_str_field(&json, "architecture").as_deref(),
+            Some("mmte-mlp"),
+            "{json}"
+        );
+        assert!(json.contains("\"is_text\":false"), "{json}");
+    }
+
+    #[test]
+    fn chat_and_info_bad_input_returns_error_json_not_crash() {
+        let text_bytes = tiny_text_gguf();
+        let mlp_bytes = export_gguf(MODEL);
+        // Chat with a non-text model: clear kind error, no answer.
+        let json = call_chat(&mlp_bytes, "Hello?");
+        let error = json_str_field(&json, "error").unwrap_or_else(|| panic!("{json}"));
+        assert!(error.contains("mlp") && error.contains("text"), "{error}");
+        assert!(!last_error().is_empty());
+        // Empty / whitespace question.
+        for question in ["", "   "] {
+            let json = call_chat(text_bytes, question);
+            assert!(json.contains("\"error\""), "{json}");
+        }
+        // Garbage and truncated GGUF, for both entry points.
+        for bytes in [&b"not a gguf file"[..], &text_bytes[..64]] {
+            assert!(call_chat(bytes, "Hello?").contains("\"error\""));
+            assert!(call_info(bytes).contains("\"error\""));
+            assert!(!last_error().is_empty());
+        }
+        // A foreign-architecture GGUF is rejected, not misloaded.
+        let foreign = write_gguf_bytes(
+            &[(
+                "general.architecture".into(),
+                MetaValue::Str("llama".into()),
+            )],
+            &[],
+        )
+        .unwrap();
+        let json = call_info(&foreign);
+        let error = json_str_field(&json, "error").unwrap_or_else(|| panic!("{json}"));
+        assert!(error.contains("llama"), "{error}");
+        assert!(call_chat(&foreign, "Hello?").contains("\"error\""));
+
+        // Null / empty buffers and null question are safe.
+        let question_c = CString::new("Hello?").unwrap();
+        for ptr in [
+            mmte_chat_json(std::ptr::null(), 0, question_c.as_ptr()),
+            mmte_chat_json(text_bytes.as_ptr(), 0, question_c.as_ptr()),
+            mmte_chat_json(text_bytes.as_ptr(), text_bytes.len(), std::ptr::null()),
+            mmte_model_info_json(std::ptr::null(), 0),
+            mmte_model_info_json(text_bytes.as_ptr(), 0),
+        ] {
+            assert!(!ptr.is_null());
+            // SAFETY: ptr is a fresh FFI result.
+            let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            assert!(text.contains("\"error\""), "{text}");
+            mmte_free_string(ptr);
+        }
+        // Invalid UTF-8 question.
+        let bad_utf8: [c_char; 2] = [-1, 0];
+        let ptr = mmte_chat_json(text_bytes.as_ptr(), text_bytes.len(), bad_utf8.as_ptr());
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        assert!(text.contains("UTF-8"), "{text}");
+        mmte_free_string(ptr);
     }
 }

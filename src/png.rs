@@ -14,12 +14,16 @@
 //! on a white page. `tRNS` transparency (palette alpha, or one
 //! transparent gray/RGB sample) is treated the same way.
 //!
+//! EXIF orientation in an `eXIf` chunk (tag `0x0112`) is applied, so
+//! the image is returned upright (see [`crate::image`]); malformed
+//! EXIF is ignored.
+//!
 //! Honest limits: no gamma/color-profile correction (gAMA/iCCP are
 //! ignored — values are used as stored), no APNG animation (first
-//! frame = the IDAT image), JPEG is not supported at all.
+//! frame = the IDAT image).
 
 use crate::error::{Error, Result};
-use crate::image::GrayImage;
+use crate::image::{apply_exif_orientation, exif_orientation, GrayImage};
 use crate::inflate::unzlib;
 
 const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -105,6 +109,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<GrayImage> {
     let mut trns_alpha: Vec<u8> = Vec::new();
     let mut trns_sample: Option<Vec<u16>> = None;
     let mut idat: Vec<u8> = Vec::new();
+    let mut orientation: Option<u8> = None;
     let mut seen_iend = false;
 
     while pos < bytes.len() {
@@ -223,6 +228,13 @@ pub fn parse_png(bytes: &[u8]) -> Result<GrayImage> {
                     _ => {} // tRNS is meaningless with an alpha channel; ignore.
                 }
             }
+            b"eXIf" => {
+                // Bare TIFF payload (no `Exif\0\0` prefix); first
+                // valid orientation wins, malformed EXIF is ignored.
+                if orientation.is_none() {
+                    orientation = exif_orientation(data);
+                }
+            }
             b"IDAT" => idat.extend_from_slice(data),
             b"IEND" => {
                 seen_iend = true;
@@ -245,7 +257,8 @@ pub fn parse_png(bytes: &[u8]) -> Result<GrayImage> {
     let raw = unzlib(&idat)
         .map_err(|e| Error::ShapeMismatch(format!("PNG: IDAT decompress failed: {e}")))?;
 
-    decode_pixels(&header, &palette, &trns_alpha, trns_sample.as_deref(), &raw)
+    let image = decode_pixels(&header, &palette, &trns_alpha, trns_sample.as_deref(), &raw)?;
+    Ok(apply_exif_orientation(image, orientation))
 }
 
 /// Adam7 pass origins and steps: (x0, y0, dx, dy).

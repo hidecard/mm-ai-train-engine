@@ -786,6 +786,78 @@ pub fn text_documents_from_jsonl_str(text: &str) -> Result<Vec<String>> {
     Ok(documents)
 }
 
+/// One text training document, keeping the Q&A boundary so callers can
+/// mask the prompt out of the training loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextDocument {
+    Text(String),
+    Qa { question: String, answer: String },
+}
+
+impl TextDocument {
+    /// The full training text (Q&A formatted with [`format_qa`]).
+    pub fn text(&self) -> String {
+        match self {
+            TextDocument::Text(text) => text.clone(),
+            TextDocument::Qa { question, answer } => format_qa(question, answer),
+        }
+    }
+}
+
+/// Like [`text_documents_from_jsonl_str`] but keeps Q&A records split.
+pub fn text_records_from_jsonl_str(text: &str) -> Result<Vec<TextDocument>> {
+    let mut documents = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value = parse_json_line(line, line_no)?;
+        let obj = match &value {
+            Json::Obj(e) => e,
+            _ => {
+                return fmt_err(format!(
+                    "jsonl line {line_no}: each line must be a JSON object"
+                ))
+            }
+        };
+        let get_str = |name: &str| -> Result<Option<String>> {
+            match object_field(obj, name) {
+                Some(Json::Str(s)) => Ok(Some(s.clone())),
+                Some(_) => fmt_err(format!("jsonl line {line_no}: {name:?} must be a string")),
+                None => Ok(None),
+            }
+        };
+        if let Some(text) = get_str("text")? {
+            if text.trim().is_empty() {
+                return fmt_err(format!("jsonl line {line_no}: \"text\" is empty"));
+            }
+            documents.push(TextDocument::Text(text));
+        } else if object_field(obj, "question").is_some() || object_field(obj, "answer").is_some() {
+            let question = get_str("question")?.ok_or_else(|| {
+                Error::ShapeMismatch(format!(
+                    "jsonl line {line_no}: Q&A record needs \"question\""
+                ))
+            })?;
+            let answer = get_str("answer")?.ok_or_else(|| {
+                Error::ShapeMismatch(format!("jsonl line {line_no}: Q&A record needs \"answer\""))
+            })?;
+            if question.trim().is_empty() || answer.trim().is_empty() {
+                return fmt_err(format!(
+                    "jsonl line {line_no}: \"question\" and \"answer\" must be non-empty"
+                ));
+            }
+            documents.push(TextDocument::Qa { question, answer });
+        } else {
+            return fmt_err(format!("jsonl line {line_no}: text record needs {{\"text\": ..}} or {{\"question\": .., \"answer\": ..}}"));
+        }
+    }
+    if documents.is_empty() {
+        return fmt_err("jsonl: no text documents found");
+    }
+    Ok(documents)
+}
+
 /// Text training documents from a JSONL file.
 /// See [`text_documents_from_jsonl_str`].
 pub fn text_documents_from_jsonl(path: impl AsRef<Path>) -> Result<Vec<String>> {

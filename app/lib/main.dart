@@ -2,7 +2,11 @@
 ///
 /// Train really trains on-device (pure Dart MLP + Adam, see trainer.dart).
 /// Bot chats with the active model: bundled sample, imported JSON, or the
-/// model just trained on the Train page. Exported JSON is the same format
+/// model just trained on the Train page (MLP feature Q&A, pure Dart with
+/// optional Rust prediction). It can also pick a GGUF text model and do
+/// free-text Q&A through the Rust engine (`mmte_chat_json`) when the
+/// native library is present; without it, that button explains and the
+/// MLP bot keeps working unchanged. Exported JSON is the same format
 /// the Rust CLI (`mm-ai-train`) loads.
 library;
 
@@ -72,17 +76,24 @@ class MmApp extends StatelessWidget {
   const MmApp({
     super.key,
     this.pickTextFile = pickTextFileWithFilePicker,
+    this.pickBytesFile = pickBytesFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
     this.exportGguf = exportGgufWithRustEngine,
+    this.chatEngine,
   });
 
   /// Injectable so widget tests can fake picking/saving (no platform
-  /// channel) and GGUF export (no native library).
+  /// channel), GGUF export and text chat (no native library).
+  /// [chatEngine] null means: use the Rust engine when its native
+  /// library loaded with chat support, else text Q&A is unavailable
+  /// (the Bot page says so and the MLP bot keeps working).
   final TextFilePicker pickTextFile;
+  final BytesFilePicker pickBytesFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
   final GgufExporter exportGguf;
+  final ChatEngine? chatEngine;
 
   @override
   Widget build(BuildContext context) {
@@ -100,9 +111,11 @@ class MmApp extends StatelessWidget {
       themeMode: ThemeMode.system,
       home: HomePage(
         pickTextFile: pickTextFile,
+        pickBytesFile: pickBytesFile,
         saveTextFile: saveTextFile,
         saveBytesFile: saveBytesFile,
         exportGguf: exportGguf,
+        chatEngine: chatEngine,
       ),
     );
   }
@@ -112,15 +125,19 @@ class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
     this.pickTextFile = pickTextFileWithFilePicker,
+    this.pickBytesFile = pickBytesFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
     this.exportGguf = exportGgufWithRustEngine,
+    this.chatEngine,
   });
 
   final TextFilePicker pickTextFile;
+  final BytesFilePicker pickBytesFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
   final GgufExporter exportGguf;
+  final ChatEngine? chatEngine;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -174,6 +191,8 @@ class _HomePageState extends State<HomePage> {
         modelName: _activeModelName,
         loadError: _loadError,
         pickTextFile: widget.pickTextFile,
+        pickBytesFile: widget.pickBytesFile,
+        chatEngine: widget.chatEngine,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -751,20 +770,29 @@ class BotPage extends StatefulWidget {
     required this.loadError,
     required this.onImportModel,
     this.pickTextFile = pickTextFileWithFilePicker,
+    this.pickBytesFile = pickBytesFileWithFilePicker,
     this.rustEngine,
     this.tryLoadRustEngine = true,
+    this.chatEngine,
   });
   final MmModel? model;
   final String modelName;
   final String? loadError;
   final void Function(MmModel model, String name) onImportModel;
   final TextFilePicker pickTextFile;
+  final BytesFilePicker pickBytesFile;
 
   /// Injectable for tests; when null and [tryLoadRustEngine] is true,
   /// the native Rust library is loaded if present. Absent/failing
   /// library = pure-Dart engine, exactly as before.
   final RustEngine? rustEngine;
   final bool tryLoadRustEngine;
+
+  /// Injectable text Q&A engine for tests. When null, the Rust
+  /// engine above is used if it loaded with chat support; otherwise
+  /// text Q&A is unavailable and picking a GGUF text model shows a
+  /// clear message while the MLP bot keeps working.
+  final ChatEngine? chatEngine;
 
   @override
   State<BotPage> createState() => _BotPageState();
@@ -780,6 +808,16 @@ class _BotPageState extends State<BotPage> {
   RustEngine? _rustEngine;
   bool _rustLoadTried = false;
 
+  // Text Q&A mode: the picked GGUF file's bytes are kept here and
+  // passed to the chat engine on every question (stateless FFI).
+  // Null bytes = MLP feature bot mode, exactly as before.
+  Uint8List? _textModelBytes;
+  String? _textModelFileName;
+  RustModelInfo? _textModelInfo;
+  bool _chatBusy = false;
+
+  bool get _chatMode => _textModelBytes != null;
+
   RustEngine? get _engine {
     if (widget.rustEngine != null) return widget.rustEngine;
     if (!widget.tryLoadRustEngine) return null;
@@ -788,6 +826,16 @@ class _BotPageState extends State<BotPage> {
       _rustEngine = RustEngine.tryLoad();
     }
     return _rustEngine;
+  }
+
+  /// Engine that can answer text questions, or null when text Q&A
+  /// is unavailable in this install (no native library, or a build
+  /// predating `mmte_chat_json`).
+  ChatEngine? get _chatEngine {
+    final injected = widget.chatEngine;
+    if (injected != null) return injected.canChat ? injected : null;
+    final engine = _engine;
+    return (engine != null && engine.canChat) ? engine : null;
   }
 
   @override
@@ -799,6 +847,13 @@ class _BotPageState extends State<BotPage> {
   @override
   void didUpdateWidget(BotPage old) {
     super.didUpdateWidget(old);
+    if (_chatMode) {
+      // A new MLP model arrived behind text chat mode (e.g. trained
+      // on the Train page): keep the chat untouched; leaving chat
+      // mode re-greets with the new model.
+      if (!identical(widget.model, _greetedModel)) _greetedModel = null;
+      return;
+    }
     if (!identical(widget.model, _greetedModel)) {
       _messages.clear();
       _answers.clear();
@@ -840,9 +895,14 @@ class _BotPageState extends State<BotPage> {
   }
 
   void _send() {
-    final model = widget.model;
     final text = _inputController.text.trim();
-    if (model == null || text.isEmpty) return;
+    if (text.isEmpty || _chatBusy) return;
+    if (_chatMode) {
+      _sendChat(text);
+      return;
+    }
+    final model = widget.model;
+    if (model == null) return;
     _inputController.clear();
     setState(() {
       _messages.add(_Message(text, fromBot: false));
@@ -921,7 +981,202 @@ class _BotPageState extends State<BotPage> {
     }
   }
 
+  /// One text Q&A round: user bubble, "thinking" bubble while the
+  /// (synchronous) native generation runs, then the answer bubble —
+  /// or a clear MY+EN error / no-reply bubble. Never throws.
+  Future<void> _sendChat(String question) async {
+    final engine = _chatEngine;
+    final bytes = _textModelBytes;
+    if (engine == null || bytes == null) return;
+    _inputController.clear();
+    final thinking = _Message('စဉ်းစားနေပါတယ်… Thinking…', fromBot: true);
+    setState(() {
+      _chatBusy = true;
+      _messages.add(_Message(question, fromBot: false));
+      _messages.add(thinking);
+    });
+    _scrollToBottom();
+    // Let the thinking bubble paint before the synchronous native
+    // call blocks this isolate for generation.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    RustChatResult result;
+    try {
+      result = engine.chat(bytes, question);
+    } catch (e) {
+      result = RustChatResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _chatBusy = false;
+      _messages.remove(thinking);
+      if (result.error != null) {
+        _messages.add(
+          _Message(
+            'အဖြေ မရပါ။ Could not get an answer: ${result.error}',
+            fromBot: true,
+          ),
+        );
+      } else if (result.answer == null || result.answer!.trim().isEmpty) {
+        _messages.add(
+          _Message(
+            'အဖြေ မထွက်ပါ — နောက်တစ်ခါ မေးကြည့်ပါ။ '
+            'No reply generated — please ask again.',
+            fromBot: true,
+          ),
+        );
+      } else {
+        _messages.add(_Message(result.answer!.trim(), fromBot: true));
+      }
+    });
+    _scrollToBottom();
+  }
+
+  /// "Pick GGUF text model": with a chat-capable engine, pick the
+  /// file, validate it really is a text model, and enter chat mode.
+  /// Without one, explain (MY+EN) and leave the MLP bot untouched.
+  Future<void> _pickGgufTextModel() async {
+    final engine = _chatEngine;
+    if (engine == null) {
+      // No native library (or a build predating mmte_chat_json):
+      // text Q&A cannot run — there is no Dart GPT fallback — so
+      // say so plainly instead of opening a picker that leads
+      // nowhere. The MLP bot below keeps working exactly as before.
+      setState(() {
+        _messages.add(
+          _Message(
+            'Text မေးဖြေ (GGUF) အတွက် Rust engine build လိုပါတယ်။ '
+            'ဒီ install မှာ Rust engine မပါသေးလို့ text model chat မရသေးပါ — '
+            'အောက်က MLP bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+            'Text Q&A with a GGUF model needs the Rust engine build, '
+            'which is not in this install yet. '
+            'The MLP bot below still works.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(extensions: const ['gguf']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick GGUF file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    if (!isGgufBytes(file.bytes)) {
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က GGUF file မဟုတ်ပါ။ '
+            '"${file.name}" is not a GGUF file — pick a .gguf text model '
+            'exported by mm-ai-train (train-text / export).',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(file.bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (!mounted) return;
+    if (info == null) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(file.bytes);
+      } catch (_) {
+        detail = null;
+      }
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" ကို ဖွင့်မရပါ။ Could not load "${file.name}"'
+            '${detail != null ? ': $detail' : ''}',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    if (!info.isText) {
+      final rejected = info;
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က ${rejected.kind} model ဖြစ်လို့ text chat မရပါ။ '
+            'Text (mmte-gpt) GGUF ကို ရွေးပါ။\n'
+            '"${file.name}" is ${rejected.kind == 'mlp' ? 'an MLP' : 'an ${rejected.kind}'} '
+            'model (${rejected.architecture}), not a text model — '
+            'pick a text (mmte-gpt) GGUF for chat.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final textInfo = info;
+    setState(() {
+      _textModelBytes = file.bytes;
+      _textModelFileName = file.name;
+      _textModelInfo = textInfo;
+      _messages.clear();
+      _answers.clear();
+      _messages.add(
+        _Message(
+          'မင်္ဂလာပါ! Hello, I am the ${file.name} text bot '
+          '(${textInfo.name}).\n'
+          'မေးခွန်း မေးပါ။ Ask me a question.',
+          fromBot: true,
+        ),
+      );
+    });
+    _scrollToBottom();
+  }
+
+  /// Leave text chat mode and return to the MLP feature bot,
+  /// re-greeting with the current MLP model.
+  void _exitChatMode() {
+    setState(() {
+      _textModelBytes = null;
+      _textModelFileName = null;
+      _textModelInfo = null;
+      _chatBusy = false;
+      _messages.clear();
+      _answers.clear();
+      _greetedModel = null;
+      _maybeGreet();
+    });
+    _scrollToBottom();
+  }
+
   void _restart() {
+    if (_chatMode) {
+      final name = _textModelFileName ?? 'text model';
+      setState(() {
+        _messages.clear();
+        _messages.add(
+          _Message(
+            'မင်္ဂလာပါ! Hello, I am the $name text bot.\n'
+            'မေးခွန်း မေးပါ။ Ask me a question.',
+            fromBot: true,
+          ),
+        );
+      });
+      return;
+    }
     setState(() {
       _messages.clear();
       _answers.clear();
@@ -961,6 +1216,7 @@ class _BotPageState extends State<BotPage> {
     try {
       final model = MmModel.fromJsonString(result);
       setState(() => _pickedModelFileName = null);
+      if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
       widget.onImportModel(model, 'Imported model');
     } catch (e) {
       if (mounted) {
@@ -986,6 +1242,7 @@ class _BotPageState extends State<BotPage> {
     try {
       final model = MmModel.fromJsonString(file.text);
       setState(() => _pickedModelFileName = file.name);
+      if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
       widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
@@ -998,58 +1255,145 @@ class _BotPageState extends State<BotPage> {
   @override
   Widget build(BuildContext context) {
     final model = widget.model;
+    final chatEngine = _chatEngine;
+    // Engine chip names what will actually answer: the chat engine
+    // in text mode, else the Rust predictor when loaded, else Dart.
+    final engineLabel = (_chatMode && chatEngine != null)
+        ? '${chatEngine.label} · text chat'
+        : _engine != null
+        ? 'Rust engine ${_engine!.version}'
+        : chatEngine != null
+        ? chatEngine.label
+        : 'Dart engine';
     return Column(
       children: [
-        ListTile(
-          leading: const Icon(Icons.smart_toy),
-          title: Text(widget.modelName),
-          subtitle: Text(model == null
-              ? (widget.loadError ?? 'Loading model…')
-              : '${model.taskName} · ${model.outputSpec} · features: ${model.featureNames.join(', ')}'),
-          trailing: IconButton(
-            tooltip: 'Restart chat',
-            icon: const Icon(Icons.refresh),
-            onPressed: model == null ? null : _restart,
+        // Compact header: a ListTile + wrapping button row ate most
+        // of a small phone's height (message list down to a sliver),
+        // so title/subtitle ellipsize and the controls are two fixed
+        // rows — the two pick buttons side by side, the rest in a
+        // horizontally scrolling row.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
+          child: Row(
+            children: [
+              const Icon(Icons.smart_toy),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      _chatMode
+                          ? (_textModelFileName ?? 'Text model')
+                          : widget.modelName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text(
+                      _chatMode
+                          ? 'Text Q&A · ${_textModelInfo?.name ?? 'tiny GPT text model'}'
+                                ' (${_textModelInfo?.architecture ?? 'mmte-gpt'})'
+                          : model == null
+                          ? (widget.loadError ?? 'Loading model…')
+                          : '${model.taskName} · ${model.outputSpec} · features: ${model.featureNames.join(', ')}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Restart chat',
+                icon: const Icon(Icons.refresh),
+                onPressed: (_chatMode || model != null) ? _restart : null,
+              ),
+            ],
           ),
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          child: Column(
             children: [
-              OutlinedButton.icon(
-                onPressed: _pickModelJson,
-                icon: const Icon(Icons.folder_open),
-                label: const Text('Pick model JSON'),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _pickModelJson,
+                      icon: const Icon(Icons.folder_open),
+                      label: const Text(
+                        'Pick model JSON',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _chatBusy ? null : _pickGgufTextModel,
+                      icon: const Icon(Icons.forum),
+                      label: const Text(
+                        'Pick GGUF text model',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              TextButton.icon(
-                onPressed: _importJson,
-                icon: const Icon(Icons.content_paste),
-                label: const Text('Paste model JSON'),
-              ),
-              Chip(
-                avatar: Icon(
-                    _engine != null ? Icons.memory : Icons.code,
-                    size: 18),
-                label: Text(_engine != null
-                    ? 'Rust engine ${_engine!.version}'
-                    : 'Dart engine'),
-              ),
-              if (_pickedModelFileName != null)
-                Chip(
-                  avatar: const Icon(Icons.description, size: 18),
-                  label: Text(_pickedModelFileName!),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    if (_chatMode)
+                      TextButton.icon(
+                        onPressed: _chatBusy ? null : _exitChatMode,
+                        icon: const Icon(Icons.numbers),
+                        label: const Text('Back to MLP bot'),
+                      ),
+                    TextButton.icon(
+                      onPressed: _importJson,
+                      icon: const Icon(Icons.content_paste),
+                      label: const Text('Paste model JSON'),
+                    ),
+                    const SizedBox(width: 8),
+                    Chip(
+                      avatar: Icon(
+                        (_engine != null || chatEngine != null)
+                            ? Icons.memory
+                            : Icons.code,
+                        size: 18,
+                      ),
+                      label: Text(engineLabel),
+                    ),
+                    if (_chatMode && _textModelFileName != null) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.description, size: 18),
+                        label: Text(_textModelFileName!),
+                      ),
+                    ] else if (_pickedModelFileName != null) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.description, size: 18),
+                        label: Text(_pickedModelFileName!),
+                      ),
+                    ],
+                  ],
                 ),
+              ),
             ],
           ),
         ),
         const Divider(height: 1),
         Expanded(
-          child: model == null
+          child: (model == null && !_chatMode && _messages.isEmpty)
               ? Center(
-                  child: Text(widget.loadError ?? 'Loading bundled model…'))
+                  child: Text(widget.loadError ?? 'Loading bundled model…'),
+                )
               : ListView.builder(
                   controller: _scrollController,
                   padding: const EdgeInsets.all(12),
@@ -1064,17 +1408,25 @@ class _BotPageState extends State<BotPage> {
               Expanded(
                 child: TextField(
                   controller: _inputController,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    hintText: 'Type a number…',
-                    border: OutlineInputBorder(),
+                  enabled: !_chatBusy,
+                  keyboardType: _chatMode
+                      ? TextInputType.text
+                      : TextInputType.number,
+                  textInputAction: TextInputAction.send,
+                  decoration: InputDecoration(
+                    hintText: _chatMode
+                        ? 'Ask a question… မေးခွန်းမေးပါ…'
+                        : 'Type a number…',
+                    border: const OutlineInputBorder(),
                   ),
                   onSubmitted: (_) => _send(),
                 ),
               ),
               const SizedBox(width: 8),
               FilledButton.icon(
-                onPressed: model == null ? null : _send,
+                onPressed: ((_chatMode || model != null) && !_chatBusy)
+                    ? _send
+                    : null,
                 icon: const Icon(Icons.send),
                 label: const Text('Send'),
               ),

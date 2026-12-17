@@ -15,10 +15,19 @@
 ///   unsigned char* mmte_export_gguf(const char* model_json,
 ///                                   size_t* out_len); // caller frees
 ///   void mmte_free_bytes(unsigned char* ptr, size_t len);
+///   char* mmte_chat_json(const unsigned char* model_bytes,
+///                        size_t model_len,
+///                        const char* question); // caller frees
+///   char* mmte_model_info_json(const unsigned char* model_bytes,
+///                              size_t model_len); // caller frees
 ///
-/// The GGUF pair is looked up optionally: an older native library
-/// without it still predicts, and GGUF export simply reports
-/// unavailable (null) so the UI can point at JSON save instead.
+/// The GGUF export pair and the chat pair are looked up optionally:
+/// an older native library without them still predicts, GGUF export
+/// reports unavailable (null) so the UI can point at JSON save, and
+/// text Q&A reports unavailable so the UI can explain instead of
+/// failing silently. Text chat has no pure-Dart fallback — the tiny
+/// GPT only runs in Rust — so the Bot page keeps its MLP flow and
+/// shows a clear message when chat is unavailable.
 library;
 
 import 'dart:convert';
@@ -29,14 +38,30 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 
 typedef _VersionNative = Pointer<Utf8> Function();
-typedef _PredictNative = Pointer<Utf8> Function(
-    Pointer<Utf8> modelJson, Pointer<Utf8> featuresJson);
+typedef _PredictNative =
+    Pointer<Utf8> Function(Pointer<Utf8> modelJson, Pointer<Utf8> featuresJson);
 typedef _FreeNative = Void Function(Pointer<Utf8> ptr);
 typedef _FreeDart = void Function(Pointer<Utf8> ptr);
-typedef _ExportGgufNative = Pointer<Uint8> Function(
-    Pointer<Utf8> modelJson, Pointer<Size> outLen);
+typedef _ExportGgufNative =
+    Pointer<Uint8> Function(Pointer<Utf8> modelJson, Pointer<Size> outLen);
 typedef _FreeBytesNative = Void Function(Pointer<Uint8> ptr, Size len);
 typedef _FreeBytesDart = void Function(Pointer<Uint8> ptr, int len);
+typedef _ChatNative =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      Size modelLen,
+      Pointer<Utf8> question,
+    );
+typedef _ChatDart =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      int modelLen,
+      Pointer<Utf8> question,
+    );
+typedef _ModelInfoNative =
+    Pointer<Utf8> Function(Pointer<Uint8> modelBytes, Size modelLen);
+typedef _ModelInfoDart =
+    Pointer<Utf8> Function(Pointer<Uint8> modelBytes, int modelLen);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -102,9 +127,145 @@ RustPrediction? parseRustPrediction(String jsonText) {
 /// Encode feature values for `mmte_predict_json`.
 String encodeFeatures(List<double> features) => jsonEncode(features);
 
-class RustEngine {
-  RustEngine._(this._predict, this._free, this.version,
-      [this._exportGguf, this._freeBytes]);
+/// What a picked GGUF file is, from `mmte_model_info_json`: enough
+/// for the Bot page to accept text models for chat and explain
+/// MLP/image/foreign files instead of entering chat mode with them.
+class RustModelInfo {
+  const RustModelInfo({
+    required this.kind,
+    required this.name,
+    required this.architecture,
+    required this.isText,
+  });
+
+  /// "text" | "mlp" | "image".
+  final String kind;
+
+  /// Model name from the file (e.g. "tiny GPT text model").
+  final String name;
+
+  /// GGUF `general.architecture` (e.g. "mmte-gpt").
+  final String architecture;
+
+  /// True only for text (tiny GPT) models that can chat.
+  final bool isText;
+}
+
+/// Parse the JSON reply from `mmte_model_info_json`. Returns null on
+/// an `{"error": ...}` reply or malformed JSON. Pure function so
+/// marshalling is unit-testable without the library.
+RustModelInfo? parseRustModelInfo(String jsonText) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! Map<String, dynamic> || decoded.containsKey('error')) {
+    return null;
+  }
+  final kind = decoded['kind'];
+  final name = decoded['name'];
+  final architecture = decoded['architecture'];
+  final isText = decoded['is_text'];
+  if (kind is! String ||
+      name is! String ||
+      architecture is! String ||
+      isText is! bool) {
+    return null;
+  }
+  return RustModelInfo(
+    kind: kind,
+    name: name,
+    architecture: architecture,
+    isText: isText,
+  );
+}
+
+/// Error message from an `{"error": "..."}` FFI reply, or null when
+/// the reply is not an error object. Pure, unit-testable.
+String? parseRustError(String jsonText) {
+  try {
+    final decoded = jsonDecode(jsonText);
+    if (decoded is Map<String, dynamic> && decoded['error'] is String) {
+      return decoded['error'] as String;
+    }
+  } on FormatException {
+    // Not JSON at all: caller treats it as a malformed reply.
+  }
+  return null;
+}
+
+/// Result of one text Q&A call: exactly one of [answer] / [error]
+/// is non-null. [answer] may be empty (the model generated nothing);
+/// the UI shows its own "no reply" message then.
+class RustChatResult {
+  const RustChatResult({this.answer, this.error});
+  const RustChatResult.failure(String message) : answer = null, error = message;
+
+  final String? answer;
+  final String? error;
+
+  bool get ok => error == null;
+}
+
+/// Parse the JSON reply from `mmte_chat_json`
+/// (`{"answer": "..."}` or `{"error": "..."}`). Malformed replies
+/// become an error result, never a crash. Pure, unit-testable.
+RustChatResult parseRustChatReply(String jsonText) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return const RustChatResult.failure('malformed reply from Rust engine');
+  }
+  if (decoded is! Map<String, dynamic>) {
+    return const RustChatResult.failure('malformed reply from Rust engine');
+  }
+  final error = decoded['error'];
+  if (error is String) return RustChatResult.failure(error);
+  final answer = decoded['answer'];
+  if (answer is String) return RustChatResult(answer: answer);
+  return const RustChatResult.failure('malformed reply from Rust engine');
+}
+
+/// Text Q&A engine for the Bot page. [RustEngine] is the real
+/// implementation (native library); widget tests inject a fake so
+/// chat mode is testable without the library.
+abstract interface class ChatEngine {
+  /// Chip label naming the engine that will answer, e.g.
+  /// "Rust engine 0.7.0". Kept accurate: a fake labels itself.
+  String get label;
+
+  /// True when this engine build can actually chat (the native
+  /// library carries the `mmte_chat_json` symbols).
+  bool get canChat;
+
+  /// Validate/describe GGUF [modelBytes], or null when the file is
+  /// not a loadable Mm AI Train Engine model (or info is
+  /// unavailable in this build). See [modelInfoError] for detail.
+  RustModelInfo? modelInfo(Uint8List modelBytes);
+
+  /// Why [modelInfo] rejected [modelBytes], for display, or null
+  /// when there is no detail (valid model / info unavailable).
+  String? modelInfoError(Uint8List modelBytes);
+
+  /// Answer [question] with the text GGUF in [modelBytes]. The
+  /// bytes are passed on every call (the FFI surface is stateless),
+  /// so the caller keeps owning the picked file's bytes.
+  RustChatResult chat(Uint8List modelBytes, String question);
+}
+
+class RustEngine implements ChatEngine {
+  RustEngine._(
+    this._predict,
+    this._free,
+    this.version, [
+    this._exportGguf,
+    this._freeBytes,
+    this._chat,
+    this._modelInfo,
+  ]);
 
   final _PredictNative _predict;
   final _FreeDart _free;
@@ -113,6 +274,12 @@ class RustEngine {
   /// `mmte_export_gguf` (prediction still works then).
   final _ExportGgufNative? _exportGguf;
   final _FreeBytesDart? _freeBytes;
+
+  /// Text chat pair; both null when the loaded library predates
+  /// `mmte_chat_json` (prediction/GGUF export still work then, and
+  /// the Bot page explains that text Q&A needs a newer build).
+  final _ChatDart? _chat;
+  final _ModelInfoDart? _modelInfo;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -143,14 +310,15 @@ class RustEngine {
       for (final name in libraryCandidates()) {
         try {
           final lib = DynamicLibrary.open(name);
-          final versionFn =
-              lib.lookupFunction<_VersionNative, _VersionNative>(
-                  'mmte_version');
-          final predictFn =
-              lib.lookupFunction<_PredictNative, _PredictNative>(
-                  'mmte_predict_json');
-          final freeFn =
-              lib.lookupFunction<_FreeNative, _FreeDart>('mmte_free_string');
+          final versionFn = lib.lookupFunction<_VersionNative, _VersionNative>(
+            'mmte_version',
+          );
+          final predictFn = lib.lookupFunction<_PredictNative, _PredictNative>(
+            'mmte_predict_json',
+          );
+          final freeFn = lib.lookupFunction<_FreeNative, _FreeDart>(
+            'mmte_free_string',
+          );
           final version = versionFn().toDartString();
           if (version.isEmpty) continue;
           // Optional pair: an older library without GGUF export
@@ -158,18 +326,41 @@ class RustEngine {
           _ExportGgufNative? exportGgufFn;
           _FreeBytesDart? freeBytesFn;
           try {
-            exportGgufFn =
-                lib.lookupFunction<_ExportGgufNative, _ExportGgufNative>(
-                    'mmte_export_gguf');
-            freeBytesFn =
-                lib.lookupFunction<_FreeBytesNative, _FreeBytesDart>(
-                    'mmte_free_bytes');
+            exportGgufFn = lib
+                .lookupFunction<_ExportGgufNative, _ExportGgufNative>(
+                  'mmte_export_gguf',
+                );
+            freeBytesFn = lib.lookupFunction<_FreeBytesNative, _FreeBytesDart>(
+              'mmte_free_bytes',
+            );
           } catch (_) {
             exportGgufFn = null;
             freeBytesFn = null;
           }
+          // Optional pair: an older library without text chat still
+          // loads for prediction; chat reports unavailable.
+          _ChatDart? chatFn;
+          _ModelInfoDart? modelInfoFn;
+          try {
+            chatFn = lib.lookupFunction<_ChatNative, _ChatDart>(
+              'mmte_chat_json',
+            );
+            modelInfoFn = lib.lookupFunction<_ModelInfoNative, _ModelInfoDart>(
+              'mmte_model_info_json',
+            );
+          } catch (_) {
+            chatFn = null;
+            modelInfoFn = null;
+          }
           _cached = RustEngine._(
-              predictFn, freeFn, version, exportGgufFn, freeBytesFn);
+            predictFn,
+            freeFn,
+            version,
+            exportGgufFn,
+            freeBytesFn,
+            chatFn,
+            modelInfoFn,
+          );
           return _cached;
         } catch (_) {
           // Missing library / missing symbol: try next candidate,
@@ -243,6 +434,95 @@ class RustEngine {
       }
       if (modelPtr != null) calloc.free(modelPtr);
       if (lenPtr != null) calloc.free(lenPtr);
+    }
+  }
+
+  @override
+  String get label => 'Rust engine $version';
+
+  /// True when this library build can chat with text GGUF models.
+  @override
+  bool get canChat => _chat != null && _modelInfo != null;
+
+  /// Copy [modelBytes] into native memory, run [call] with the
+  /// pointer + length, and return the reply JSON text (freeing the
+  /// native reply string and the byte copy). Null on any failure.
+  String? _callWithModelBytes(
+    Uint8List modelBytes,
+    Pointer<Utf8> Function(Pointer<Uint8> bytes, int len) call,
+  ) {
+    if (modelBytes.isEmpty) return null;
+    Pointer<Uint8>? bytesPtr;
+    Pointer<Utf8>? resultPtr;
+    try {
+      bytesPtr = calloc<Uint8>(modelBytes.length);
+      bytesPtr.asTypedList(modelBytes.length).setAll(0, modelBytes);
+      resultPtr = call(bytesPtr, modelBytes.length);
+      if (resultPtr == nullptr) return null;
+      return resultPtr.toDartString();
+    } catch (_) {
+      return null;
+    } finally {
+      if (resultPtr != null && resultPtr != nullptr) _free(resultPtr);
+      if (bytesPtr != null) calloc.free(bytesPtr);
+    }
+  }
+
+  /// Validate/describe a picked GGUF file via Rust. Null when this
+  /// build has no chat symbols, the file is not a loadable Mm AI
+  /// Train Engine model, or anything fails — the caller explains
+  /// and stays in MLP mode. (The native error detail is available
+  /// via [modelInfoError] when the UI wants to show it.)
+  @override
+  RustModelInfo? modelInfo(Uint8List modelBytes) {
+    final infoFn = _modelInfo;
+    if (infoFn == null) return null;
+    final reply = _callWithModelBytes(modelBytes, infoFn);
+    return reply == null ? null : parseRustModelInfo(reply);
+  }
+
+  /// Native error detail for a GGUF file [modelInfo] rejected, or
+  /// null when there is none (valid model / no chat symbols).
+  /// Re-runs the native info call; only used on the rejection path.
+  @override
+  String? modelInfoError(Uint8List modelBytes) {
+    final infoFn = _modelInfo;
+    if (infoFn == null) return null;
+    final reply = _callWithModelBytes(modelBytes, infoFn);
+    return reply == null ? null : parseRustError(reply);
+  }
+
+  /// Answer [question] with the text GGUF in [modelBytes] via Rust.
+  /// Synchronous native call: the model is re-parsed from bytes and
+  /// up to 80 tokens are generated on the calling isolate, so the
+  /// UI shows a "thinking" state before calling. Any failure is an
+  /// error result with a message the UI can show — never a throw.
+  @override
+  RustChatResult chat(Uint8List modelBytes, String question) {
+    final chatFn = _chat;
+    if (chatFn == null) {
+      return const RustChatResult.failure(
+        'text chat is unavailable in this Rust engine build',
+      );
+    }
+    if (modelBytes.isEmpty) {
+      return const RustChatResult.failure('text model file is empty');
+    }
+    Pointer<Utf8>? questionPtr;
+    try {
+      questionPtr = question.toNativeUtf8();
+      final reply = _callWithModelBytes(
+        modelBytes,
+        (bytes, len) => chatFn(bytes, len, questionPtr!),
+      );
+      if (reply == null) {
+        return const RustChatResult.failure('Rust engine chat call failed');
+      }
+      return parseRustChatReply(reply);
+    } catch (_) {
+      return const RustChatResult.failure('Rust engine chat call failed');
+    } finally {
+      if (questionPtr != null) calloc.free(questionPtr);
     }
   }
 }

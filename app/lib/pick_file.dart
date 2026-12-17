@@ -1,10 +1,12 @@
-/// Picking/saving text files (CSV for training, model JSON for the bot).
+/// Picking/saving files (CSV for training, model JSON for the bot,
+/// GGUF text models for chat).
 ///
-/// The UI depends only on [TextFilePicker]/[TextFileSaver], so widget
-/// tests can inject fakes and never touch a platform channel. The default implementation
-/// uses file_picker and reads the file's bytes (`withData`), which works
-/// the same on Android (Storage Access Framework, no storage permission
-/// needed), desktop, and web — no file path is ever required.
+/// The UI depends only on [TextFilePicker]/[BytesFilePicker]/
+/// [TextFileSaver], so widget tests can inject fakes and never touch
+/// a platform channel. The default implementations use file_picker
+/// and read the file's bytes (`withData`), which works the same on
+/// Android (Storage Access Framework, no storage permission needed),
+/// desktop, and web — no file path is ever required.
 library;
 
 import 'dart:convert';
@@ -52,6 +54,45 @@ Future<PickedTextFile?> pickTextFileWithFilePicker({
   var text = utf8.decode(bytes);
   if (text.startsWith('\uFEFF')) text = text.substring(1);
   return PickedTextFile(name: file.name, text: text);
+}
+
+/// A picked binary file's name and raw contents (a `.gguf` model).
+class PickedBytesFile {
+  const PickedBytesFile({required this.name, required this.bytes});
+
+  final String name;
+  final Uint8List bytes;
+}
+
+/// Picks one binary file with one of [extensions] (without dots,
+/// e.g. `gguf`), returning its raw bytes.
+///
+/// Returns `null` when the user cancels. Throws on a real failure
+/// (picker error, unreadable contents) so the caller can show the
+/// message instead of crashing.
+typedef BytesFilePicker =
+    Future<PickedBytesFile?> Function({required List<String> extensions});
+
+/// Default [BytesFilePicker] backed by file_picker. Bytes, not a
+/// path, for the same reason as [pickTextFileWithFilePicker]: the
+/// Rust engine consumes the GGUF bytes directly, so no file path or
+/// storage permission is ever needed.
+Future<PickedBytesFile?> pickBytesFileWithFilePicker({
+  required List<String> extensions,
+}) async {
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.custom,
+    allowedExtensions: extensions,
+    allowMultiple: false,
+    withData: true,
+  );
+  if (result == null || result.files.isEmpty) return null; // cancelled
+  final file = result.files.single;
+  final bytes = file.bytes;
+  if (bytes == null) {
+    throw FormatException('Could not read "${file.name}"');
+  }
+  return PickedBytesFile(name: file.name, bytes: bytes);
 }
 
 /// Saves [text] to a file the user chooses, suggesting [fileName].

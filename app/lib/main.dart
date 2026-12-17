@@ -22,6 +22,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'library.dart';
 import 'model.dart';
 import 'pick_file.dart';
 import 'rust_engine.dart';
@@ -80,7 +81,7 @@ void main() {
   );
 }
 
-class MmApp extends StatelessWidget {
+class MmApp extends StatefulWidget {
   const MmApp({
     super.key,
     this.pickTextFile = pickTextFileWithFilePicker,
@@ -90,6 +91,8 @@ class MmApp extends StatelessWidget {
     this.exportGguf = exportGgufWithRustEngine,
     this.chatEngine,
     this.textTrainRunner,
+    this.libraryStoreLoader = loadDefaultLibraryStore,
+    this.engineVersionLabel,
   });
 
   /// Injectable so widget tests can fake picking/saving (no platform
@@ -109,6 +112,46 @@ class MmApp extends StatelessWidget {
   final ChatEngine? chatEngine;
   final TextTrainRunner? textTrainRunner;
 
+  /// Model library + settings storage. Injectable so widget
+  /// tests use a temp directory instead of the real device
+  /// storage (see library.dart for the storage approach).
+  final LibraryStoreLoader libraryStoreLoader;
+
+  /// Override for the About engine-version line; null = the
+  /// injected chat engine's label, else the loaded Rust engine
+  /// version, else an honest "not in this install" label.
+  final String? engineVersionLabel;
+
+  @override
+  State<MmApp> createState() => _MmAppState();
+}
+
+class _MmAppState extends State<MmApp> {
+  ThemeMode _themeMode = ThemeMode.system;
+  bool _themeChangedByUser = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadTheme();
+  }
+
+  Future<void> _loadTheme() async {
+    try {
+      final store = await widget.libraryStoreLoader();
+      if (!mounted || _themeChangedByUser) return;
+      setState(() => _themeMode = store.loadThemeMode());
+    } catch (_) {
+      // Storage unavailable: keep the system theme; the library
+      // page reports the storage error when opened.
+    }
+  }
+
+  void _setThemeMode(ThemeMode mode) {
+    _themeChangedByUser = true;
+    setState(() => _themeMode = mode);
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -124,15 +167,19 @@ class MmApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
-      themeMode: ThemeMode.system,
+      themeMode: _themeMode,
       home: HomePage(
-        pickTextFile: pickTextFile,
-        pickBytesFile: pickBytesFile,
-        saveTextFile: saveTextFile,
-        saveBytesFile: saveBytesFile,
-        exportGguf: exportGguf,
-        chatEngine: chatEngine,
-        textTrainRunner: textTrainRunner,
+        pickTextFile: widget.pickTextFile,
+        pickBytesFile: widget.pickBytesFile,
+        saveTextFile: widget.saveTextFile,
+        saveBytesFile: widget.saveBytesFile,
+        exportGguf: widget.exportGguf,
+        chatEngine: widget.chatEngine,
+        textTrainRunner: widget.textTrainRunner,
+        libraryStoreLoader: widget.libraryStoreLoader,
+        themeMode: _themeMode,
+        onThemeModeChanged: _setThemeMode,
+        engineVersionLabel: widget.engineVersionLabel,
       ),
     );
   }
@@ -148,6 +195,10 @@ class HomePage extends StatefulWidget {
     this.exportGguf = exportGgufWithRustEngine,
     this.chatEngine,
     this.textTrainRunner,
+    this.libraryStoreLoader = loadDefaultLibraryStore,
+    this.themeMode = ThemeMode.system,
+    this.onThemeModeChanged,
+    this.engineVersionLabel,
   });
 
   final TextFilePicker pickTextFile;
@@ -157,6 +208,10 @@ class HomePage extends StatefulWidget {
   final GgufExporter exportGguf;
   final ChatEngine? chatEngine;
   final TextTrainRunner? textTrainRunner;
+  final LibraryStoreLoader libraryStoreLoader;
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode>? onThemeModeChanged;
+  final String? engineVersionLabel;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -164,6 +219,66 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   int _index = 0;
+  late ThemeMode _themeMode = widget.themeMode;
+
+  @override
+  void didUpdateWidget(HomePage old) {
+    super.didUpdateWidget(old);
+    if (widget.themeMode != old.themeMode) _themeMode = widget.themeMode;
+  }
+
+  String get _engineVersionLabel {
+    final override = widget.engineVersionLabel;
+    if (override != null) return override;
+    final chat = widget.chatEngine;
+    if (chat != null) return chat.label;
+    final engine = RustEngine.tryLoad();
+    if (engine != null) return 'Rust engine ${engine.version}';
+    return 'Rust engine မပါသေးပါ — Dart engine သုံးနေပါတယ်။ '
+        'Rust engine not in this install — using the Dart engine.';
+  }
+
+  void _openLibrary() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => LibraryPage(
+          loadStore: widget.libraryStoreLoader,
+          onUseInBot: _useInBot,
+          onUseTextInBot: _useTextInBot,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openSettings() async {
+    String? storagePath;
+    try {
+      storagePath = (await widget.libraryStoreLoader()).root.path;
+    } catch (_) {
+      storagePath = null; // About still shows versions honestly.
+    }
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => SettingsPage(
+          themeMode: _themeMode,
+          engineVersionLabel: _engineVersionLabel,
+          storagePath: storagePath,
+          onThemeModeChanged: (mode) {
+            setState(() => _themeMode = mode);
+            widget.onThemeModeChanged?.call(mode);
+            // Persist; a storage failure must not break theming.
+            widget.libraryStoreLoader().then((store) {
+              try {
+                store.saveThemeMode(mode);
+              } catch (_) {}
+            }, onError: (_) {});
+          },
+        ),
+      ),
+    );
+  }
+
   MmModel? _activeModel;
   String _activeModelName = 'Bundled sample model';
   String? _loadError;
@@ -222,6 +337,7 @@ class _HomePageState extends State<HomePage> {
         saveBytesFile: widget.saveBytesFile,
         exportGguf: widget.exportGguf,
         textTrainRunner: widget.textTrainRunner,
+        libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
         model: _activeModel,
@@ -241,7 +357,21 @@ class _HomePageState extends State<HomePage> {
     ];
     final wide = MediaQuery.sizeOf(context).width >= 720;
     return Scaffold(
-      appBar: AppBar(title: const Text('Mm AI Train Engine')),
+      appBar: AppBar(
+        title: const Text('Mm AI Train Engine'),
+        actions: [
+          IconButton(
+            tooltip: 'Model library',
+            icon: const Icon(Icons.folder_open),
+            onPressed: _openLibrary,
+          ),
+          IconButton(
+            tooltip: 'Settings',
+            icon: const Icon(Icons.settings),
+            onPressed: _openSettings,
+          ),
+        ],
+      ),
       body: wide
           ? Row(
               children: [
@@ -299,6 +429,7 @@ class TrainPage extends StatefulWidget {
     this.exportGguf = exportGgufWithRustEngine,
     this.textTrainRunner,
     this.textTrainAvailable,
+    this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
 
@@ -323,6 +454,10 @@ class TrainPage extends StatefulWidget {
   /// loaded with `mmte_train_text_json`. Tests use this to show
   /// the no-Rust-engine fallback deterministically.
   final bool? textTrainAvailable;
+
+  /// Model library storage: "Save to library" and file saves
+  /// (JSON/GGUF) add the trained model here. Injectable for tests.
+  final LibraryStoreLoader libraryStoreLoader;
 
   @override
   State<TrainPage> createState() => _TrainPageState();
@@ -531,6 +666,77 @@ class _TrainPageState extends State<TrainPage> {
     return base.isEmpty ? 'model' : base;
   }
 
+  /// Add a trained model to the on-device library. Returns false
+  /// (never throws) when storage is unavailable, so a file save
+  /// that already succeeded still reports success honestly.
+  Future<bool> _addToLibrary({
+    required String name,
+    required SavedModelKind kind,
+    required String format,
+    required Uint8List bytes,
+    Uint8List? companionJsonBytes,
+  }) async {
+    try {
+      final store = await widget.libraryStoreLoader();
+      store.add(
+        name: name,
+        kind: kind,
+        format: format,
+        bytes: bytes,
+        companionJsonBytes: companionJsonBytes,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _librarySuffix(bool added) => added
+      ? ' · library ထဲ သိမ်းပြီး (added to library)'
+      : ' · library ထဲ မသိမ်းရပါ (could not add to library)';
+
+  Future<void> _saveMlpToLibrary() async {
+    final model = _trainedModel;
+    if (model == null) return;
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'json',
+      bytes: Uint8List.fromList(utf8.encode(model.toJsonString())),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_modelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveTextToLibrary() async {
+    final bytes = _textTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final added = await _addToLibrary(
+      name: _qaModelNameController.text,
+      kind: SavedModelKind.text,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_qaModelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
+        ),
+      ),
+    );
+  }
+
   Future<void> _saveJson() async {
     final model = _trainedModel;
     if (model == null) return;
@@ -550,9 +756,18 @@ class _TrainPageState extends State<TrainPage> {
       return;
     }
     if (savedPath == null || !mounted) return; // cancelled: change nothing
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Saved model JSON to $savedPath')));
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'json',
+      bytes: Uint8List.fromList(utf8.encode(model.toJsonString())),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model JSON to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
   }
 
   Future<void> _saveGguf() async {
@@ -593,9 +808,19 @@ class _TrainPageState extends State<TrainPage> {
       return;
     }
     if (savedPath == null || !mounted) return; // cancelled: change nothing
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Saved model GGUF to $savedPath')));
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'gguf',
+      bytes: bytes,
+      companionJsonBytes: Uint8List.fromList(utf8.encode(model.toJsonString())),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
   }
 
   // ------------------------------------------------------- Text Q&A mode
@@ -726,9 +951,18 @@ class _TrainPageState extends State<TrainPage> {
       return;
     }
     if (savedPath == null || !mounted) return; // cancelled: change nothing
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Saved model GGUF to $savedPath')));
+    final added = await _addToLibrary(
+      name: _qaModelNameController.text,
+      kind: SavedModelKind.text,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
   }
 
   void _useTrainedTextInBot() {
@@ -946,6 +1180,11 @@ class _TrainPageState extends State<TrainPage> {
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
                       ),
+                      OutlinedButton.icon(
+                        onPressed: _saveTextToLibrary,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('Save to library'),
+                      ),
                     ],
                   ),
                 ],
@@ -1162,6 +1401,11 @@ class _TrainPageState extends State<TrainPage> {
                         onPressed: _saveGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveMlpToLibrary,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('Save to library'),
                       ),
                     ],
                   ),

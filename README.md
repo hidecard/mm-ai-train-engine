@@ -27,10 +27,10 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   `{"question": .., "answer": ..}` JSONL ကနေ tiny GPT train ပြီး `chat` /
   `generate` နဲ့ စမ်းလို့ရပါတယ်။ Byte-level BPE tokenizer ကိုယ်တိုင်ရေးထားတာမို့
   မြန်မာစာ အပါအဝင် UTF-8 အကုန် ရပါတယ်။ Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
-- **Image training (v0.3, PNG v0.5)** — `train-image` folder-per-class
-  image (`.png`/`.pgm`/`.ppm`) small CNN train, `predict-image` predict.
+- **Image training (v0.3, PNG v0.5, JPEG v0.7)** — `train-image` folder-per-class
+  image (`.png`/`.jpg`/`.pgm`/`.ppm`) small CNN train, `predict-image` predict.
   Dataset `demo-image` synthetic shapes (circle/square/triangle).
-  JPEG မရသေးပါ — PNG အရင်ပြောင်းပါ။
+  Baseline JPEG ရပါပြီ (progressive မရသေးပါ)။
 - **App model save (v0.5)** — Train page **Save model JSON file**
   train model file device storage save (copy လည်း ရတုန်းပါ)။
 - **SQLite + PDF (v0.4)** — SQLite `.db` file ကို တိုက်ရိုက် train လို့ရပြီး
@@ -195,8 +195,10 @@ DEFLATE decoder): grayscale/RGB/RGBA/palette/gray+alpha, 1-16 bit,
 all scanline filters, Adam7 interlace, CRC verified, alpha composited
 onto white. Honest limits: the model input is still small grayscale
 (no color channels, no augmentation), CPU single-threaded, fixed
-two-conv architecture, and **JPEG is not supported** — convert photos
-to PNG first (e.g. ImageMagick `convert photo.jpg photo.png`).
+two-conv architecture. JPEG decoding is also our own (`src/jpeg.rs`):
+baseline DCT/Huffman, grayscale + YCbCr color, 4:4:4/4:2:2/4:2:0/4:1:1
+sampling, restart markers; progressive/arithmetic/12-bit/CMYK JPEGs
+give a clear error (convert those to PNG/baseline first).
 
 ### You define the output, you choose the save target
 
@@ -219,6 +221,27 @@ to PNG first (e.g. ImageMagick `convert photo.jpg photo.png`).
 Feature (and regression target) standardization stats are stored inside the
 model file and applied automatically at predict/bot time.
 
+### Web chat + Telegram bot (v0.7)
+
+```sh
+mm-ai-train serve --model qa-model.gguf --port 8080   # http://127.0.0.1:8080
+TELEGRAM_BOT_TOKEN=123:abc mm-ai-train telegram --model qa-model.gguf
+mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0
+```
+
+`serve` is our own HTTP/1.1 server (std TcpListener): self-contained
+chat page (Myanmar+English, phone-friendly, light/dark), `GET /api/info`,
+`POST /api/chat` (text models), `POST /api/predict` (MLP models).
+It binds localhost by default; `--host 0.0.0.0` exposes it with **no
+auth/TLS** — put a reverse proxy in front for public use.
+`telegram` long-polls the Bot API (token from @BotFather, `--token` or
+`TELEGRAM_BOT_TOKEN`, never logged) through the system `curl` for HTTPS
+(std Rust has no TLS client); `/start`/`/help` supported, text models
+answer questions, MLP models predict from comma-separated values.
+`--quantize q8_0` writes real GGUF Q8_0 blocks (32 values, f16 scale +
+i8 quants, ~3.8x smaller weights, small loss); this engine reads them
+back transparently. F32 stays the default.
+
 ## Flutter app (Train page + Bot page)
 
 In [`app/`](app/) — one codebase for Android / Windows / macOS / Linux,
@@ -232,8 +255,8 @@ for the optional Rust engine).
   units, epochs, learning rate. Training really runs on-device (pure Dart
   MLP + Adam) with live epoch loss/accuracy and a loss sparkline, Stop
   button, then **Use in Bot**, **Export model JSON** (copy to clipboard),
-  or **Save model JSON file** (save dialog — write the model file
-  straight to device storage, app 1.2.0).
+  or **Save model JSON file** / **Save GGUF file** (v0.7, via the Rust
+  FFI engine when bundled; clear message + JSON fallback otherwise).
 - **Bot page** — chat bubbles; the bot greets in Myanmar + English, shows
   the active model/task/classes, asks each feature by name one by one
   (validates numbers, re-asks on bad input), answers with the class name +
@@ -295,15 +318,16 @@ as `Question: ...\nAnswer: ...` + `<eos>`). Train with `train-text`,
 not the numeric `train` (which rejects text records with a pointer to
 `train-text`). Raw `.txt` files work too.
 
-### Images — supported now (v0.3 CNN, v0.5 PNG)
+### Images — supported now (v0.3 CNN, v0.5 PNG, v0.7 JPEG)
 
-Folder-per-class `.png` / `.pgm` (P2/P5) / `.ppm` (P3/P6) images, mixed
+Folder-per-class `.png` / `.jpg` / `.jpeg` / `.pgm` (P2/P5) / `.ppm` (P3/P6) images, mixed
 formats allowed. PNG: own decoder (gray/RGB/RGBA/palette/gray+alpha,
 1-16 bit, filters, Adam7, CRC checked). Color becomes grayscale
 (BT.601 luma), alpha is composited onto white, pixels normalized to
 0..1, bilinear-resized to `--size`. Train with `train-image`, predict
-with `predict-image`. JPEG is **not** supported — convert to PNG first,
-we don't pretend otherwise.
+with `predict-image`. JPEG: own baseline decoder (Huffman/DCT,
+4:4:4/4:2:2/4:2:0/4:1:1, restart markers); progressive/arithmetic/
+12-bit/CMYK JPEGs give a clear error — we don't pretend otherwise.
 
 ### SQLite — supported now (v0.4, direct reader)
 
@@ -442,11 +466,11 @@ cd app && flutter analyze && flutter test
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.6)
+## Honest limitations (v0.7)
 
 - CPU only, single-threaded, `f32`; bias-row broadcasting only;
   MLP + tiny GPT + small CNN models. Image model input is small
-  grayscale (PNG/PGM/PPM in; no JPEG decoder, no color channels, no
+  grayscale (PNG/JPEG/PGM/PPM in; baseline JPEG only, no color channels, no
   augmentation; PNG gamma/color profiles ignored). The GPT is
   tiny by design — a learning/small-data model, not an LLM. Generation
   recomputes the full context each token (no KV cache).
@@ -475,8 +499,9 @@ cd app && flutter analyze && flutter test
    ~~PNG image support; app save-model-to-file~~ — done in v0.5.
    ~~Rust core FFI inside the Flutter app (Bot predict, Dart fallback);
    GGUF model files~~ — done in v0.6. Text model in app is next.
-4. Telegram/web bot wrapper — deferred by Smith (needs a bot token;
-   text chat exists since v0.2)
+4. ~~Telegram/web bot wrapper~~ — done in v0.7 (`serve` web chat +
+   `telegram` bot; also JPEG decoder, GGUF Q8_0 quantization, app
+   Save-GGUF via FFI). Text model in app is next.
 5. GPU backend, f16/mixed precision, safetensors/ONNX export, KV cache
 6. GUI wrapper for the CLI; iOS app
 

@@ -5,3 +5,7 @@ model.json
 predictions.json
 predictions.csv
 smoke-model.*
+
+# Generated Rust FFI native libraries (scripts/build-ffi.sh / CI)
+/app/android/app/src/main/jniLibs/
+*.gguf

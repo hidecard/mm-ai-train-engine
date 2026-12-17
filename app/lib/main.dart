@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 
 import 'model.dart';
 import 'pick_file.dart';
+import 'rust_engine.dart';
 import 'trainer.dart';
 
 void main() {
@@ -651,12 +652,20 @@ class BotPage extends StatefulWidget {
     required this.loadError,
     required this.onImportModel,
     this.pickTextFile = pickTextFileWithFilePicker,
+    this.rustEngine,
+    this.tryLoadRustEngine = true,
   });
   final MmModel? model;
   final String modelName;
   final String? loadError;
   final void Function(MmModel model, String name) onImportModel;
   final TextFilePicker pickTextFile;
+
+  /// Injectable for tests; when null and [tryLoadRustEngine] is true,
+  /// the native Rust library is loaded if present. Absent/failing
+  /// library = pure-Dart engine, exactly as before.
+  final RustEngine? rustEngine;
+  final bool tryLoadRustEngine;
 
   @override
   State<BotPage> createState() => _BotPageState();
@@ -669,6 +678,18 @@ class _BotPageState extends State<BotPage> {
   final List<double> _answers = [];
   MmModel? _greetedModel;
   String? _pickedModelFileName;
+  RustEngine? _rustEngine;
+  bool _rustLoadTried = false;
+
+  RustEngine? get _engine {
+    if (widget.rustEngine != null) return widget.rustEngine;
+    if (!widget.tryLoadRustEngine) return null;
+    if (!_rustLoadTried) {
+      _rustLoadTried = true;
+      _rustEngine = RustEngine.tryLoad();
+    }
+    return _rustEngine;
+  }
 
   @override
   void initState() {
@@ -766,9 +787,19 @@ class _BotPageState extends State<BotPage> {
   }
 
   void _replyPrediction(MmModel model) {
+    // Rust engine when the native library loaded; any failure or
+    // shape mismatch falls back to the pure-Dart engine.
+    final rust = _engine?.predict(model.toJsonString(), _answers);
     if (model.classification) {
-      final probs = model.probabilities(_answers);
-      final best = model.predictedClass(_answers);
+      final rustProbs = (rust?.probabilities != null &&
+              rust!.probabilities!.length == model.classNames.length)
+          ? rust.probabilities!
+          : null;
+      final probs = rustProbs ?? model.probabilities(_answers);
+      var best = 0;
+      for (var i = 1; i < probs.length; i++) {
+        if (probs[i] > probs[best]) best = i;
+      }
       _messages.add(_Message(
         'Prediction: ${model.classNames[best]}',
         fromBot: true,
@@ -778,7 +809,11 @@ class _BotPageState extends State<BotPage> {
         ],
       ));
     } else {
-      final outputs = model.predict(_answers);
+      final rustOutputs = (rust?.outputs != null &&
+              rust!.outputs!.length == model.outputNames.length)
+          ? rust.outputs!
+          : null;
+      final outputs = rustOutputs ?? model.predict(_answers);
       final text = [
         for (var i = 0; i < outputs.length; i++)
           '${model.outputNames[i]} = ${outputs[i].toStringAsFixed(4)}'
@@ -894,6 +929,14 @@ class _BotPageState extends State<BotPage> {
                 onPressed: _importJson,
                 icon: const Icon(Icons.content_paste),
                 label: const Text('Paste model JSON'),
+              ),
+              Chip(
+                avatar: Icon(
+                    _engine != null ? Icons.memory : Icons.code,
+                    size: 18),
+                label: Text(_engine != null
+                    ? 'Rust engine ${_engine!.version}'
+                    : 'Dart engine'),
               ),
               if (_pickedModelFileName != null)
                 Chip(

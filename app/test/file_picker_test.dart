@@ -171,7 +171,7 @@ void main() {
     await tester.tap(find.text('Pick model JSON'));
     await tester.pumpAndSettle();
     expect(find.text('Bundled sample model'), findsOneWidget);
-    expect(find.byType(Chip), findsNothing);
+    expect(find.byType(Chip), findsOneWidget); // engine chip only, no file-name chip
     expect(find.byType(SnackBar), findsNothing);
     expect(tester.takeException(), isNull);
   });
@@ -219,7 +219,7 @@ void main() {
     expect(find.textContaining('Import failed'), findsOneWidget);
     // Model and file-name chip unchanged: the bad file was not imported.
     expect(find.text('Bundled sample model'), findsOneWidget);
-    expect(find.byType(Chip), findsNothing);
+    expect(find.byType(Chip), findsOneWidget); // engine chip only, no file-name chip
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

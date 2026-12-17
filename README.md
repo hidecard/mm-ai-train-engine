@@ -208,9 +208,10 @@ to PNG first (e.g. ImageMagick `convert photo.jpg photo.png`).
   shown by `predict` / `inspect` / `bot`. Multi-output regression works via
   multiple `--target` columns.
 - `--out <any path>` — any filename/folder (parent folders are created).
-  `.json` writes human-readable JSON (weights + metadata); anything else
-  writes the binary format. Both load in `predict` / `inspect` / `bot`.
-- `export` converts bin ↔ JSON; the exported file is self-contained
+  `.json` writes human-readable JSON (weights + metadata), `.gguf`
+  writes a GGUF v3 container (see below); anything else writes the
+  binary format. All load in `predict` / `inspect` / `bot` / `chat`.
+- `export` converts bin ↔ JSON ↔ GGUF; the exported file is self-contained
   (weights + architecture + feature names + normalization + output spec).
 - `predict --format text|json|csv` and `--predict-out <file>` save
   predictions to a file you choose.
@@ -221,7 +222,8 @@ model file and applied automatically at predict/bot time.
 ## Flutter app (Train page + Bot page)
 
 In [`app/`](app/) — one codebase for Android / Windows / macOS / Linux,
-one pub dependency (`file_picker`, for picking CSV/model files).
+two pub dependencies (`file_picker` for picking CSV/model files, `ffi`
+for the optional Rust engine).
 
 - **Train page** — pick a CSV file from device storage, load the bundled
   sample CSV, or paste your own CSV,
@@ -239,6 +241,18 @@ one pub dependency (`file_picker`, for picking CSV/model files).
   round. Import your own exported model JSON by picking the file or pasting it.
 - Light/dark follows the system; phone uses a bottom navigation bar,
   desktop/wide uses a navigation rail; switching pages keeps state.
+
+- **Rust engine (v0.6, optional)** — the Bot page predicts through the
+  Rust core via `dart:ffi` when the native library
+  (`libmm_ai_train_engine.so`/`.dylib`/`.dll`) is bundled, and shows a
+  **Rust engine** chip; if the library is missing or fails to load, it
+  shows **Dart engine** and everything keeps working on the pure-Dart
+  engine. FFI is an enhancement, never a single point of failure.
+  Build the library with `scripts/build-ffi.sh android|desktop`
+  (Android needs `cargo-ndk` + NDK; the `.so` files land in
+  `app/android/app/src/main/jniLibs/<abi>/` and are packaged into the
+  APK). The library is pure Rust — its `NEEDED` entries are only
+  libc/libdl/libm, never `libc++_shared.so`.
 
 Flow: **Train → Export → Bot**. The exported JSON is the same format as the
 Rust CLI, so a model trained in the app loads with
@@ -330,6 +344,30 @@ decryption, layout is approximate. For Q&A behaviour, turn extracted text
 into `{"question": .., "answer": ..}` JSONL pairs — a raw PDF alone does
 not teach question answering.
 
+### GGUF model files — supported now (v0.6, own container implementation)
+
+Save any model as `.gguf` (format by extension) or convert with
+`export`:
+
+```sh
+mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa.gguf
+mm-ai-train export --model qa-model.bin --out qa-model.gguf
+mm-ai-train chat --model qa-model.gguf
+mm-ai-train inspect --model qa-model.gguf
+```
+
+The writer/reader is our own std-only GGUF v3 implementation: header,
+typed metadata (`general.architecture`, `general.name`,
+`mmte-gpt.context_length` / `embedding_length` / `block_count` /
+`attention.head_count`, `tokenizer.ggml.merges`, class/feature names,
+standardization stats), tensor infos (F32), 32-byte alignment, tensor
+data. Round-trips produce identical predictions/answers (tested).
+
+**Honest limit:** GGUF is the container format; our architecture is
+custom (`mmte-mlp` / `mmte-gpt` / `mmte-cnn`), so llama.cpp and other
+GGUF runners will **not** run these files yet — this engine reads and
+writes them. We do not claim llama.cpp compatibility.
+
 ## Engine architecture (Rust library)
 
 | Module | What it does |
@@ -404,7 +442,7 @@ cd app && flutter analyze && flutter test
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.5)
+## Honest limitations (v0.6)
 
 - CPU only, single-threaded, `f32`; bias-row broadcasting only;
   MLP + tiny GPT + small CNN models. Image model input is small
@@ -415,8 +453,11 @@ cd app && flutter analyze && flutter test
 - App regression training is single-output (CLI supports multi-output).
 - No LR schedules, gradient clipping, mixed precision, or distributed
   training. Kernels are correctness-first, not BLAS-class.
-- Android is via the Flutter app; the Rust core is not yet FFI-linked into
-  the app (the app trainer is pure Dart, mirroring the engine).
+- Android is via the Flutter app. Since v0.6 the Bot page can predict
+  through the Rust core via FFI when the native library is bundled,
+  with automatic pure-Dart fallback; app *training* is still pure Dart.
+  GGUF files use our custom `mmte-*` architectures — llama.cpp will
+  not run them yet (container is real GGUF v3).
 - SQLite reader: main database file only (no WAL/journal), UTF-8 only,
   WITHOUT ROWID tables unsupported. PDF extraction: no OCR, no ToUnicode
   CMap/custom font encodings, no decryption, approximate layout.
@@ -432,7 +473,8 @@ cd app && flutter analyze && flutter test
    (app CSV/model file picking, SQLite `train`/`tables`, PDF
    `extract-pdf` + `train-text --data file.pdf`).
    ~~PNG image support; app save-model-to-file~~ — done in v0.5.
-   Rust core FFI inside the Flutter app (incl. text model in app) is next.
+   ~~Rust core FFI inside the Flutter app (Bot predict, Dart fallback);
+   GGUF model files~~ — done in v0.6. Text model in app is next.
 4. Telegram/web bot wrapper — deferred by Smith (needs a bot token;
    text chat exists since v0.2)
 5. GPU backend, f16/mixed precision, safetensors/ONNX export, KV cache
@@ -441,7 +483,8 @@ cd app && flutter analyze && flutter test
 ## Repo layout
 
 ```text
-src/            Rust engine library + mm-ai-train CLI (src/bin/)
+src/            Rust engine library (incl. ffi.rs C ABI, gguf.rs) + CLI
+scripts/        build-ffi.sh — native library for the Flutter app
 tests/          gradient checks, training, formats, CLI end-to-end
 examples/       sample.csv / sample.jsonl / sample.txt / qa.jsonl — try the CLI immediately
 app/            Flutter app (Train page + Bot page), assets/sample_model.json

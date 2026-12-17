@@ -29,6 +29,8 @@
 //! - [`sqlite`] — SQLite database file reader (b-tree, records, overflow).
 //! - [`inflate`] — DEFLATE/zlib decoder (own implementation).
 //! - [`pdf`] — PDF text extraction (FlateDecode streams, Tj/TJ operators).
+//! - [`gguf`] — GGUF v3 container read/write (custom mmte-* architectures).
+//! - [`ffi`] — C ABI (`mmte_*`) for embedding in the Flutter app.
 //! - [`checkpoint`] — own documented binary format, validated load.
 //! - [`train`] — epoch helpers: forward -> loss -> backward -> step.
 //! - [`rng`] — deterministic xorshift64* RNG (init, shuffle, synthetic data).
@@ -68,7 +70,9 @@ pub mod checkpoint;
 pub mod cnn;
 pub mod data;
 pub mod error;
+pub mod ffi;
 pub mod formats;
+pub mod gguf;
 pub mod gpt;
 pub mod image;
 pub mod inflate;

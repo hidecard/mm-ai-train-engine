@@ -1,0 +1,765 @@
+//! GGUF v3 container writer/reader (own std-only implementation).
+//!
+//! GGUF is the container format popularised by ggml/llama.cpp: a header,
+//! typed metadata key/value pairs, tensor infos, then aligned tensor
+//! data. This module writes/reads that container so Mm AI Train Engine
+//! models can be saved as `.gguf` files like other local models.
+//!
+//! Honest limit: our architectures are custom (`mmte-mlp`, `mmte-gpt`,
+//! `mmte-cnn` in `general.architecture`), so llama.cpp and other GGUF
+//! runners will NOT run these files yet — only this engine reads them
+//! back. The container is real GGUF v3; the architecture is ours.
+//!
+//! Layout written (all little-endian):
+//! ```text
+//! magic "GGUF", version u32 = 3, tensor_count u64, metadata_kv_count u64
+//! metadata KV: key string (u64 len + bytes), value_type u32, value
+//! tensor infos: name string, n_dims u32, dims u64[n_dims] (reversed
+//!   vs our row-major shape, ggml convention: ne[0] is fastest),
+//!   type u32 (0 = F32), offset u64 (from start of tensor data)
+//! padding to general.alignment (32)
+//! tensor data: F32 little-endian, each tensor at an aligned offset
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::checkpoint::{create_parent_dirs, ImageModelFile, ModelFile, TextModelFile};
+use crate::cnn::CnnConfig;
+use crate::error::{Error, Result};
+use crate::gpt::GptConfig;
+use crate::nn::{Activation, Param};
+
+const MAGIC: &[u8; 4] = b"GGUF";
+const VERSION: u32 = 3;
+const ALIGNMENT: usize = 32;
+const TYPE_F32: u32 = 0;
+
+// GGUF metadata value types.
+const T_UINT32: u32 = 4;
+const T_FLOAT32: u32 = 6;
+const T_BOOL: u32 = 7;
+const T_STRING: u32 = 8;
+const T_ARRAY: u32 = 9;
+const T_UINT64: u32 = 10;
+const T_FLOAT64: u32 = 12;
+
+/// A GGUF metadata value (subset this engine writes/reads).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetaValue {
+    U32(u32),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Bool(bool),
+    Str(String),
+    ArrayStr(Vec<String>),
+    ArrayU32(Vec<u32>),
+    ArrayF32(Vec<f32>),
+}
+
+impl MetaValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            MetaValue::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_u32(&self) -> Option<u32> {
+        match self {
+            MetaValue::U32(v) => Some(*v),
+            MetaValue::U64(v) => u32::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            MetaValue::F64(v) => Some(*v),
+            MetaValue::F32(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            MetaValue::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+    pub fn as_str_array(&self) -> Option<&[String]> {
+        match self {
+            MetaValue::ArrayStr(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_u32_array(&self) -> Option<&[u32]> {
+        match self {
+            MetaValue::ArrayU32(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_f32_array(&self) -> Option<&[f32]> {
+        match self {
+            MetaValue::ArrayF32(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// A parsed GGUF file: metadata + F32 tensors (row-major shapes).
+#[derive(Debug, Clone)]
+pub struct GgufFile {
+    pub version: u32,
+    pub metadata: BTreeMap<String, MetaValue>,
+    pub tensors: Vec<Param>,
+}
+
+fn err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error::Checkpoint(format!("gguf: {}", msg.into())))
+}
+
+fn write_string(buf: &mut Vec<u8>, value: &str) {
+    buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    buf.extend_from_slice(value.as_bytes());
+}
+
+fn write_value(buf: &mut Vec<u8>, value: &MetaValue) {
+    match value {
+        MetaValue::U32(v) => {
+            buf.extend_from_slice(&T_UINT32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        MetaValue::U64(v) => {
+            buf.extend_from_slice(&T_UINT64.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        MetaValue::F32(v) => {
+            buf.extend_from_slice(&T_FLOAT32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        MetaValue::F64(v) => {
+            buf.extend_from_slice(&T_FLOAT64.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        MetaValue::Bool(v) => {
+            buf.extend_from_slice(&T_BOOL.to_le_bytes());
+            buf.push(*v as u8);
+        }
+        MetaValue::Str(v) => {
+            buf.extend_from_slice(&T_STRING.to_le_bytes());
+            write_string(buf, v);
+        }
+        MetaValue::ArrayStr(items) => {
+            buf.extend_from_slice(&T_ARRAY.to_le_bytes());
+            buf.extend_from_slice(&T_STRING.to_le_bytes());
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                write_string(buf, item);
+            }
+        }
+        MetaValue::ArrayU32(items) => {
+            buf.extend_from_slice(&T_ARRAY.to_le_bytes());
+            buf.extend_from_slice(&T_UINT32.to_le_bytes());
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                buf.extend_from_slice(&item.to_le_bytes());
+            }
+        }
+        MetaValue::ArrayF32(items) => {
+            buf.extend_from_slice(&T_ARRAY.to_le_bytes());
+            buf.extend_from_slice(&T_FLOAT32.to_le_bytes());
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                buf.extend_from_slice(&item.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn align_up(value: usize, alignment: usize) -> usize {
+    value.div_ceil(alignment) * alignment
+}
+
+/// Serialize metadata + F32 tensors as GGUF v3 bytes.
+/// `general.alignment` is set automatically if absent.
+pub fn write_gguf_bytes(metadata: &[(String, MetaValue)], tensors: &[Param]) -> Result<Vec<u8>> {
+    let mut metadata: Vec<(String, MetaValue)> = metadata.to_vec();
+    if !metadata.iter().any(|(k, _)| k == "general.alignment") {
+        metadata.push(("general.alignment".into(), MetaValue::U32(ALIGNMENT as u32)));
+    }
+    // Tensor data offsets (aligned, relative to data start).
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cursor = 0usize;
+    for tensor in tensors {
+        cursor = align_up(cursor, ALIGNMENT);
+        offsets.push(cursor);
+        cursor += tensor.data.len() * 4;
+    }
+    let data_len = cursor;
+
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(&VERSION.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+    for (key, value) in &metadata {
+        write_string(&mut buf, key);
+        write_value(&mut buf, value);
+    }
+    for (tensor, offset) in tensors.iter().zip(&offsets) {
+        write_string(&mut buf, &tensor.name);
+        buf.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
+        // ggml convention: dims reversed (ne[0] = fastest-varying).
+        for dim in tensor.shape.iter().rev() {
+            buf.extend_from_slice(&(*dim as u64).to_le_bytes());
+        }
+        buf.extend_from_slice(&TYPE_F32.to_le_bytes());
+        buf.extend_from_slice(&(*offset as u64).to_le_bytes());
+    }
+    let data_start = align_up(buf.len(), ALIGNMENT);
+    buf.resize(data_start, 0);
+    buf.resize(data_start + data_len, 0);
+    for (tensor, offset) in tensors.iter().zip(&offsets) {
+        let start = data_start + offset;
+        for (i, value) in tensor.data.iter().enumerate() {
+            buf[start + i * 4..start + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(buf)
+}
+
+/// Write a GGUF file to `path` (parent dirs created).
+pub fn write_gguf(
+    path: impl AsRef<Path>,
+    metadata: &[(String, MetaValue)],
+    tensors: &[Param],
+) -> Result<()> {
+    let bytes = write_gguf_bytes(metadata, tensors)?;
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        if n > self.bytes.len().saturating_sub(self.pos) {
+            return err("unexpected end of file");
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+    fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+    fn string(&mut self) -> Result<String> {
+        let len = self.u64()?;
+        if len > 64 * 1024 * 1024 {
+            return err(format!("string length {len} is implausible"));
+        }
+        let bytes = self.take(len as usize)?;
+        // GGUF strings are bytes; token strings may be non-UTF8 in
+        // other files. Lossy-convert rather than failing the load.
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+    fn value(&mut self, value_type: u32, depth: usize) -> Result<MetaValue> {
+        if depth > 4 {
+            return err("metadata arrays nested too deep");
+        }
+        Ok(match value_type {
+            0 => MetaValue::U32(self.u8()? as u32),
+            1 => MetaValue::U32(self.u8()? as i8 as i32 as u32),
+            2 => MetaValue::U32(self.u16()? as u32),
+            3 => MetaValue::U32(self.u16()? as i16 as i32 as u32),
+            T_UINT32 => MetaValue::U32(self.u32()?),
+            5 => MetaValue::U32(self.u32()? as i32 as u32),
+            T_FLOAT32 => MetaValue::F32(self.f32()?),
+            T_BOOL => MetaValue::Bool(self.u8()? != 0),
+            T_STRING => MetaValue::Str(self.string()?),
+            T_ARRAY => {
+                let elem_type = self.u32()?;
+                let count = self.u64()?;
+                if count > 16 * 1024 * 1024 {
+                    return err(format!("array length {count} is implausible"));
+                }
+                match elem_type {
+                    T_STRING => {
+                        let mut items = Vec::with_capacity(count as usize);
+                        for _ in 0..count {
+                            items.push(self.string()?);
+                        }
+                        MetaValue::ArrayStr(items)
+                    }
+                    T_FLOAT32 => {
+                        let mut items = Vec::with_capacity(count as usize);
+                        for _ in 0..count {
+                            items.push(self.f32()?);
+                        }
+                        MetaValue::ArrayF32(items)
+                    }
+                    T_UINT32 | 0 | 1 | 2 | 3 | 5 => {
+                        let mut items = Vec::with_capacity(count as usize);
+                        for _ in 0..count {
+                            match self.value(elem_type, depth + 1)? {
+                                MetaValue::U32(v) => items.push(v),
+                                _ => return err("unexpected array element"),
+                            }
+                        }
+                        MetaValue::ArrayU32(items)
+                    }
+                    other => {
+                        // Skip unsupported element arrays by parsing and
+                        // discarding, so foreign GGUF metadata still loads.
+                        for _ in 0..count {
+                            let _ = self.value(other, depth + 1)?;
+                        }
+                        MetaValue::ArrayStr(Vec::new())
+                    }
+                }
+            }
+            T_UINT64 => MetaValue::U64(self.u64()?),
+            11 => MetaValue::U64(self.u64()? as i64 as u64),
+            T_FLOAT64 => MetaValue::F64(self.f64()?),
+            other => return err(format!("unknown metadata value type {other}")),
+        })
+    }
+}
+
+/// Parse GGUF bytes (v2/v3, F32 tensors only — other tensor types give
+/// a clear error rather than garbage weights).
+pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
+    let mut reader = Reader { bytes, pos: 0 };
+    if reader.take(4)? != MAGIC {
+        return err("bad magic, expected GGUF");
+    }
+    let version = reader.u32()?;
+    if version != 2 && version != 3 {
+        return err(format!("unsupported GGUF version {version}"));
+    }
+    let tensor_count = reader.u64()?;
+    let kv_count = reader.u64()?;
+    if tensor_count > 100_000 || kv_count > 100_000 {
+        return err("implausible tensor/metadata counts");
+    }
+    let mut metadata = BTreeMap::new();
+    for _ in 0..kv_count {
+        let key = reader.string()?;
+        let value_type = reader.u32()?;
+        let value = reader.value(value_type, 0)?;
+        metadata.insert(key, value);
+    }
+    struct Info {
+        name: String,
+        shape: Vec<usize>,
+        offset: usize,
+        numel: usize,
+    }
+    let mut infos = Vec::with_capacity(tensor_count as usize);
+    for _ in 0..tensor_count {
+        let name = reader.string()?;
+        let n_dims = reader.u32()? as usize;
+        if n_dims > 8 {
+            return err(format!("tensor {name:?} has {n_dims} dims"));
+        }
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            let dim = reader.u64()?;
+            if dim == 0 || dim > 1_000_000_000 {
+                return err(format!("tensor {name:?} has implausible dim {dim}"));
+            }
+            dims.push(dim as usize);
+        }
+        let tensor_type = reader.u32()?;
+        if tensor_type != TYPE_F32 {
+            return err(format!(
+                "tensor {name:?} has type {tensor_type}; only F32 (0) is supported"
+            ));
+        }
+        let offset = reader.u64()? as usize;
+        let numel = dims.iter().product::<usize>();
+        dims.reverse(); // back to row-major shape
+        infos.push(Info {
+            name,
+            shape: dims,
+            offset,
+            numel,
+        });
+    }
+    let alignment = metadata
+        .get("general.alignment")
+        .and_then(|v| v.as_u32())
+        .unwrap_or(ALIGNMENT as u32) as usize;
+    if alignment == 0 || !alignment.is_power_of_two() || alignment > 4096 {
+        return err(format!("invalid general.alignment {alignment}"));
+    }
+    let data_start = align_up(reader.pos, alignment);
+    let mut tensors = Vec::with_capacity(infos.len());
+    for info in infos {
+        let start = data_start
+            .checked_add(info.offset)
+            .ok_or_else(|| Error::Checkpoint("gguf: tensor offset overflow".into()))?;
+        let byte_len = info
+            .numel
+            .checked_mul(4)
+            .ok_or_else(|| Error::Checkpoint("gguf: tensor size overflow".into()))?;
+        if start
+            .checked_add(byte_len)
+            .is_none_or(|end| end > bytes.len())
+        {
+            return err(format!(
+                "tensor {:?} data extends past end of file",
+                info.name
+            ));
+        }
+        let mut data = Vec::with_capacity(info.numel);
+        for i in 0..info.numel {
+            let b = &bytes[start + i * 4..start + i * 4 + 4];
+            data.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        }
+        tensors.push(Param::new(info.name, info.shape, data)?);
+    }
+    Ok(GgufFile {
+        version,
+        metadata,
+        tensors,
+    })
+}
+
+/// Read and parse a GGUF file.
+pub fn read_gguf(path: impl AsRef<Path>) -> Result<GgufFile> {
+    let bytes = std::fs::read(path)?;
+    parse_gguf_bytes(&bytes)
+}
+
+/// True if the bytes start with the GGUF magic.
+pub fn is_gguf(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
+}
+
+// ------------------------------------------------- model <-> GGUF mapping
+
+fn meta_str(key: &str, value: &str) -> (String, MetaValue) {
+    (key.into(), MetaValue::Str(value.into()))
+}
+fn meta_u32(key: &str, value: usize) -> (String, MetaValue) {
+    (key.into(), MetaValue::U32(value as u32))
+}
+fn meta_strs(key: &str, values: &[String]) -> (String, MetaValue) {
+    (key.into(), MetaValue::ArrayStr(values.to_vec()))
+}
+fn meta_f32s(key: &str, values: &[f32]) -> (String, MetaValue) {
+    (key.into(), MetaValue::ArrayF32(values.to_vec()))
+}
+
+fn require<'a>(file: &'a GgufFile, key: &str) -> Result<&'a MetaValue> {
+    file.metadata
+        .get(key)
+        .ok_or_else(|| Error::Checkpoint(format!("gguf: missing metadata {key:?}")))
+}
+fn require_str(file: &GgufFile, key: &str) -> Result<String> {
+    require(file, key)?
+        .as_str()
+        .map(|s| s.to_owned())
+        .ok_or_else(|| Error::Checkpoint(format!("gguf: metadata {key:?} must be a string")))
+}
+fn require_u32(file: &GgufFile, key: &str) -> Result<usize> {
+    require(file, key)?
+        .as_u32()
+        .map(|v| v as usize)
+        .ok_or_else(|| Error::Checkpoint(format!("gguf: metadata {key:?} must be an integer")))
+}
+fn require_strs(file: &GgufFile, key: &str) -> Result<Vec<String>> {
+    require(file, key)?
+        .as_str_array()
+        .map(|v| v.to_vec())
+        .ok_or_else(|| Error::Checkpoint(format!("gguf: metadata {key:?} must be a string array")))
+}
+fn require_f32s(file: &GgufFile, key: &str) -> Result<Vec<f32>> {
+    require(file, key)?
+        .as_f32_array()
+        .map(|v| v.to_vec())
+        .ok_or_else(|| Error::Checkpoint(format!("gguf: metadata {key:?} must be a float array")))
+}
+
+/// Save an MLP model as GGUF (`general.architecture = "mmte-mlp"`).
+pub fn save_mlp_gguf(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
+    let metadata = vec![
+        meta_str("general.architecture", "mmte-mlp"),
+        meta_str("general.name", &model.label_name),
+        meta_str(
+            "mmte.task",
+            if model.classification {
+                "classification"
+            } else {
+                "regression"
+            },
+        ),
+        meta_str("mmte.activation", model.activation.name()),
+        (
+            "mmte.sizes".into(),
+            MetaValue::ArrayU32(model.sizes.iter().map(|s| *s as u32).collect()),
+        ),
+        meta_strs("mmte.feature_names", &model.feature_names),
+        meta_str("mmte.label_name", &model.label_name),
+        meta_strs("mmte.class_names", &model.class_names),
+        meta_strs("mmte.output_names", &model.output_names),
+        meta_f32s("mmte.standardization.mean", &model.mean),
+        meta_f32s("mmte.standardization.std", &model.std),
+        meta_f32s("mmte.target_standardization.mean", &model.target_mean),
+        meta_f32s("mmte.target_standardization.std", &model.target_std),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        (
+            "mmte.has_final_accuracy".into(),
+            MetaValue::Bool(model.final_accuracy.is_some()),
+        ),
+        (
+            "mmte.final_accuracy".into(),
+            MetaValue::F64(model.final_accuracy.unwrap_or(0.0)),
+        ),
+    ];
+    write_gguf(path, &metadata, &model.params)
+}
+
+pub fn mlp_from_gguf(file: &GgufFile) -> Result<ModelFile> {
+    let task = require_str(file, "mmte.task")?;
+    let classification = match task.as_str() {
+        "classification" => true,
+        "regression" => false,
+        other => return err(format!("unknown mmte.task {other:?}")),
+    };
+    let activation_name = require_str(file, "mmte.activation")?;
+    let activation = Activation::from_name(&activation_name).ok_or_else(|| {
+        Error::Checkpoint(format!("gguf: unknown activation {activation_name:?}"))
+    })?;
+    let sizes = require(file, "mmte.sizes")?
+        .as_u32_array()
+        .map(|v| v.iter().map(|s| *s as usize).collect::<Vec<_>>())
+        .ok_or_else(|| Error::Checkpoint("gguf: mmte.sizes must be an integer array".into()))?;
+    let has_accuracy = require(file, "mmte.has_final_accuracy")?
+        .as_bool()
+        .unwrap_or(false);
+    let model = ModelFile {
+        sizes,
+        activation,
+        classification,
+        feature_names: require_strs(file, "mmte.feature_names")?,
+        label_name: require_str(file, "mmte.label_name")?,
+        class_names: require_strs(file, "mmte.class_names")?,
+        output_names: require_strs(file, "mmte.output_names")?,
+        mean: require_f32s(file, "mmte.standardization.mean")?,
+        std: require_f32s(file, "mmte.standardization.std")?,
+        target_mean: require_f32s(file, "mmte.target_standardization.mean")?,
+        target_std: require_f32s(file, "mmte.target_standardization.std")?,
+        final_loss: require(file, "mmte.final_loss")?.as_f64().unwrap_or(0.0),
+        final_accuracy: if has_accuracy {
+            require(file, "mmte.final_accuracy")?.as_f64()
+        } else {
+            None
+        },
+        params: file.tensors.clone(),
+    };
+    if model.mean.len() != model.feature_names.len() || model.std.len() != model.feature_names.len()
+    {
+        return err("standardization stats do not match feature names");
+    }
+    model.to_mlp()?; // validate architecture vs tensors
+    Ok(model)
+}
+
+/// Save a text (GPT) model as GGUF (`general.architecture = "mmte-gpt"`).
+/// Tokenizer merges are stored in `tokenizer.ggml.merges` ("a b" pairs)
+/// and the vocab size in `tokenizer.ggml.tokens` length terms
+/// (`mmte.vocab_size`), so the file is self-contained for this engine.
+pub fn save_text_gguf(path: impl AsRef<Path>, model: &TextModelFile) -> Result<()> {
+    let merges: Vec<String> = model
+        .merges
+        .iter()
+        .map(|(a, b)| format!("{a} {b}"))
+        .collect();
+    let metadata = vec![
+        meta_str("general.architecture", "mmte-gpt"),
+        meta_str("general.name", "mm-ai-train-engine text model"),
+        meta_u32("mmte-gpt.context_length", model.config.context),
+        meta_u32("mmte-gpt.embedding_length", model.config.d_model),
+        meta_u32("mmte-gpt.block_count", model.config.n_layer),
+        meta_u32("mmte-gpt.attention.head_count", model.config.n_head),
+        meta_u32("mmte.vocab_size", model.config.vocab_size),
+        meta_str("tokenizer.ggml.model", "mmte-bpe"),
+        meta_strs("tokenizer.ggml.merges", &merges),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        meta_u32("mmte.train_tokens", model.train_tokens),
+    ];
+    write_gguf(path, &metadata, &model.params)
+}
+
+pub fn text_from_gguf(file: &GgufFile) -> Result<TextModelFile> {
+    let config = GptConfig {
+        vocab_size: require_u32(file, "mmte.vocab_size")?,
+        context: require_u32(file, "mmte-gpt.context_length")?,
+        d_model: require_u32(file, "mmte-gpt.embedding_length")?,
+        n_layer: require_u32(file, "mmte-gpt.block_count")?,
+        n_head: require_u32(file, "mmte-gpt.attention.head_count")?,
+    };
+    config.validate()?;
+    let merge_strings = require_strs(file, "tokenizer.ggml.merges")?;
+    let mut merges = Vec::with_capacity(merge_strings.len());
+    for entry in &merge_strings {
+        let mut parts = entry.split_whitespace();
+        let a: usize = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| Error::Checkpoint(format!("gguf: bad merge entry {entry:?}")))?;
+        let b: usize = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| Error::Checkpoint(format!("gguf: bad merge entry {entry:?}")))?;
+        merges.push((a, b));
+    }
+    let model = TextModelFile {
+        config,
+        merges,
+        final_loss: require(file, "mmte.final_loss")?.as_f64().unwrap_or(0.0),
+        train_tokens: require_u32(file, "mmte.train_tokens")?,
+        params: file.tensors.clone(),
+    };
+    model.tokenizer()?;
+    model.to_gpt()?;
+    Ok(model)
+}
+
+/// Save an image (CNN) model as GGUF (`general.architecture = "mmte-cnn"`).
+pub fn save_image_gguf(path: impl AsRef<Path>, model: &ImageModelFile) -> Result<()> {
+    let metadata = vec![
+        meta_str("general.architecture", "mmte-cnn"),
+        meta_str("general.name", "mm-ai-train-engine image model"),
+        meta_u32("mmte.input_size", model.config.input_size),
+        meta_u32("mmte.channels1", model.config.channels1),
+        meta_u32("mmte.channels2", model.config.channels2),
+        meta_u32("mmte.num_classes", model.config.num_classes),
+        meta_strs("mmte.class_names", &model.class_names),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        (
+            "mmte.has_final_accuracy".into(),
+            MetaValue::Bool(model.final_accuracy.is_some()),
+        ),
+        (
+            "mmte.final_accuracy".into(),
+            MetaValue::F64(model.final_accuracy.unwrap_or(0.0)),
+        ),
+        meta_u32("mmte.train_images", model.train_images),
+    ];
+    write_gguf(path, &metadata, &model.params)
+}
+
+pub fn image_from_gguf(file: &GgufFile) -> Result<ImageModelFile> {
+    let config = CnnConfig {
+        input_size: require_u32(file, "mmte.input_size")?,
+        channels1: require_u32(file, "mmte.channels1")?,
+        channels2: require_u32(file, "mmte.channels2")?,
+        num_classes: require_u32(file, "mmte.num_classes")?,
+    };
+    config.validate()?;
+    let has_accuracy = require(file, "mmte.has_final_accuracy")?
+        .as_bool()
+        .unwrap_or(false);
+    let model = ImageModelFile {
+        config,
+        class_names: require_strs(file, "mmte.class_names")?,
+        final_loss: require(file, "mmte.final_loss")?.as_f64().unwrap_or(0.0),
+        final_accuracy: if has_accuracy {
+            require(file, "mmte.final_accuracy")?.as_f64()
+        } else {
+            None
+        },
+        train_images: require_u32(file, "mmte.train_images")?,
+        params: file.tensors.clone(),
+    };
+    model.to_cnn()?;
+    Ok(model)
+}
+
+/// Architecture string of a GGUF file, if present.
+pub fn architecture(file: &GgufFile) -> Option<&str> {
+    file.metadata
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tensors() -> Vec<Param> {
+        vec![
+            Param::new(
+                "layer0.weight",
+                vec![2, 3],
+                vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            )
+            .unwrap(),
+            Param::new("layer0.bias", vec![3], vec![0.5, -0.5, 1.5]).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn gguf_round_trip_header_metadata_tensors() {
+        let metadata = vec![
+            meta_str("general.architecture", "mmte-mlp"),
+            meta_u32("mmte-gpt.context_length", 128),
+            ("mmte.final_loss".into(), MetaValue::F64(0.25)),
+            ("flag".into(), MetaValue::Bool(true)),
+            meta_strs("names", &["alpha".into(), "မြန်မာ".into()]),
+            meta_f32s("stats", &[1.5, -2.5]),
+        ];
+        let bytes = write_gguf_bytes(&metadata, &sample_tensors()).unwrap();
+        assert!(is_gguf(&bytes));
+        assert_eq!(&bytes[0..4], b"GGUF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 3);
+        let file = parse_gguf_bytes(&bytes).unwrap();
+        assert_eq!(file.version, 3);
+        assert_eq!(architecture(&file), Some("mmte-mlp"));
+        assert_eq!(file.metadata["mmte-gpt.context_length"].as_u32(), Some(128));
+        assert_eq!(file.metadata["names"].as_str_array().unwrap()[1], "မြန်မာ");
+        assert_eq!(file.tensors.len(), 2);
+        assert_eq!(file.tensors[0].shape, vec![2, 3]);
+        assert_eq!(file.tensors[0].data, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(file.tensors[1].data, vec![0.5, -0.5, 1.5]);
+        // Tensor data starts at a 32-byte aligned offset.
+        assert_eq!(file.metadata["general.alignment"].as_u32(), Some(32));
+    }
+
+    #[test]
+    fn gguf_rejects_corrupted_files() {
+        let bytes = write_gguf_bytes(&[], &sample_tensors()).unwrap();
+        assert!(parse_gguf_bytes(b"NOPE....").is_err());
+        assert!(parse_gguf_bytes(&bytes[..10]).is_err());
+        assert!(parse_gguf_bytes(&bytes[..bytes.len() - 4]).is_err());
+        let mut bad_version = bytes.clone();
+        bad_version[4] = 99;
+        assert!(parse_gguf_bytes(&bad_version).is_err());
+    }
+}

@@ -47,7 +47,7 @@ COMMANDS:
     demo-image Synthetic shapes CNN demo            (shapes demo စမ်းရန်)
     predict   Predict with a trained model          (ခန့်မှန်းရန်)
     inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
-    export    Convert model file bin <-> json       (model file export လုပ်ရန်)
+    export    Convert model file bin/json/gguf       (model file export လုပ်ရန်)
     bot       Interactive prediction bot            (bot အနေနဲ့ စမ်းရန်)
     demo      XOR end-to-end demo                   (စမ်းသပ် demo)
 
@@ -83,7 +83,9 @@ OPTIONS:
     --output-name <names> Regression output name(s), comma-separated, e.g. \"price\"
                          (stored in the model, shown by predict/inspect/bot)
     --out <path>         Model file to write, any name/path [default: model.bin]
-                         .json extension writes human-readable JSON weights+metadata;
+                         .json writes human-readable JSON, .gguf writes a GGUF v3
+                         container (custom mmte-* architecture: this engine reads
+                         it back; llama.cpp will not run it yet);
                          anything else writes the binary format. Parent folders
                          are created if needed.
 
@@ -130,11 +132,11 @@ USAGE:
     mm-ai-train demo
 ";
 
-const EXPORT_HELP: &str = "mm-ai-train export — convert a model file between binary and JSON
+const EXPORT_HELP: &str = "mm-ai-train export — convert a model file between binary, JSON and GGUF
 Model file ကို bin ကနေ json (သို့) json ကနေ bin ပြောင်းပေးပါတယ်။
 
 USAGE:
-    mm-ai-train export --model <in.bin|in.json> --out <out.json|out.bin>
+    mm-ai-train export --model <in.bin|in.json|in.gguf> --out <out.json|out.bin|out.gguf>
 
 The exported file is self-contained: weights + architecture + feature
 names + normalization + output spec (classes / output names). predict,
@@ -142,6 +144,11 @@ inspect and bot can load either format.
 
 EXAMPLE:
     mm-ai-train export --model my-model.bin --out my-model.json
+    mm-ai-train export --model qa-model.bin --out qa-model.gguf
+
+GGUF note: .gguf is the real GGUF v3 container, but the architecture
+is custom (mmte-mlp/mmte-gpt/mmte-cnn), so llama.cpp/other GGUF
+runners will not run it yet — this engine reads/writes it.
 ";
 
 const BOT_HELP: &str = "mm-ai-train bot — interactive prediction bot from a trained model
@@ -174,7 +181,8 @@ DATA:
 OPTIONS:
     --data <path>     Training file (.txt, .jsonl or .pdf) [required]
     --out <path>      Model file to write [default: text-model.bin]
-                      .json extension writes human-readable JSON
+                      .json writes human-readable JSON, .gguf writes GGUF v3
+                      (custom mmte-gpt architecture; see export --help)
     --epochs <n>      Training epochs [default: 30]
     --layers <n>      Transformer blocks [default: 2]
     --heads <n>       Attention heads [default: 4]

@@ -708,7 +708,14 @@ fn json_as_usize_list(value: &Json, field: &str) -> Result<Vec<usize>> {
 /// Load a [`ModelFile`] from JSON written by [`save_model_json`].
 pub fn load_model_json(path: impl AsRef<Path>) -> Result<ModelFile> {
     let text = std::fs::read_to_string(path)?;
-    let value = parse_json_document(&text)?;
+    parse_model_json(&text)
+}
+
+/// Parse a [`ModelFile`] from a JSON string (same format as
+/// [`save_model_json`]). Used by the FFI layer, where the model arrives
+/// as a string rather than a file.
+pub fn parse_model_json(text: &str) -> Result<ModelFile> {
+    let value = parse_json_document(text)?;
     let obj = match &value {
         Json::Obj(entries) => entries,
         _ => return json_err("model json: top level must be an object"),
@@ -791,16 +798,20 @@ pub fn load_model_json(path: impl AsRef<Path>) -> Result<ModelFile> {
     })
 }
 
+fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
 /// Save a model choosing format by extension: `.json` writes human-readable
-/// JSON, anything else writes the binary MMT1 format. Parent directories
-/// are created if needed.
+/// JSON, `.gguf` writes a GGUF v3 container, anything else writes the
+/// binary MMT1 format. Parent directories are created if needed.
 pub fn save_model_any(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
     let path = path.as_ref();
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
+    if has_extension(path, "gguf") {
+        crate::gguf::save_mlp_gguf(path, model)
+    } else if has_extension(path, "json") {
         save_model_json(path, model)
     } else {
         save_model(path, model)
@@ -819,6 +830,9 @@ pub fn load_model_any(path: impl AsRef<Path>) -> Result<ModelFile> {
         return load_model_json(path);
     }
     let bytes = std::fs::read(path)?;
+    if crate::gguf::is_gguf(&bytes) {
+        return crate::gguf::mlp_from_gguf(&crate::gguf::parse_gguf_bytes(&bytes)?);
+    }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
         return load_model_json(path);
     }
@@ -1119,14 +1133,13 @@ pub fn load_text_model_json(path: impl AsRef<Path>) -> Result<TextModelFile> {
     Ok(model)
 }
 
-/// Save a text model choosing format by extension (`.json` = JSON).
+/// Save a text model choosing format by extension (`.json` = JSON,
+/// `.gguf` = GGUF v3 container, otherwise binary MMG1).
 pub fn save_text_model_any(path: impl AsRef<Path>, model: &TextModelFile) -> Result<()> {
     let path = path.as_ref();
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
+    if has_extension(path, "gguf") {
+        crate::gguf::save_text_gguf(path, model)
+    } else if has_extension(path, "json") {
         save_text_model_json(path, model)
     } else {
         save_text_model(path, model)
@@ -1144,6 +1157,9 @@ pub fn load_text_model_any(path: impl AsRef<Path>) -> Result<TextModelFile> {
         return load_text_model_json(path);
     }
     let bytes = std::fs::read(path)?;
+    if crate::gguf::is_gguf(&bytes) {
+        return crate::gguf::text_from_gguf(&crate::gguf::parse_gguf_bytes(&bytes)?);
+    }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
         return load_text_model_json(path);
     }
@@ -1165,6 +1181,20 @@ pub enum AnyModelFile {
 pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
     let path = path.as_ref();
     let bytes = std::fs::read(path)?;
+    if crate::gguf::is_gguf(&bytes) {
+        let file = crate::gguf::parse_gguf_bytes(&bytes)?;
+        return match crate::gguf::architecture(&file) {
+            Some("mmte-mlp") => Ok(AnyModelFile::Mlp(crate::gguf::mlp_from_gguf(&file)?)),
+            Some("mmte-gpt") => Ok(AnyModelFile::Text(crate::gguf::text_from_gguf(&file)?)),
+            Some("mmte-cnn") => Ok(AnyModelFile::Image(crate::gguf::image_from_gguf(&file)?)),
+            Some(other) => Err(Error::Checkpoint(format!(
+                "gguf: architecture {other:?} is not an Mm AI Train Engine model                  (expected mmte-mlp/mmte-gpt/mmte-cnn); other GGUF runners' models                  cannot be loaded by this engine"
+            ))),
+            None => Err(Error::Checkpoint(
+                "gguf: missing general.architecture metadata".into(),
+            )),
+        };
+    }
     if bytes.starts_with(IMAGE_MODEL_MAGIC) {
         return Ok(AnyModelFile::Image(load_image_model(path)?));
     }
@@ -1434,11 +1464,9 @@ pub fn load_image_model_json(path: impl AsRef<Path>) -> Result<ImageModelFile> {
 /// Save an image model choosing format by extension (`.json` = JSON).
 pub fn save_image_model_any(path: impl AsRef<Path>, model: &ImageModelFile) -> Result<()> {
     let path = path.as_ref();
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
+    if has_extension(path, "gguf") {
+        crate::gguf::save_image_gguf(path, model)
+    } else if has_extension(path, "json") {
         save_image_model_json(path, model)
     } else {
         save_image_model(path, model)
@@ -1456,6 +1484,9 @@ pub fn load_image_model_any(path: impl AsRef<Path>) -> Result<ImageModelFile> {
         return load_image_model_json(path);
     }
     let bytes = std::fs::read(path)?;
+    if crate::gguf::is_gguf(&bytes) {
+        return crate::gguf::image_from_gguf(&crate::gguf::parse_gguf_bytes(&bytes)?);
+    }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
         return load_image_model_json(path);
     }

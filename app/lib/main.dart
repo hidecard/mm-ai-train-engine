@@ -1,6 +1,10 @@
 /// Mm AI Train Engine app: Train page + Bot page.
 ///
-/// Train really trains on-device (pure Dart MLP + Adam, see trainer.dart).
+/// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
+/// (see trainer.dart); Text Q&A mode trains a tiny GPT through the
+/// Rust engine (`mmte_train_text_json`, in a background isolate)
+/// when the native library is present, and explains clearly when
+/// it is not — there is no fake Dart GPT.
 /// Bot chats with the active model: bundled sample, imported JSON, or the
 /// model just trained on the Train page (MLP feature Q&A, pure Dart with
 /// optional Rust prediction). It can also pick a GGUF text model and do
@@ -11,6 +15,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert' show utf8;
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
@@ -28,8 +33,11 @@ import 'trainer.dart';
 /// failure so the caller can show the message. Injectable so widget
 /// tests can fake saving without a platform channel. (Uint8List
 /// comes from flutter/services.dart.)
-typedef BytesFileSaver = Future<String?> Function(
-    {required String fileName, required Uint8List bytes});
+typedef BytesFileSaver =
+    Future<String?> Function({
+      required String fileName,
+      required Uint8List bytes,
+    });
 
 /// Default [BytesFileSaver] backed by file_picker's save dialog,
 /// the byte twin of `saveTextFileWithFilePicker` in pick_file.dart:
@@ -54,18 +62,18 @@ void main() {
   // with nothing visible to diagnose).
   FlutterError.onError = FlutterError.presentError;
   ErrorWidget.builder = (details) => Directionality(
-        textDirection: TextDirection.ltr,
-        child: Material(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: SingleChildScrollView(
-              child: Text(
-                'Mm AI Train Engine hit an error:\n\n${details.exceptionAsString()}',
-              ),
-            ),
+    textDirection: TextDirection.ltr,
+    child: Material(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: SingleChildScrollView(
+          child: Text(
+            'Mm AI Train Engine hit an error:\n\n${details.exceptionAsString()}',
           ),
         ),
-      );
+      ),
+    ),
+  );
   runZonedGuarded(
     () => runApp(const MmApp()),
     (error, stack) => debugPrint('Uncaught error: $error\n$stack'),
@@ -81,19 +89,25 @@ class MmApp extends StatelessWidget {
     this.saveBytesFile = saveBytesFileWithFilePicker,
     this.exportGguf = exportGgufWithRustEngine,
     this.chatEngine,
+    this.textTrainRunner,
   });
 
   /// Injectable so widget tests can fake picking/saving (no platform
-  /// channel), GGUF export and text chat (no native library).
-  /// [chatEngine] null means: use the Rust engine when its native
-  /// library loaded with chat support, else text Q&A is unavailable
-  /// (the Bot page says so and the MLP bot keeps working).
+  /// channel), GGUF export, text chat and text training (no native
+  /// library). [chatEngine] null means: use the Rust engine when
+  /// its native library loaded with chat support, else text Q&A is
+  /// unavailable (the Bot page says so and the MLP bot keeps
+  /// working). [textTrainRunner] null means: train text models
+  /// with the Rust engine in a background isolate when its native
+  /// library loaded with training support, else the Train page
+  /// says so and CSV training keeps working.
   final TextFilePicker pickTextFile;
   final BytesFilePicker pickBytesFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
   final GgufExporter exportGguf;
   final ChatEngine? chatEngine;
+  final TextTrainRunner? textTrainRunner;
 
   @override
   Widget build(BuildContext context) {
@@ -105,7 +119,9 @@ class MmApp extends StatelessWidget {
       ),
       darkTheme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
-            seedColor: Colors.teal, brightness: Brightness.dark),
+          seedColor: Colors.teal,
+          brightness: Brightness.dark,
+        ),
         useMaterial3: true,
       ),
       themeMode: ThemeMode.system,
@@ -116,6 +132,7 @@ class MmApp extends StatelessWidget {
         saveBytesFile: saveBytesFile,
         exportGguf: exportGguf,
         chatEngine: chatEngine,
+        textTrainRunner: textTrainRunner,
       ),
     );
   }
@@ -130,6 +147,7 @@ class HomePage extends StatefulWidget {
     this.saveBytesFile = saveBytesFileWithFilePicker,
     this.exportGguf = exportGgufWithRustEngine,
     this.chatEngine,
+    this.textTrainRunner,
   });
 
   final TextFilePicker pickTextFile;
@@ -138,6 +156,7 @@ class HomePage extends StatefulWidget {
   final BytesFileSaver saveBytesFile;
   final GgufExporter exportGguf;
   final ChatEngine? chatEngine;
+  final TextTrainRunner? textTrainRunner;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -148,6 +167,13 @@ class _HomePageState extends State<HomePage> {
   MmModel? _activeModel;
   String _activeModelName = 'Bundled sample model';
   String? _loadError;
+
+  // Text model trained on the Train page, handed to the Bot page
+  // for chat mode. The revision bumps on every hand-off so Bot
+  // re-enters chat even for the same bytes.
+  Uint8List? _textModelBytes;
+  String? _textModelName;
+  int _textModelRevision = 0;
 
   @override
   void initState() {
@@ -176,15 +202,26 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _useTextInBot(Uint8List ggufBytes, String name) {
+    setState(() {
+      _textModelBytes = ggufBytes;
+      _textModelName = name;
+      _textModelRevision++;
+      _index = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
       TrainPage(
         onUseInBot: _useInBot,
+        onUseTextInBot: _useTextInBot,
         pickTextFile: widget.pickTextFile,
         saveTextFile: widget.saveTextFile,
         saveBytesFile: widget.saveBytesFile,
         exportGguf: widget.exportGguf,
+        textTrainRunner: widget.textTrainRunner,
       ),
       BotPage(
         model: _activeModel,
@@ -193,6 +230,9 @@ class _HomePageState extends State<HomePage> {
         pickTextFile: widget.pickTextFile,
         pickBytesFile: widget.pickBytesFile,
         chatEngine: widget.chatEngine,
+        externalTextModelBytes: _textModelBytes,
+        externalTextModelName: _textModelName,
+        externalTextModelRevision: _textModelRevision,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -211,13 +251,19 @@ class _HomePageState extends State<HomePage> {
                   labelType: NavigationRailLabelType.all,
                   destinations: const [
                     NavigationRailDestination(
-                        icon: Icon(Icons.school), label: Text('Train')),
+                      icon: Icon(Icons.school),
+                      label: Text('Train'),
+                    ),
                     NavigationRailDestination(
-                        icon: Icon(Icons.chat_bubble), label: Text('Bot')),
+                      icon: Icon(Icons.chat_bubble),
+                      label: Text('Bot'),
+                    ),
                   ],
                 ),
                 const VerticalDivider(width: 1),
-                Expanded(child: IndexedStack(index: _index, children: pages)),
+                Expanded(
+                  child: IndexedStack(index: _index, children: pages),
+                ),
               ],
             )
           : IndexedStack(index: _index, children: pages),
@@ -227,10 +273,11 @@ class _HomePageState extends State<HomePage> {
               selectedIndex: _index,
               onDestinationSelected: (i) => setState(() => _index = i),
               destinations: const [
+                NavigationDestination(icon: Icon(Icons.school), label: 'Train'),
                 NavigationDestination(
-                    icon: Icon(Icons.school), label: 'Train'),
-                NavigationDestination(
-                    icon: Icon(Icons.chat_bubble), label: 'Bot'),
+                  icon: Icon(Icons.chat_bubble),
+                  label: 'Bot',
+                ),
               ],
             ),
     );
@@ -239,16 +286,25 @@ class _HomePageState extends State<HomePage> {
 
 // ---------------------------------------------------------------- Train page
 
+enum _TrainMode { csv, textQa }
+
 class TrainPage extends StatefulWidget {
   const TrainPage({
     super.key,
     required this.onUseInBot,
+    this.onUseTextInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
     this.exportGguf = exportGgufWithRustEngine,
+    this.textTrainRunner,
+    this.textTrainAvailable,
   });
   final void Function(MmModel model, String name) onUseInBot;
+
+  /// Hand a trained text GGUF to the Bot page's chat mode.
+  /// Null hides that button (direct TrainPage use in tests).
+  final void Function(Uint8List ggufBytes, String name)? onUseTextInBot;
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
@@ -257,6 +313,16 @@ class TrainPage extends StatefulWidget {
   /// build is unavailable (the button then explains and points at
   /// JSON save instead of failing silently).
   final GgufExporter exportGguf;
+
+  /// Text training runner; null = the Rust engine in a background
+  /// isolate ([trainTextInIsolate]). Injectable for widget tests.
+  final TextTrainRunner? textTrainRunner;
+
+  /// Override for whether text training is available; null =
+  /// available when a runner is injected or the Rust library
+  /// loaded with `mmte_train_text_json`. Tests use this to show
+  /// the no-Rust-engine fallback deterministically.
+  final bool? textTrainAvailable;
 
   @override
   State<TrainPage> createState() => _TrainPageState();
@@ -282,6 +348,25 @@ class _TrainPageState extends State<TrainPage> {
   MmModel? _trainedModel;
   String? _trainError;
 
+  // Text Q&A mode state.
+  _TrainMode _mode = _TrainMode.csv;
+  final _qaController = TextEditingController();
+  final _qaModelNameController = TextEditingController(text: 'My Q&A model');
+  String _qaFormat = 'qa'; // 'qa' (JSONL) | 'text' (plain text)
+  String? _pickedQaName;
+  double _qaEpochs = 60;
+  bool _textTraining = false;
+  RustTextTrainResult? _textTrainResult;
+  String? _textTrainError;
+
+  bool get _textTrainAvailable =>
+      widget.textTrainAvailable ??
+      (widget.textTrainRunner != null ||
+          (RustEngine.tryLoad()?.canTrainText ?? false));
+
+  TextTrainRunner get _textTrainRunner =>
+      widget.textTrainRunner ?? trainTextInIsolate;
+
   @override
   void dispose() {
     for (final c in [
@@ -292,6 +377,8 @@ class _TrainPageState extends State<TrainPage> {
       _epochsController,
       _lrController,
       _modelNameController,
+      _qaController,
+      _qaModelNameController,
     ]) {
       c.dispose();
     }
@@ -330,8 +417,9 @@ class _TrainPageState extends State<TrainPage> {
       picked = await widget.pickTextFile(extensions: const ['csv', 'txt']);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not pick CSV file: $e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick CSV file: $e')));
       }
       return;
     }
@@ -393,7 +481,9 @@ class _TrainPageState extends State<TrainPage> {
       if (last != null && mounted) {
         setState(() {
           _trainedModel = trainer.toModel(
-              finalLoss: last!.loss, finalAccuracy: last.accuracy);
+            finalLoss: last!.loss,
+            finalAccuracy: last.accuracy,
+          );
         });
       }
     } catch (e) {
@@ -433,8 +523,8 @@ class _TrainPageState extends State<TrainPage> {
   }
 
   /// Suggested file name base from the model name, made file-safe.
-  String _suggestedBaseName() {
-    final base = _modelNameController.text
+  String _suggestedBaseName([TextEditingController? controller]) {
+    final base = (controller ?? _modelNameController).text
         .trim()
         .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-')
         .replaceAll(RegExp(r'^-+|-+$'), '');
@@ -454,13 +544,15 @@ class _TrainPageState extends State<TrainPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not save model file: $e')));
+          SnackBar(content: Text('Could not save model file: $e')),
+        );
       }
       return;
     }
     if (savedPath == null || !mounted) return; // cancelled: change nothing
-    ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Saved model JSON to $savedPath')));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('Saved model JSON to $savedPath')));
   }
 
   Future<void> _saveGguf() async {
@@ -476,43 +568,409 @@ class _TrainPageState extends State<TrainPage> {
     if (bytes == null || bytes.isEmpty) {
       // No Rust engine build in this install (or export failed):
       // say so plainly and point at JSON save, which always works.
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        duration: Duration(seconds: 6),
-        content: Text(
-          'GGUF သိမ်းရန် Rust engine build လိုပါတယ်။ '
-          'GGUF save needs the Rust engine build — '
-          'JSON save still works (Save model JSON file).',
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 6),
+          content: Text(
+            'GGUF သိမ်းရန် Rust engine build လိုပါတယ်။ '
+            'GGUF save needs the Rust engine build — '
+            'JSON save still works (Save model JSON file).',
+          ),
         ),
-      ));
+      );
       return;
     }
     final fileName = '${_suggestedBaseName()}.gguf';
     final String? savedPath;
     try {
-      savedPath =
-          await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not save GGUF file: $e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
       }
       return;
     }
     if (savedPath == null || !mounted) return; // cancelled: change nothing
-    ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Saved model GGUF to $savedPath')));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('Saved model GGUF to $savedPath')));
+  }
+
+  // ------------------------------------------------------- Text Q&A mode
+
+  /// Sample Q&A the button loads (JSONL, English + Myanmar) — the
+  /// same shape `mm-ai-train train-text --data qa.jsonl` trains on.
+  static const String _sampleQa =
+      '{"question": "What is the capital of Myanmar?", "answer": "The capital of Myanmar is Naypyidaw."}\n'
+      '{"question": "What is the biggest city in Myanmar?", "answer": "The biggest city in Myanmar is Yangon."}\n'
+      '{"question": "Where does the sun rise?", "answer": "The sun rises in the east."}\n'
+      '{"question": "Where does the sun set?", "answer": "The sun sets in the west."}\n'
+      '{"question": "What do cats eat?", "answer": "Cats eat fish."}\n'
+      '{"question": "What is the main food of Myanmar?", "answer": "The main food of Myanmar is rice."}\n'
+      '{"question": "မြန်မာနိုင်ငံ၏ မြို့တော်က ဘာလဲ?", "answer": "မြန်မာနိုင်ငံ၏ မြို့တော်သည် နေပြည်တော် ဖြစ်သည်။"}\n'
+      '{"question": "မြန်မာနိုင်ငံ၏ အကြီးဆုံးမြို့က ဘာလဲ?", "answer": "မြန်မာနိုင်ငံ၏ အကြီးဆုံးမြို့သည် ရန်ကုန်မြို့ ဖြစ်သည်။"}\n'
+      '{"question": "နေက ဘယ်ဘက်က ထွက်သလဲ?", "answer": "နေသည် အရှေ့ဘက်မှ ထွက်သည်။"}\n'
+      '{"question": "မင်္ဂလာပါ", "answer": "မင်္ဂလာပါ။ နေကောင်းပါသလား?"}\n'
+      '{"question": "Hello", "answer": "Hello! How are you?"}\n'
+      '{"question": "What is Mm AI Train Engine?", "answer": "Mm AI Train Engine is a free offline AI training engine."}';
+
+  void _loadSampleQa() {
+    setState(() {
+      _qaController.text = _sampleQa;
+      _qaFormat = 'qa';
+      _pickedQaName = null;
+      _textTrainResult = null;
+      _textTrainError = null;
+    });
+  }
+
+  Future<void> _pickQaFile() async {
+    final PickedTextFile? picked;
+    try {
+      picked = await widget.pickTextFile(
+        extensions: const ['jsonl', 'ndjson', 'txt'],
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick Q&A file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    setState(() {
+      _qaController.text = file.text;
+      _pickedQaName = file.name;
+      // A .txt that is not JSONL is plain text; .jsonl is Q&A.
+      _qaFormat =
+          (file.name.toLowerCase().endsWith('.txt') &&
+              !file.text.trimLeft().startsWith('{'))
+          ? 'text'
+          : 'qa';
+      _textTrainResult = null;
+      _textTrainError = null;
+    });
+  }
+
+  Future<void> _trainText() async {
+    final data = _qaController.text;
+    if (data.trim().isEmpty) {
+      setState(
+        () => _textTrainError =
+            'Q&A data အရင် ထည့်ပါ။ Paste Q&A data or load the sample first.',
+      );
+      return;
+    }
+    // Same 256 KB on-device cap the native side enforces; check
+    // here too so the message is instant instead of after a round
+    // trip through the isolate.
+    final dataBytes = utf8.encode(data).length;
+    if (dataBytes > 256 * 1024) {
+      setState(
+        () => _textTrainError =
+            'Data က 256 KB ထက် ကြီးနေပါတယ် ($dataBytes bytes)။ '
+            'Data is $dataBytes bytes, over the 256 KB on-device '
+            'limit — use fewer pairs, or train larger data with '
+            'the CLI (mm-ai-train train-text).',
+      );
+      return;
+    }
+    setState(() {
+      _textTraining = true;
+      _textTrainResult = null;
+      _textTrainError = null;
+    });
+    RustTextTrainResult result;
+    try {
+      // Background isolate (default runner): the synchronous
+      // native training never blocks the UI.
+      result = await _textTrainRunner(
+        encodeTextTrainRequest(
+          data: data,
+          format: _qaFormat,
+          epochs: _qaEpochs.round(),
+        ),
+      );
+    } catch (e) {
+      result = RustTextTrainResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _textTraining = false;
+      if (result.ok) {
+        _textTrainResult = result;
+      } else {
+        _textTrainError =
+            'Train မရပါ။ Could not train: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  Future<void> _saveTrainedGguf() async {
+    final bytes = _textTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final fileName = '${_suggestedBaseName(_qaModelNameController)}.gguf';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('Saved model GGUF to $savedPath')));
+  }
+
+  void _useTrainedTextInBot() {
+    final bytes = _textTrainResult?.ggufBytes;
+    final onUse = widget.onUseTextInBot;
+    if (bytes == null || onUse == null) return;
+    var name = _qaModelNameController.text.trim();
+    if (name.isEmpty) name = 'Text model';
+    if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+    onUse(bytes, name);
+  }
+
+  Widget _modeToggle() {
+    final busy = _training || _textTraining;
+    return SegmentedButton<_TrainMode>(
+      segments: const [
+        ButtonSegment(
+          value: _TrainMode.csv,
+          icon: Icon(Icons.table_chart),
+          label: Text('CSV'),
+        ),
+        ButtonSegment(
+          value: _TrainMode.textQa,
+          icon: Icon(Icons.forum),
+          label: Text('Text Q&A'),
+        ),
+      ],
+      selected: {_mode},
+      onSelectionChanged: busy ? null : (s) => setState(() => _mode = s.first),
+    );
+  }
+
+  Widget _buildTextTrain(BuildContext context) {
+    final available = _textTrainAvailable;
+    final result = _textTrainResult;
+    final data = _qaController.text;
+    final lineCount = data.trim().isEmpty ? 0 : data.trim().split('\n').length;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'Train a text Q&A model',
+          style: Theme.of(context).textTheme.headlineSmall,
+        ),
+        const Text(
+          'မေးခွန်း/အဖြေ ထည့်ပြီး tiny GPT ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
+          'Trains a tiny GPT on-device — no network, no API key. '
+          'Small data, small model: it learns your Q&A, it is not a big LLM.',
+        ),
+        const SizedBox(height: 12),
+        _modeToggle(),
+        const SizedBox(height: 12),
+        if (!available) ...[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.memory),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Text Q&A train ရန် Rust engine build လိုပါတယ်။ '
+                      'ဒီ install မှာ Rust engine မပါသေးလို့ text model '
+                      'train မရသေးပါ — CSV train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+                      'Text Q&A training needs the Rust engine build, '
+                      'which is not in this install yet. '
+                      'CSV training still works.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _textTraining ? null : _loadSampleQa,
+              icon: const Icon(Icons.dataset),
+              label: const Text('Load sample Q&A'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _textTraining ? null : _pickQaFile,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Pick .jsonl/.txt file'),
+            ),
+            if (_pickedQaName != null)
+              Chip(
+                avatar: const Icon(Icons.description, size: 18),
+                label: Text(_pickedQaName!),
+              ),
+            if (lineCount > 0) Text('$lineCount line(s)'),
+          ],
+        ),
+        const SizedBox(height: 12),
+        SegmentedButton<String>(
+          segments: const [
+            ButtonSegment(value: 'qa', label: Text('Q&A JSONL')),
+            ButtonSegment(value: 'text', label: Text('Plain text')),
+          ],
+          selected: {_qaFormat},
+          onSelectionChanged: _textTraining
+              ? null
+              : (s) => setState(() => _qaFormat = s.first),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _qaController,
+          maxLines: 10,
+          enabled: !_textTraining,
+          decoration: InputDecoration(
+            labelText: _qaFormat == 'qa'
+                ? 'Q&A data (one {"question","answer"} JSON per line)'
+                : 'Plain text data',
+            hintText: _qaFormat == 'qa'
+                ? '{"question": "Hello", "answer": "Hello! How are you?"}'
+                : 'Paste the text to learn…',
+            border: const OutlineInputBorder(),
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            const Text('Epochs'),
+            Expanded(
+              child: Slider(
+                value: _qaEpochs,
+                min: 10,
+                max: 200,
+                divisions: 19,
+                label: '${_qaEpochs.round()}',
+                onChanged: _textTraining
+                    ? null
+                    : (v) => setState(() => _qaEpochs = v),
+              ),
+            ),
+            SizedBox(width: 72, child: Text('${_qaEpochs.round()} epochs')),
+          ],
+        ),
+        const Text(
+          'More epochs = learns the answers better, takes longer. '
+          'Data limit 256 KB on-device.',
+        ),
+        const SizedBox(height: 12),
+        _numberField(_qaModelNameController, 'Model name'),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: (!available || _textTraining) ? null : _trainText,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(_textTraining ? 'Training…' : 'Train text model'),
+            ),
+          ],
+        ),
+        if (_textTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ train နေပါတယ်၊ စောင့်ပါ… '
+            'Training on this device — please wait. '
+            'Loss shows when training finishes.',
+          ),
+        ],
+        if (_textTrainError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _textTrainError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (result != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Trained: ${_qaModelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'loss ${result.lossFirst.toStringAsFixed(4)} → '
+                    '${result.lossLast.toStringAsFixed(4)} · '
+                    '${result.epochs} epochs · '
+                    '${result.pairs} Q&A pair(s) '
+                    '(${result.documents} document(s)) · '
+                    'GGUF ${((result.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (widget.onUseTextInBot != null)
+                        FilledButton.icon(
+                          onPressed: _useTrainedTextInBot,
+                          icon: const Icon(Icons.chat_bubble),
+                          label: const Text('Use in Bot'),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: _saveTrainedGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_mode == _TrainMode.textQa) return _buildTextTrain(context);
     final last = _history.isEmpty ? null : _history.last;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Text('Train a model',
-            style: Theme.of(context).textTheme.headlineSmall),
-        const Text('CSV data ထည့်ပြီး model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
-            'Trains on-device — no network, no API key.'),
+        Text('Train a model', style: Theme.of(context).textTheme.headlineSmall),
+        const Text(
+          'CSV data ထည့်ပြီး model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
+          'Trains on-device — no network, no API key.',
+        ),
+        const SizedBox(height: 12),
+        _modeToggle(),
         const SizedBox(height: 12),
         Wrap(
           spacing: 8,
@@ -536,7 +994,8 @@ class _TrainPageState extends State<TrainPage> {
               ),
             if (_table != null)
               Text(
-                  '${_table!.rows.length} rows × ${_table!.header.length} columns'),
+                '${_table!.rows.length} rows × ${_table!.header.length} columns',
+              ),
           ],
         ),
         const SizedBox(height: 8),
@@ -553,9 +1012,10 @@ class _TrainPageState extends State<TrainPage> {
         if (_parseError != null && _csvController.text.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 8),
-            child: Text(_parseError!,
-                style:
-                    TextStyle(color: Theme.of(context).colorScheme.error)),
+            child: Text(
+              _parseError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
           ),
         const SizedBox(height: 12),
         Wrap(
@@ -633,9 +1093,10 @@ class _TrainPageState extends State<TrainPage> {
         if (_trainError != null)
           Padding(
             padding: const EdgeInsets.only(top: 8),
-            child: Text(_trainError!,
-                style:
-                    TextStyle(color: Theme.of(context).colorScheme.error)),
+            child: Text(
+              _trainError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
           ),
         if (_history.isNotEmpty) ...[
           const SizedBox(height: 16),
@@ -664,13 +1125,16 @@ class _TrainPageState extends State<TrainPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('Trained: ${_modelNameController.text}',
-                      style: Theme.of(context).textTheme.titleMedium),
                   Text(
-                      '${_trainedModel!.taskName} · ${_trainedModel!.outputSpec} · '
-                      '${_trainedModel!.paramCount} parameters · '
-                      'final loss ${_trainedModel!.finalLoss.toStringAsFixed(6)}'
-                      '${_trainedModel!.finalAccuracy != null ? ' · accuracy ${(_trainedModel!.finalAccuracy! * 100).toStringAsFixed(1)}%' : ''}'),
+                    'Trained: ${_modelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    '${_trainedModel!.taskName} · ${_trainedModel!.outputSpec} · '
+                    '${_trainedModel!.paramCount} parameters · '
+                    'final loss ${_trainedModel!.finalLoss.toStringAsFixed(6)}'
+                    '${_trainedModel!.finalAccuracy != null ? ' · accuracy ${(_trainedModel!.finalAccuracy! * 100).toStringAsFixed(1)}%' : ''}',
+                  ),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
@@ -678,7 +1142,9 @@ class _TrainPageState extends State<TrainPage> {
                     children: [
                       FilledButton.icon(
                         onPressed: () => widget.onUseInBot(
-                            _trainedModel!, _modelNameController.text),
+                          _trainedModel!,
+                          _modelNameController.text,
+                        ),
                         icon: const Icon(Icons.chat_bubble),
                         label: const Text('Use in Bot'),
                       ),
@@ -714,7 +1180,9 @@ class _TrainPageState extends State<TrainPage> {
       child: TextField(
         controller: controller,
         decoration: InputDecoration(
-            labelText: label, border: const OutlineInputBorder()),
+          labelText: label,
+          border: const OutlineInputBorder(),
+        ),
       ),
     );
   }
@@ -774,6 +1242,9 @@ class BotPage extends StatefulWidget {
     this.rustEngine,
     this.tryLoadRustEngine = true,
     this.chatEngine,
+    this.externalTextModelBytes,
+    this.externalTextModelName,
+    this.externalTextModelRevision = 0,
   });
   final MmModel? model;
   final String modelName;
@@ -793,6 +1264,15 @@ class BotPage extends StatefulWidget {
   /// text Q&A is unavailable and picking a GGUF text model shows a
   /// clear message while the MLP bot keeps working.
   final ChatEngine? chatEngine;
+
+  /// A text GGUF trained on the Train page ("Use in Bot"): when
+  /// [externalTextModelRevision] changes and the bytes are
+  /// non-null, the bot validates them and enters text chat mode
+  /// with them, exactly like a picked GGUF file. Without a
+  /// chat-capable engine it explains (MY+EN) instead.
+  final Uint8List? externalTextModelBytes;
+  final String? externalTextModelName;
+  final int externalTextModelRevision;
 
   @override
   State<BotPage> createState() => _BotPageState();
@@ -841,12 +1321,23 @@ class _BotPageState extends State<BotPage> {
   @override
   void initState() {
     super.initState();
-    _maybeGreet();
+    if (widget.externalTextModelBytes != null) {
+      _enterExternalTextModel();
+    } else {
+      _maybeGreet();
+    }
   }
 
   @override
   void didUpdateWidget(BotPage old) {
     super.didUpdateWidget(old);
+    if (widget.externalTextModelRevision != old.externalTextModelRevision &&
+        widget.externalTextModelBytes != null) {
+      // "Use in Bot" from the Train page: enter chat mode with
+      // the just-trained GGUF, whatever mode we were in.
+      _enterExternalTextModel();
+      return;
+    }
     if (_chatMode) {
       // A new MLP model arrived behind text chat mode (e.g. trained
       // on the Train page): keep the chat untouched; leaving chat
@@ -865,12 +1356,14 @@ class _BotPageState extends State<BotPage> {
     final model = widget.model;
     if (model == null) return;
     _greetedModel = model;
-    _messages.add(_Message(
-      'မင်္ဂလာပါ! Hello, I am the ${widget.modelName} bot.\n'
-      'Task: ${model.taskName} · ${model.outputSpec}\n'
-      'I will ask for each feature. You can also type all values comma-separated.',
-      fromBot: true,
-    ));
+    _messages.add(
+      _Message(
+        'မင်္ဂလာပါ! Hello, I am the ${widget.modelName} bot.\n'
+        'Task: ${model.taskName} · ${model.outputSpec}\n'
+        'I will ask for each feature. You can also type all values comma-separated.',
+        fromBot: true,
+      ),
+    );
     _askNext();
   }
 
@@ -878,7 +1371,8 @@ class _BotPageState extends State<BotPage> {
     final model = widget.model!;
     if (_answers.length < model.featureNames.length) {
       _messages.add(
-          _Message('${model.featureNames[_answers.length]} = ?', fromBot: true));
+        _Message('${model.featureNames[_answers.length]} = ?', fromBot: true),
+      );
     }
   }
 
@@ -907,15 +1401,20 @@ class _BotPageState extends State<BotPage> {
     setState(() {
       _messages.add(_Message(text, fromBot: false));
       if (_answers.isEmpty && text.contains(',')) {
-        final parts =
-            text.split(',').map((s) => double.tryParse(s.trim())).toList();
+        final parts = text
+            .split(',')
+            .map((s) => double.tryParse(s.trim()))
+            .toList();
         if (parts.length == model.featureNames.length &&
             parts.every((v) => v != null && v.isFinite)) {
           _answers.addAll(parts.whereType<double>());
         } else {
-          _messages.add(_Message(
+          _messages.add(
+            _Message(
               'Please enter ${model.featureNames.length} numbers (${model.featureNames.join(', ')}).',
-              fromBot: true));
+              fromBot: true,
+            ),
+          );
           _askNext();
           _scrollToBottom();
           return;
@@ -923,9 +1422,12 @@ class _BotPageState extends State<BotPage> {
       } else {
         final value = double.tryParse(text);
         if (value == null || !value.isFinite) {
-          _messages.add(_Message(
+          _messages.add(
+            _Message(
               'Please enter a number for ${model.featureNames[_answers.length]}.',
-              fromBot: true));
+              fromBot: true,
+            ),
+          );
           _askNext();
           _scrollToBottom();
           return;
@@ -937,9 +1439,12 @@ class _BotPageState extends State<BotPage> {
       } else {
         _replyPrediction(model);
         _answers.clear();
-        _messages.add(_Message(
+        _messages.add(
+          _Message(
             'Next round — ${model.featureNames.first} = ?',
-            fromBot: true));
+            fromBot: true,
+          ),
+        );
       }
       _scrollToBottom();
     });
@@ -950,7 +1455,8 @@ class _BotPageState extends State<BotPage> {
     // shape mismatch falls back to the pure-Dart engine.
     final rust = _engine?.predict(model.toJsonString(), _answers);
     if (model.classification) {
-      final rustProbs = (rust?.probabilities != null &&
+      final rustProbs =
+          (rust?.probabilities != null &&
               rust!.probabilities!.length == model.classNames.length)
           ? rust.probabilities!
           : null;
@@ -959,23 +1465,26 @@ class _BotPageState extends State<BotPage> {
       for (var i = 1; i < probs.length; i++) {
         if (probs[i] > probs[best]) best = i;
       }
-      _messages.add(_Message(
-        'Prediction: ${model.classNames[best]}',
-        fromBot: true,
-        probabilities: [
-          for (var i = 0; i < probs.length; i++)
-            (model.classNames[i], probs[i])
-        ],
-      ));
+      _messages.add(
+        _Message(
+          'Prediction: ${model.classNames[best]}',
+          fromBot: true,
+          probabilities: [
+            for (var i = 0; i < probs.length; i++)
+              (model.classNames[i], probs[i]),
+          ],
+        ),
+      );
     } else {
-      final rustOutputs = (rust?.outputs != null &&
+      final rustOutputs =
+          (rust?.outputs != null &&
               rust!.outputs!.length == model.outputNames.length)
           ? rust.outputs!
           : null;
       final outputs = rustOutputs ?? model.predict(_answers);
       final text = [
         for (var i = 0; i < outputs.length; i++)
-          '${model.outputNames[i]} = ${outputs[i].toStringAsFixed(4)}'
+          '${model.outputNames[i]} = ${outputs[i].toStringAsFixed(4)}',
       ].join(', ');
       _messages.add(_Message('Prediction: $text', fromBot: true));
     }
@@ -1146,6 +1655,73 @@ class _BotPageState extends State<BotPage> {
     _scrollToBottom();
   }
 
+  /// Enter text chat mode with the GGUF handed over from the
+  /// Train page, validating it through the chat engine first —
+  /// the same checks a picked GGUF file gets. Without a
+  /// chat-capable engine (or for bytes that do not validate),
+  /// explain in the message list and leave the current bot
+  /// untouched; never throws.
+  void _enterExternalTextModel() {
+    final bytes = widget.externalTextModelBytes;
+    if (bytes == null) return;
+    final name = widget.externalTextModelName ?? 'Text model.gguf';
+    final engine = _chatEngine;
+    if (engine == null) {
+      _messages.add(
+        _Message(
+          'Text မေးဖြေ (GGUF) အတွက် Rust engine build လိုပါတယ်။ '
+          'ဒီ install မှာ Rust engine မပါသေးလို့ train လုပ်ထားတဲ့ '
+          'text model နဲ့ chat မရသေးပါ — GGUF file အဖြစ် သိမ်းထားနိုင်ပါတယ်။\n'
+          'Chatting with the trained text model needs the Rust '
+          'engine build, which is not in this install yet. '
+          'You can still save it as a GGUF file from the Train page.',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (info == null || !info.isText) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(bytes);
+      } catch (_) {
+        detail = null;
+      }
+      _messages.add(
+        _Message(
+          '"$name" ကို ဖွင့်မရပါ။ Could not load the trained model '
+          '"$name"${detail != null ? ': $detail' : ''}',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    final textInfo = info;
+    _textModelBytes = bytes;
+    _textModelFileName = name;
+    _textModelInfo = textInfo;
+    _chatBusy = false;
+    _messages.clear();
+    _answers.clear();
+    _messages.add(
+      _Message(
+        'မင်္ဂလာပါ! Hello, I am the $name text bot '
+        '(${textInfo.name}).\n'
+        'မေးခွန်း မေးပါ။ Ask me a question.',
+        fromBot: true,
+      ),
+    );
+    _scrollToBottom();
+  }
+
   /// Leave text chat mode and return to the MLP feature bot,
   /// re-greeting with the current MLP model.
   void _exitChatMode() {
@@ -1204,11 +1780,13 @@ class _BotPageState extends State<BotPage> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel')),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(context, controller.text),
-              child: const Text('Import')),
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('Import'),
+          ),
         ],
       ),
     );
@@ -1220,8 +1798,9 @@ class _BotPageState extends State<BotPage> {
       widget.onImportModel(model, 'Imported model');
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Import failed: $e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Import failed: $e')));
       }
     }
   }
@@ -1233,7 +1812,8 @@ class _BotPageState extends State<BotPage> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not pick model file: $e')));
+          SnackBar(content: Text('Could not pick model file: $e')),
+        );
       }
       return;
     }
@@ -1246,8 +1826,9 @@ class _BotPageState extends State<BotPage> {
       widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Import failed: $e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Import failed: $e')));
       }
     }
   }
@@ -1439,8 +2020,9 @@ class _BotPageState extends State<BotPage> {
 
   Widget _bubble(BuildContext context, _Message message) {
     final scheme = Theme.of(context).colorScheme;
-    final alignment =
-        message.fromBot ? Alignment.centerLeft : Alignment.centerRight;
+    final alignment = message.fromBot
+        ? Alignment.centerLeft
+        : Alignment.centerRight;
     final color = message.fromBot
         ? scheme.surfaceContainerHighest
         : scheme.primaryContainer;

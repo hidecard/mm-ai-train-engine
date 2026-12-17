@@ -20,19 +20,23 @@
 ///                        const char* question); // caller frees
 ///   char* mmte_model_info_json(const unsigned char* model_bytes,
 ///                              size_t model_len); // caller frees
+///   char* mmte_train_text_json(const char* input_json); // caller frees
 ///
-/// The GGUF export pair and the chat pair are looked up optionally:
-/// an older native library without them still predicts, GGUF export
-/// reports unavailable (null) so the UI can point at JSON save, and
-/// text Q&A reports unavailable so the UI can explain instead of
-/// failing silently. Text chat has no pure-Dart fallback — the tiny
-/// GPT only runs in Rust — so the Bot page keeps its MLP flow and
-/// shows a clear message when chat is unavailable.
+/// The GGUF export pair, the chat pair and the text-training entry
+/// point are looked up optionally: an older native library without
+/// them still predicts, GGUF export reports unavailable (null) so
+/// the UI can point at JSON save, and text Q&A / text training
+/// report unavailable so the UI can explain instead of failing
+/// silently. Text chat and text training have no pure-Dart
+/// fallback — the tiny GPT only runs in Rust — so the Bot page
+/// keeps its MLP flow and the Train page keeps its CSV flow, each
+/// showing a clear message when the Rust build is absent.
 library;
 
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io' show Platform;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -62,6 +66,7 @@ typedef _ModelInfoNative =
     Pointer<Utf8> Function(Pointer<Uint8> modelBytes, Size modelLen);
 typedef _ModelInfoDart =
     Pointer<Utf8> Function(Pointer<Uint8> modelBytes, int modelLen);
+typedef _TrainTextNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -229,6 +234,194 @@ RustChatResult parseRustChatReply(String jsonText) {
   return const RustChatResult.failure('malformed reply from Rust engine');
 }
 
+/// Result of one on-device text training run
+/// (`mmte_train_text_json`): on success the loss went
+/// [lossFirst] -> [lossLast] over [epochs] epochs on [pairs] Q&A
+/// pairs ([documents] documents incl. plain-text ones) and
+/// [ggufBytes] is the trained text GGUF, ready for Save GGUF /
+/// Use in Bot. On failure [error] says why (bad data, over the
+/// on-device limits, or no Rust engine build in this install).
+class RustTextTrainResult {
+  const RustTextTrainResult({
+    required this.lossFirst,
+    required this.lossLast,
+    required this.epochs,
+    required this.pairs,
+    required this.documents,
+    required this.ggufBytes,
+  }) : error = null;
+
+  const RustTextTrainResult.failure(String message)
+    : lossFirst = 0,
+      lossLast = 0,
+      epochs = 0,
+      pairs = 0,
+      documents = 0,
+      ggufBytes = null,
+      error = message;
+
+  final double lossFirst;
+  final double lossLast;
+
+  /// Epochs actually run (the native side clamps to its limits).
+  final int epochs;
+
+  /// Q&A records trained on (0 for plain text).
+  final int pairs;
+
+  /// Documents trained on (Q&A records + plain-text records).
+  final int documents;
+
+  /// Trained text GGUF bytes (`mmte-gpt`), or null on failure.
+  final Uint8List? ggufBytes;
+
+  final String? error;
+
+  bool get ok => error == null && ggufBytes != null;
+}
+
+/// Encode one `mmte_train_text_json` request. [format] is `'qa'`
+/// (JSONL `{"question","answer"}` lines) or `'text'` (one
+/// plain-text document). Hyper-parameters left null use the
+/// native small on-device defaults (epochs 60, d_model 64,
+/// 2 layers, context 64, merges 256, lr 0.005, seed 42); the
+/// native side clamps everything to its documented limits.
+/// Pure function so the request shape is unit-testable.
+String encodeTextTrainRequest({
+  required String data,
+  required String format,
+  int? epochs,
+  double? lr,
+  int? dModel,
+  int? nLayer,
+  int? nHead,
+  int? context,
+  int? merges,
+  int? seed,
+}) {
+  return jsonEncode({
+    'data': data,
+    'format': format,
+    'epochs': ?epochs,
+    'lr': ?lr,
+    'd_model': ?dModel,
+    'n_layer': ?nLayer,
+    'n_head': ?nHead,
+    'context': ?context,
+    'merges': ?merges,
+    'seed': ?seed,
+  });
+}
+
+/// Parse the JSON reply from `mmte_train_text_json`
+/// (`{"ok":true,"loss_first":...,"gguf_base64":"..."}` or
+/// `{"ok":false,"error":"..."}`). Malformed replies, non-finite
+/// losses and a payload that is not really GGUF become an error
+/// result, never a crash. Pure, unit-testable.
+RustTextTrainResult parseRustTextTrainReply(String jsonText) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return const RustTextTrainResult.failure(
+      'malformed reply from Rust engine',
+    );
+  }
+  if (decoded is! Map<String, dynamic>) {
+    return const RustTextTrainResult.failure(
+      'malformed reply from Rust engine',
+    );
+  }
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustTextTrainResult.failure(
+      error is String ? error : 'text training failed in Rust engine',
+    );
+  }
+  final lossFirst = decoded['loss_first'];
+  final lossLast = decoded['loss_last'];
+  final epochs = decoded['epochs'];
+  final pairs = decoded['pairs'];
+  final documents = decoded['documents'];
+  final ggufBase64 = decoded['gguf_base64'];
+  if (lossFirst is! num ||
+      !lossFirst.isFinite ||
+      lossLast is! num ||
+      !lossLast.isFinite ||
+      epochs is! num ||
+      pairs is! num ||
+      ggufBase64 is! String) {
+    return const RustTextTrainResult.failure(
+      'malformed reply from Rust engine',
+    );
+  }
+  final Uint8List ggufBytes;
+  try {
+    ggufBytes = base64Decode(ggufBase64);
+  } on FormatException {
+    return const RustTextTrainResult.failure(
+      'malformed reply from Rust engine',
+    );
+  }
+  if (!isGgufBytes(ggufBytes)) {
+    return const RustTextTrainResult.failure(
+      'Rust engine returned a model that is not GGUF',
+    );
+  }
+  return RustTextTrainResult(
+    lossFirst: lossFirst.toDouble(),
+    lossLast: lossLast.toDouble(),
+    epochs: epochs.toInt(),
+    pairs: pairs.toInt(),
+    documents: documents is num ? documents.toInt() : pairs.toInt(),
+    ggufBytes: ggufBytes,
+  );
+}
+
+/// Runs one text training request and returns its result.
+/// Injectable so widget tests can fake training without a native
+/// library; the default ([trainTextInIsolate]) runs the real Rust
+/// training in a background isolate so the UI never freezes.
+typedef TextTrainRunner =
+    Future<RustTextTrainResult> Function(String inputJson);
+
+/// Default [TextTrainRunner]: load the Rust engine *inside* a
+/// background isolate (statics are per-isolate, so the native
+/// library is opened there) and train there. The synchronous
+/// native training can take seconds to minutes on a phone; the
+/// UI isolate stays free to paint progress. No native library /
+/// older build without `mmte_train_text_json` = a failure result
+/// the UI explains — there is no fake Dart GPT fallback.
+Future<RustTextTrainResult> trainTextInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canTrainText) {
+      return const RustTextTrainResult.failure(
+        'text training is unavailable in this Rust engine build',
+      );
+    }
+    return engine.trainText(inputJson);
+  });
+}
+
+/// Text training engine for the Train page. [RustEngine] is the
+/// real implementation (native library); widget tests inject a
+/// [TextTrainRunner] fake instead, so this interface exists for
+/// callers that hold an engine rather than a runner.
+abstract interface class TextTrainEngine {
+  /// Chip label naming the engine that will train.
+  String get label;
+
+  /// True when this engine build can train text models (the
+  /// native library carries `mmte_train_text_json`).
+  bool get canTrainText;
+
+  /// Train on the request JSON from [encodeTextTrainRequest].
+  /// Synchronous native call — run it in a background isolate
+  /// (see [trainTextInIsolate]), not on the UI isolate.
+  RustTextTrainResult trainText(String inputJson);
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -256,7 +449,7 @@ abstract interface class ChatEngine {
   RustChatResult chat(Uint8List modelBytes, String question);
 }
 
-class RustEngine implements ChatEngine {
+class RustEngine implements ChatEngine, TextTrainEngine {
   RustEngine._(
     this._predict,
     this._free,
@@ -265,6 +458,7 @@ class RustEngine implements ChatEngine {
     this._freeBytes,
     this._chat,
     this._modelInfo,
+    this._trainText,
   ]);
 
   final _PredictNative _predict;
@@ -280,6 +474,12 @@ class RustEngine implements ChatEngine {
   /// the Bot page explains that text Q&A needs a newer build).
   final _ChatDart? _chat;
   final _ModelInfoDart? _modelInfo;
+
+  /// Text training entry point; null when the loaded library
+  /// predates `mmte_train_text_json` (prediction/chat still work
+  /// then, and the Train page explains text training needs a
+  /// newer build).
+  final _TrainTextNative? _trainText;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -352,6 +552,18 @@ class RustEngine implements ChatEngine {
             chatFn = null;
             modelInfoFn = null;
           }
+          // Optional: an older library without text training
+          // still loads for prediction/chat; training reports
+          // unavailable.
+          _TrainTextNative? trainTextFn;
+          try {
+            trainTextFn = lib
+                .lookupFunction<_TrainTextNative, _TrainTextNative>(
+                  'mmte_train_text_json',
+                );
+          } catch (_) {
+            trainTextFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -360,6 +572,7 @@ class RustEngine implements ChatEngine {
             freeBytesFn,
             chatFn,
             modelInfoFn,
+            trainTextFn,
           );
           return _cached;
         } catch (_) {
@@ -523,6 +736,44 @@ class RustEngine implements ChatEngine {
       return const RustChatResult.failure('Rust engine chat call failed');
     } finally {
       if (questionPtr != null) calloc.free(questionPtr);
+    }
+  }
+
+  /// True when this library build can train text models.
+  @override
+  bool get canTrainText => _trainText != null;
+
+  /// Train a tiny GPT on Q&A / plain text via Rust
+  /// (`mmte_train_text_json`). Synchronous native call that can
+  /// take seconds to minutes — call it from a background isolate
+  /// ([trainTextInIsolate]), never on the UI isolate. Any failure
+  /// is an error result with a message the UI can show.
+  @override
+  RustTextTrainResult trainText(String inputJson) {
+    final trainFn = _trainText;
+    if (trainFn == null) {
+      return const RustTextTrainResult.failure(
+        'text training is unavailable in this Rust engine build',
+      );
+    }
+    Pointer<Utf8>? inputPtr;
+    Pointer<Utf8>? resultPtr;
+    try {
+      inputPtr = inputJson.toNativeUtf8();
+      resultPtr = trainFn(inputPtr);
+      if (resultPtr == nullptr) {
+        return const RustTextTrainResult.failure(
+          'Rust engine text training call failed',
+        );
+      }
+      return parseRustTextTrainReply(resultPtr.toDartString());
+    } catch (_) {
+      return const RustTextTrainResult.failure(
+        'Rust engine text training call failed',
+      );
+    } finally {
+      if (resultPtr != null && resultPtr != nullptr) _free(resultPtr);
+      if (inputPtr != null) calloc.free(inputPtr);
     }
   }
 }

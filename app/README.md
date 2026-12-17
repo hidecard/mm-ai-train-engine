@@ -15,6 +15,18 @@ pub dependencies:
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
+App version 1.7.0+9. The app bar also opens:
+
+- **Model library** — models saved on this device (name, MLP/Text Q&A,
+  format, size, date) with rename, delete and **Use in Bot**. "Save to
+  library" on the Train page adds a trained model, and saving a JSON/GGUF
+  file from Train adds it too. Storage is the app documents directory
+  (first-party MethodChannel on Android/macOS, environment fallback on
+  Windows/Linux — see `lib/library.dart`); no `path_provider` dependency.
+- **Settings** — theme System/Light/Dark (persisted on device) and About
+  with the app version and the Rust engine version when the native
+  library is present in the install.
+
 ```sh
 flutter pub get
 flutter run

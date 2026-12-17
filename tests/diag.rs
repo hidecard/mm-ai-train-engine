@@ -112,14 +112,16 @@ fn bench_quick_positive_parseable_rates() {
 
     for row in &report.rows {
         assert!(row.repeats >= 1, "{}: no repeats", row.name);
+        // >= 0, not > 0: on a fast machine with a coarse timer a
+        // tiny workload can measure as 0 ms; that is not a failure.
         assert!(
-            row.median_ms.is_finite() && row.median_ms > 0.0,
+            row.median_ms.is_finite() && row.median_ms >= 0.0,
             "{}: bogus median {} ms",
             row.name,
             row.median_ms
         );
         assert!(
-            row.best_ms.is_finite() && row.best_ms > 0.0 && row.best_ms <= row.median_ms,
+            row.best_ms.is_finite() && row.best_ms >= 0.0 && row.best_ms <= row.median_ms,
             "{}: best {} ms vs median {} ms",
             row.name,
             row.best_ms,

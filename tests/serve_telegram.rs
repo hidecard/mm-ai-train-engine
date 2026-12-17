@@ -104,8 +104,11 @@ fn image_model() -> AnyModelFile {
 
 fn http(addr: SocketAddr, request: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
+    // Generous: chat/generate responses run a real model on a server
+    // thread while sibling tests saturate the CI runner's cores; a
+    // tight timeout here flakes on slower x86 runners.
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     let mut raw = String::new();

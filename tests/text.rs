@@ -357,8 +357,14 @@ fn masked_training_learns_answers_from_prompts() {
         .sum::<f32>()
         / 4.0;
     let mut losses = Vec::new();
+    // 100 epochs, not 50: at 50 this tiny model's exact greedy
+    // answers are chaotically sensitive to ~1e-6 trajectory
+    // perturbations (clip-norm rounding, libm ulp differences across
+    // platforms) and can land in a wrong basin on some CI runners.
+    // At 100 epochs the loss is ~0.0006 with logit gaps > 7, which
+    // is perturbation-invariant.
     let final_loss = model
-        .train_on_masked_sequences(&sequences, 50, 0.01, 42, |_, loss| losses.push(loss))
+        .train_on_masked_sequences(&sequences, 100, 0.01, 42, |_, loss| losses.push(loss))
         .unwrap();
     assert!(
         final_loss < before as f64 * 0.4,

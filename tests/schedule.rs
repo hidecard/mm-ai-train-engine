@@ -18,8 +18,12 @@ use mm_ai_train_engine::train::{
 };
 
 fn temp_path(tag: &str, ext: &str) -> std::path::PathBuf {
+    // Pid + atomic counter: parallel tests (and a reused pid with
+    // leftover files) can never collide on the same path.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "mm-ai-train-engine-schedule-test-{}-{tag}.{ext}",
+        "mm-ai-train-engine-schedule-test-{}-{n}-{tag}.{ext}",
         std::process::id()
     ))
 }
@@ -498,6 +502,7 @@ fn model_files_carry_resume_state_binary_and_json() {
 
     // GGUF cannot carry resume state: a clear error, not a silent drop.
     let path = temp_path("model-resume", "gguf");
+    let _ = std::fs::remove_file(&path);
     assert!(save_model_any_with_resume(&path, &file, &resume).is_err());
     assert!(!path.exists());
 }

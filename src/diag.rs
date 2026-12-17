@@ -475,8 +475,12 @@ fn format_rate(rate: f64) -> String {
         format!("{rate:.0}")
     } else if rate >= 10.0 {
         format!("{rate:.1}")
-    } else {
+    } else if rate >= 0.01 {
         format!("{rate:.2}")
+    } else {
+        // Very slow machine: keep enough digits that a positive rate
+        // never renders as "0.00" (lines must stay parseable as > 0).
+        format!("{rate:.6}")
     }
 }
 
@@ -866,5 +870,6 @@ mod tests {
         assert_eq!(format_rate(415_000.4), "415000");
         assert_eq!(format_rate(123.46), "123.5");
         assert_eq!(format_rate(1.234), "1.23");
+        assert_eq!(format_rate(0.0012), "0.001200");
     }
 }

@@ -35,6 +35,10 @@
 //! - [`telegram`] — Telegram bot via system curl transport.
 //! - [`ffi`] — C ABI (`mmte_*`) for embedding in the Flutter app.
 //! - [`checkpoint`] — own documented binary format, validated load.
+//! - [`schedule`] — LR schedules (cosine/warmup/step), gradient clipping,
+//!   early stopping.
+//! - [`onnx`] — ONNX export for MLP models (own protobuf writer, opset 13).
+//! - [`diag`] — `doctor` self-checks and `bench` speed measurements.
 //! - [`train`] — epoch helpers: forward -> loss -> backward -> step.
 //! - [`rng`] — deterministic xorshift64* RNG (init, shuffle, synthetic data).
 //!
@@ -72,6 +76,7 @@
 pub mod checkpoint;
 pub mod cnn;
 pub mod data;
+pub mod diag;
 pub mod error;
 pub mod ffi;
 pub mod formats;
@@ -81,10 +86,12 @@ pub mod image;
 pub mod inflate;
 pub mod jpeg;
 pub mod nn;
+pub mod onnx;
 pub mod optim;
 pub mod pdf;
 pub mod png;
 pub mod rng;
+pub mod schedule;
 pub mod serve;
 pub mod sqlite;
 pub mod tape;

@@ -34,6 +34,7 @@ use crate::error::{shape_err, Error, Result};
 use crate::nn::Param;
 use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
+use crate::schedule::{clip_grad_norm, LrSchedule};
 use crate::tape::{Tape, TensorId};
 use crate::tokenizer::EOS_ID;
 
@@ -147,6 +148,82 @@ impl MaskedSequence {
             tokens: self.tokens[start..end].to_vec(),
             loss_mask: self.loss_mask[start..end].to_vec(),
         }
+    }
+}
+
+/// Per-run training options for the `train_*_with_options` helpers:
+/// an [`LrSchedule`] over optimizer updates plus the gradient-clipping
+/// cap. Reuse the same options across calls to keep counting steps;
+/// set `step` from a checkpoint to resume the schedule where it left off.
+///
+/// The defaults match the plain `train_on_*` helpers exactly: constant
+/// rate, clipping at global norm 1.0, AdamW weight decay 0.01.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GptTrainOptions {
+    /// Learning-rate schedule, indexed by `step`.
+    pub schedule: LrSchedule,
+    /// Base (peak) learning rate the schedule scales.
+    pub base_lr: f32,
+    /// Global-norm gradient clipping cap per step; `0.0` disables
+    /// clipping (the `train_step` convention).
+    pub grad_clip: f32,
+    /// AdamW decoupled weight decay.
+    pub weight_decay: f32,
+    /// Optimizer updates already taken in this run (the schedule index
+    /// of the next update). Advanced by the training helpers.
+    pub step: u64,
+}
+
+impl GptTrainOptions {
+    /// Constant rate `base_lr`, clipping at 1.0, weight decay 0.01 —
+    /// the plain helpers' behaviour, ready to customize.
+    pub fn new(base_lr: f32) -> Self {
+        Self {
+            schedule: LrSchedule::Constant,
+            base_lr,
+            grad_clip: 1.0,
+            weight_decay: 0.01,
+            step: 0,
+        }
+    }
+
+    pub fn with_schedule(mut self, schedule: LrSchedule) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    pub fn with_grad_clip(mut self, grad_clip: f32) -> Self {
+        self.grad_clip = grad_clip;
+        self
+    }
+
+    /// Start counting from `step` instead of 0 (checkpoint resume).
+    pub fn with_start_step(mut self, step: u64) -> Self {
+        self.step = step;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.schedule.validate()?;
+        if !self.base_lr.is_finite() || self.base_lr < 0.0 {
+            return shape_err(format!(
+                "gpt train options: base_lr must be finite and >= 0, got {}",
+                self.base_lr
+            ));
+        }
+        if !self.grad_clip.is_finite() || self.grad_clip < 0.0 {
+            return shape_err(format!(
+                "gpt train options: grad_clip must be finite and >= 0 (0 disables), got {}",
+                self.grad_clip
+            ));
+        }
+        if !self.weight_decay.is_finite() || self.weight_decay < 0.0 {
+            return shape_err(format!(
+                "gpt train options: weight_decay must be finite and >= 0, got {}",
+                self.weight_decay
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -635,6 +712,20 @@ impl Gpt {
         Ok(loss)
     }
 
+    /// One training step at the scheduled learning rate for
+    /// `options.step`, advancing the step counter on success.
+    fn train_step_with_options(
+        &mut self,
+        sequence: &MaskedSequence,
+        optimizer: &mut AdamW,
+        options: &mut GptTrainOptions,
+    ) -> Result<f32> {
+        optimizer.set_lr(options.schedule.lr_at(options.step, options.base_lr));
+        let loss = self.train_step_masked(sequence, optimizer, options.grad_clip)?;
+        options.step += 1;
+        Ok(loss)
+    }
+
     /// Train on a token stream for `epochs` passes. Equivalent to
     /// [`Gpt::train_on_sequences`] with one sequence.
     pub fn train_on_tokens(
@@ -646,6 +737,20 @@ impl Gpt {
         on_epoch: impl FnMut(usize, f64),
     ) -> Result<f64> {
         self.train_on_sequences(&[tokens.to_vec()], epochs, lr, seed, on_epoch)
+    }
+
+    /// [`Gpt::train_on_tokens`] with an LR schedule and clipping cap from
+    /// `options` (see [`GptTrainOptions`]). `options.step` advances by
+    /// one per optimizer update, across epochs and across calls.
+    pub fn train_on_tokens_with_options(
+        &mut self,
+        tokens: &[usize],
+        epochs: usize,
+        options: &mut GptTrainOptions,
+        seed: u64,
+        on_epoch: impl FnMut(usize, f64),
+    ) -> Result<f64> {
+        self.train_on_sequences_with_options(&[tokens.to_vec()], epochs, options, seed, on_epoch)
     }
 
     /// Train on independent token sequences (e.g. one Q&A document each)
@@ -670,6 +775,23 @@ impl Gpt {
         self.train_on_masked_sequences(&masked, epochs, lr, seed, on_epoch)
     }
 
+    /// [`Gpt::train_on_sequences`] with an LR schedule and clipping cap
+    /// from `options` (see [`GptTrainOptions`]).
+    pub fn train_on_sequences_with_options(
+        &mut self,
+        sequences: &[Vec<usize>],
+        epochs: usize,
+        options: &mut GptTrainOptions,
+        seed: u64,
+        on_epoch: impl FnMut(usize, f64),
+    ) -> Result<f64> {
+        let masked: Vec<MaskedSequence> = sequences
+            .iter()
+            .map(|seq| MaskedSequence::unmasked(seq.clone()))
+            .collect();
+        self.train_on_masked_sequences_with_options(&masked, epochs, options, seed, on_epoch)
+    }
+
     /// Train on independent masked sequences (e.g. one Q&A document
     /// each, prompt masked out via [`MaskedSequence::with_prompt_len`])
     /// for `epochs` passes. Same loop as [`Gpt::train_on_sequences`]:
@@ -686,8 +808,32 @@ impl Gpt {
         epochs: usize,
         lr: f32,
         seed: u64,
+        on_epoch: impl FnMut(usize, f64),
+    ) -> Result<f64> {
+        self.train_on_masked_sequences_with_options(
+            sequences,
+            epochs,
+            &mut GptTrainOptions::new(lr),
+            seed,
+            on_epoch,
+        )
+    }
+
+    /// [`Gpt::train_on_masked_sequences`] with an LR schedule and
+    /// clipping cap from `options`: before every optimizer update the
+    /// rate is set to `options.schedule.lr_at(options.step,
+    /// options.base_lr)` and `options.step` advances. That makes the
+    /// schedule span the whole run (all epochs), and a resumed run only
+    /// needs its saved step counter to continue at the right rate.
+    pub fn train_on_masked_sequences_with_options(
+        &mut self,
+        sequences: &[MaskedSequence],
+        epochs: usize,
+        options: &mut GptTrainOptions,
+        seed: u64,
         mut on_epoch: impl FnMut(usize, f64),
     ) -> Result<f64> {
+        options.validate()?;
         for sequence in sequences {
             if sequence.loss_mask.len() != sequence.tokens.len() {
                 return shape_err(format!(
@@ -703,7 +849,8 @@ impl Gpt {
             );
         }
         let window = self.config.context + 1;
-        let mut optimizer = AdamW::new(lr).with_weight_decay(0.01);
+        let mut optimizer = AdamW::new(options.schedule.lr_at(options.step, options.base_lr))
+            .with_weight_decay(options.weight_decay);
         let mut rng = Rng::new(seed);
         let mut order: Vec<usize> = (0..sequences.len()).collect();
         let mut final_loss = f64::NAN;
@@ -718,7 +865,8 @@ impl Gpt {
                 }
                 if sequence.tokens.len() <= window {
                     if sequence.contributing_targets() > 0 {
-                        total += self.train_step_masked(sequence, &mut optimizer, 1.0)? as f64;
+                        total +=
+                            self.train_step_with_options(sequence, &mut optimizer, options)? as f64;
                         steps += 1;
                     }
                 } else {
@@ -729,7 +877,9 @@ impl Gpt {
                     if start > 0 {
                         let first = sequence.window(0, start + 1);
                         if first.contributing_targets() > 0 {
-                            total += self.train_step_masked(&first, &mut optimizer, 1.0)? as f64;
+                            total +=
+                                self.train_step_with_options(&first, &mut optimizer, options)?
+                                    as f64;
                             steps += 1;
                         }
                     }
@@ -739,7 +889,8 @@ impl Gpt {
                             let chunk = sequence.window(start, end);
                             if chunk.contributing_targets() > 0 {
                                 total +=
-                                    self.train_step_masked(&chunk, &mut optimizer, 1.0)? as f64;
+                                    self.train_step_with_options(&chunk, &mut optimizer, options)?
+                                        as f64;
                                 steps += 1;
                             }
                         }
@@ -1060,23 +1211,6 @@ fn layer_norm_row(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
 fn gelu(x: f32) -> f32 {
     const GELU_C: f32 = 0.797_884_6; // sqrt(2/pi)
     0.5 * x * (1.0 + (GELU_C * (x + 0.044715 * x * x * x)).tanh())
-}
-
-fn clip_grad_norm(params: &mut [Param], max_norm: f32) {
-    let norm: f32 = params
-        .iter()
-        .flat_map(|p| p.grad.iter())
-        .map(|g| g * g)
-        .sum::<f32>()
-        .sqrt();
-    if norm > max_norm && norm.is_finite() {
-        let scale = max_norm / norm;
-        for param in params.iter_mut() {
-            for g in &mut param.grad {
-                *g *= scale;
-            }
-        }
-    }
 }
 
 /// Sample one token from logits with temperature + optional top-k.

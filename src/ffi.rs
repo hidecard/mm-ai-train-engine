@@ -4,9 +4,10 @@
 //! - [`mmte_version`] and [`mmte_last_error`] return pointers owned by
 //!   this library. Do NOT free them. The `mmte_last_error` pointer is
 //!   valid until the next `mmte_*` call on the same thread.
-//! - [`mmte_predict_json`], [`mmte_chat_json`] and
-//!   [`mmte_model_info_json`] return heap-allocated C strings owned by
-//!   the caller; free each exactly once with [`mmte_free_string`].
+//! - [`mmte_predict_json`], [`mmte_chat_json`],
+//!   [`mmte_model_info_json`] and [`mmte_train_text_json`] return
+//!   heap-allocated C strings owned by the caller; free each exactly
+//!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
 //!   by the caller; free it exactly once with [`mmte_free_bytes`],
 //!   passing back the length it reported through `out_len`.
@@ -25,13 +26,18 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::checkpoint::{parse_model_json, AnyModelFile};
-use crate::formats::{object_field, parse_json_document, Json};
+use crate::checkpoint::{parse_model_json, AnyModelFile, TextModelFile};
+use crate::formats::{
+    object_field, parse_json_document, qa_prompt, text_records_from_jsonl_str, Json, TextDocument,
+};
 use crate::gguf::{
     architecture, image_from_gguf, mlp_from_gguf, parse_gguf_bytes, text_from_gguf,
     write_gguf_bytes, MetaValue,
 };
+use crate::gpt::{Gpt, GptConfig, MaskedSequence};
+use crate::rng::Rng;
 use crate::serve::{ModelRuntime, CHAT_MAX_TOKENS, CHAT_TEMPERATURE, CHAT_TOP_K};
+use crate::tokenizer::{Tokenizer, BASE_VOCAB, EOS_ID};
 
 static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -69,8 +75,8 @@ pub extern "C" fn mmte_last_error() -> *const c_char {
     })
 }
 
-/// Free a string returned by [`mmte_predict_json`], [`mmte_chat_json`]
-/// or [`mmte_model_info_json`]. Null is a no-op. Freeing any other
+/// Free a string returned by [`mmte_predict_json`], [`mmte_chat_json`],
+/// [`mmte_model_info_json`] or [`mmte_train_text_json`]. Null is a no-op. Freeing any other
 /// pointer (or freeing twice) is undefined behaviour, as with C `free`.
 #[no_mangle]
 pub extern "C" fn mmte_free_string(ptr: *mut c_char) {
@@ -452,6 +458,397 @@ pub extern "C" fn mmte_chat_json(
         Err(_) => error_json("mmte_chat_json: internal panic caught"),
     };
     into_c_string(json)
+}
+
+/// Largest training `data` string accepted by
+/// [`mmte_train_text_json`] (bytes of UTF-8). Bigger data is a clear
+/// error, never silently truncated — train it with the CLI
+/// (`mm-ai-train train-text`) instead. This is an honest on-device
+/// limit: the whole dataset, tokenizer training and every epoch run
+/// in memory on the phone/desktop CPU.
+const MAX_TRAIN_DATA_BYTES: usize = 256 * 1024;
+/// Largest whole input JSON accepted (the `data` string plus JSON
+/// escaping overhead). Bounds the parser before `data` is measured.
+const MAX_TRAIN_INPUT_BYTES: usize = 2 * 1024 * 1024;
+/// On-device hyper-parameter ceilings for [`mmte_train_text_json`].
+/// Values above a ceiling are clamped to it (and the reply echoes
+/// the epochs actually run); values below the floor are clamped up.
+/// `data` over [`MAX_TRAIN_DATA_BYTES`] is the one hard error, so
+/// training data is never silently dropped.
+const MAX_TRAIN_EPOCHS: usize = 200;
+const MAX_TRAIN_D_MODEL: usize = 128;
+const MAX_TRAIN_LAYERS: usize = 4;
+const MAX_TRAIN_HEADS: usize = 8;
+const MAX_TRAIN_CONTEXT: usize = 128;
+const MAX_TRAIN_MERGES: usize = 768;
+/// Work budget, in "token-epochs" scaled to the default model size
+/// (`d_model` 64, 2 layers): `epochs * train_tokens *
+/// (d_model/64)^2 * (n_layer/2)`. The individual ceilings above can
+/// combine into hours of CPU on a phone (256 KB x 200 epochs at
+/// d_model 128), so a request over this budget is a clear error
+/// asking for fewer epochs / less data / a smaller model, rather
+/// than a training run that appears hung. The app defaults
+/// (a dozen Q&A pairs, 60 epochs) use well under 1% of it.
+const MAX_TRAIN_WORK: f64 = 6_000_000.0;
+
+/// Standard base64 (RFC 4648, with padding), own implementation —
+/// the crate is std-only and this is the one place bytes must cross
+/// inside a JSON string (the trained GGUF).
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(triple >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(triple >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(triple >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[triple as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// One optional integer field of the train request, clamped into
+/// `min..=max`. Absent (or JSON null) = `default`; a present
+/// non-number / non-integer / non-finite value is a clear error.
+fn train_int_field(
+    entries: &[(String, Json)],
+    name: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, String> {
+    match object_field(entries, name) {
+        None | Some(Json::Null) => Ok(default),
+        Some(Json::Num(n)) if n.is_finite() && n.fract() == 0.0 => {
+            // Clamp in f64 space so huge/negative values cannot wrap.
+            Ok(n.clamp(min as f64, max as f64) as usize)
+        }
+        Some(_) => Err(format!("train request: {name:?} must be an integer")),
+    }
+}
+
+/// GGUF bytes for a trained text model: the same metadata
+/// `gguf::save_text_gguf` writes for a path, built here from the
+/// public gguf API so the bytes can cross the FFI boundary without
+/// a temporary file (the twin of `export_gguf_inner` for MLP).
+/// Keep the keys in sync with `gguf::text_from_gguf`, which reads
+/// them back — `train_text_inner` round-trips through it before
+/// returning, so a drift fails loudly here, not in the app.
+fn text_gguf_bytes(model: &TextModelFile) -> Result<Vec<u8>, String> {
+    let merges: Vec<String> = model
+        .merges
+        .iter()
+        .map(|(a, b)| format!("{a} {b}"))
+        .collect();
+    let metadata = vec![
+        (
+            "general.architecture".into(),
+            MetaValue::Str("mmte-gpt".into()),
+        ),
+        (
+            "general.name".into(),
+            MetaValue::Str("mm-ai-train-engine text model".into()),
+        ),
+        (
+            "mmte-gpt.context_length".into(),
+            MetaValue::U32(model.config.context as u32),
+        ),
+        (
+            "mmte-gpt.embedding_length".into(),
+            MetaValue::U32(model.config.d_model as u32),
+        ),
+        (
+            "mmte-gpt.block_count".into(),
+            MetaValue::U32(model.config.n_layer as u32),
+        ),
+        (
+            "mmte-gpt.attention.head_count".into(),
+            MetaValue::U32(model.config.n_head as u32),
+        ),
+        (
+            "mmte.vocab_size".into(),
+            MetaValue::U32(model.config.vocab_size as u32),
+        ),
+        (
+            "tokenizer.ggml.model".into(),
+            MetaValue::Str("mmte-bpe".into()),
+        ),
+        ("tokenizer.ggml.merges".into(), MetaValue::ArrayStr(merges)),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        (
+            "mmte.train_tokens".into(),
+            MetaValue::U32(model.train_tokens as u32),
+        ),
+    ];
+    write_gguf_bytes(&metadata, &model.params).map_err(|e| e.to_string())
+}
+
+fn train_text_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_TRAIN_INPUT_BYTES {
+        return Err(format!(
+            "train request is {} bytes, over the {MAX_TRAIN_INPUT_BYTES}-byte limit",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json).map_err(|e| format!("train request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("train request: expected a JSON object".into()),
+    };
+    let data = match object_field(entries, "data") {
+        Some(Json::Str(s)) => s.as_str(),
+        Some(_) => return Err("train request: \"data\" must be a string".into()),
+        None => return Err("train request: \"data\" is required".into()),
+    };
+    if data.trim().is_empty() {
+        return Err("train request: \"data\" is empty — paste Q&A or text first".into());
+    }
+    if data.len() > MAX_TRAIN_DATA_BYTES {
+        return Err(format!(
+            "train data is {} bytes, over the on-device limit of \
+             {MAX_TRAIN_DATA_BYTES} bytes (256 KB); use fewer pairs or \
+             train larger data with the CLI (mm-ai-train train-text)",
+            data.len()
+        ));
+    }
+    // Format: "qa" = JSONL Q&A ({"question","answer"} / {"text"}
+    // lines, exactly the CLI train-text .jsonl format), "text" =
+    // one plain-text document (the CLI .txt format). Absent =
+    // inferred from the first non-space character.
+    let format = match object_field(entries, "format") {
+        None | Some(Json::Null) => {
+            if data.trim_start().starts_with('{') {
+                "qa"
+            } else {
+                "text"
+            }
+        }
+        Some(Json::Str(s)) if s == "qa" || s == "text" => {
+            if s == "qa" {
+                "qa"
+            } else {
+                "text"
+            }
+        }
+        Some(Json::Str(s)) => {
+            return Err(format!(
+                "train request: \"format\" must be \"qa\" or \"text\", got {s:?}"
+            ))
+        }
+        Some(_) => return Err("train request: \"format\" must be a string".into()),
+    };
+    let epochs = train_int_field(entries, "epochs", 60, 1, MAX_TRAIN_EPOCHS)?;
+    let d_model = train_int_field(entries, "d_model", 64, 16, MAX_TRAIN_D_MODEL)?;
+    let n_layer = train_int_field(entries, "n_layer", 2, 1, MAX_TRAIN_LAYERS)?;
+    let mut n_head = train_int_field(entries, "n_head", 4, 1, MAX_TRAIN_HEADS)?;
+    // Heads must divide d_model; reduce rather than fail a clamped
+    // combination (e.g. d_model 100 with 8 heads -> 4 heads).
+    while d_model % n_head != 0 {
+        n_head -= 1;
+    }
+    let context = train_int_field(entries, "context", 64, 16, MAX_TRAIN_CONTEXT)?;
+    let merges = train_int_field(entries, "merges", 256, 0, MAX_TRAIN_MERGES)?;
+    let lr = match object_field(entries, "lr") {
+        None | Some(Json::Null) => 0.005f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(0.0001, 0.05) as f32,
+        Some(_) => return Err("train request: \"lr\" must be a number".into()),
+    };
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => return Err("train request: \"seed\" must be a non-negative integer".into()),
+    };
+
+    // Documents, keeping the Q&A boundary so the prompt can be
+    // masked out of the loss (same records the CLI builds).
+    let records: Vec<TextDocument> = if format == "qa" {
+        text_records_from_jsonl_str(data).map_err(|e| {
+            format!(
+                "{e} (\"qa\" format is JSONL: one \
+                 {{\"question\": \"...\", \"answer\": \"...\"}} per line; \
+                 use \"text\" format for plain text)"
+            )
+        })?
+    } else {
+        vec![TextDocument::Text(data.to_string())]
+    };
+    let pairs = records
+        .iter()
+        .filter(|r| matches!(r, TextDocument::Qa { .. }))
+        .count();
+    let documents = records.len();
+    let corpus = records
+        .iter()
+        .map(|r| r.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokenizer = Tokenizer::train(&corpus, BASE_VOCAB + merges).map_err(|e| e.to_string())?;
+    // One sequence per document, each terminated with <eos>; Q&A
+    // prompt tokens condition the model but contribute no loss —
+    // only answer + <eos> tokens are trained on. This is exactly
+    // the CLI train-text --mask-prompt default construction.
+    let sequences: Vec<MaskedSequence> = records
+        .iter()
+        .map(|record| match record {
+            TextDocument::Qa { question, answer } => {
+                let prompt_tokens = tokenizer.encode(&qa_prompt(question));
+                let prompt_len = prompt_tokens.len();
+                let mut seq = prompt_tokens;
+                seq.extend(tokenizer.encode(&format!(" {}", answer.trim())));
+                seq.push(EOS_ID);
+                MaskedSequence::with_prompt_len(seq, prompt_len).map_err(|e| e.to_string())
+            }
+            TextDocument::Text(_) => {
+                let mut seq = tokenizer.encode(&record.text());
+                seq.push(EOS_ID);
+                Ok(MaskedSequence::unmasked(seq))
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let train_tokens: usize = sequences.iter().map(|seq| seq.tokens.len()).sum();
+    if train_tokens < 2 {
+        return Err("not enough text to train on".into());
+    }
+    let work = epochs as f64
+        * train_tokens as f64
+        * (d_model as f64 / 64.0).powi(2)
+        * (n_layer as f64 / 2.0);
+    if work > MAX_TRAIN_WORK {
+        return Err(format!(
+            "training request is too large for on-device training \
+             ({documents} document(s), {train_tokens} tokens, {epochs} epochs, \
+             d_model {d_model}, {n_layer} layer(s)); reduce epochs, data or \
+             model size, or train with the CLI (mm-ai-train train-text)"
+        ));
+    }
+
+    let config = GptConfig {
+        vocab_size: tokenizer.vocab_size(),
+        context,
+        d_model,
+        n_layer,
+        n_head,
+    };
+    let mut model = Gpt::new(config, &mut Rng::new(seed)).map_err(|e| e.to_string())?;
+    let mut loss_first = f64::NAN;
+    let loss_last = model
+        .train_on_masked_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
+            if epoch == 1 {
+                loss_first = loss;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    if !loss_first.is_finite() || !loss_last.is_finite() {
+        return Err(format!(
+            "training produced a non-finite loss ({loss_first} -> {loss_last}); \
+             try a smaller learning rate"
+        ));
+    }
+    let model_file = TextModelFile {
+        config,
+        merges: tokenizer.merges().to_vec(),
+        final_loss: loss_last,
+        train_tokens,
+        params: model.params().to_vec(),
+    };
+    let gguf = text_gguf_bytes(&model_file)?;
+    // Round-trip before returning: bytes that do not load back as a
+    // text model must fail here, not when the app tries to chat.
+    let parsed = parse_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
+    text_from_gguf(&parsed).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{{\"ok\":true,\"loss_first\":{loss_first:?},\"loss_last\":{loss_last:?},\
+         \"epochs\":{epochs},\"pairs\":{pairs},\"documents\":{documents},\
+         \"train_tokens\":{train_tokens},\"vocab_size\":{},\
+         \"gguf_base64\":\"{}\"}}",
+        config.vocab_size,
+        base64_encode(&gguf)
+    ))
+}
+
+/// Train a tiny GPT on Q&A / plain text, on-device — the app Train
+/// page's Text Q&A mode. This is the FFI twin of the CLI
+/// `mm-ai-train train-text` (same tokenizer, same Q&A prompt
+/// masking, same GGUF output); it runs synchronously on the
+/// calling thread, so the app calls it from a background isolate.
+///
+/// - `input_json`: `{"data": "...", "format": "qa"|"text",
+///   "epochs": N, "lr": f, "d_model": N, "n_layer": N, "n_head": N,
+///   "context": N, "merges": N, "seed": N}`. Only `data` is
+///   required. `format` absent is inferred (`{` first = `"qa"`,
+///   else `"text"`). `"qa"` data is JSONL, one
+///   `{"question": "...", "answer": "..."}` (or `{"text": "..."}`)
+///   per line; `"text"` data is one plain-text document. Unknown
+///   fields are ignored.
+///
+/// Defaults (small, phone-sized): epochs 60, lr 0.005, d_model 64,
+/// n_layer 2, n_head 4, context 64, merges 256, seed 42.
+/// On-device limits: `data` over 256 KB is a clear error (never
+/// silently truncated); hyper-parameters are clamped (epochs
+/// 1..=200, d_model 16..=128, n_layer 1..=4, n_head 1..=8 reduced
+/// until it divides d_model, context 16..=128, merges 0..=768,
+/// lr 0.0001..=0.05), and a combined work budget rejects
+/// combinations that would run for a very long time on a phone —
+/// the error says what to reduce. Bigger training belongs to the
+/// CLI.
+///
+/// Returns a caller-owned JSON string (free with
+/// [`mmte_free_string`]): success `{"ok": true, "loss_first": f,
+/// "loss_last": f, "epochs": N, "pairs": N, "documents": N,
+/// "train_tokens": N, "vocab_size": N, "gguf_base64": "..."}`
+/// where the base64 decodes to a text GGUF (`mmte-gpt`, the file
+/// `train-text --out model.gguf` writes) that
+/// [`mmte_chat_json`] / [`mmte_model_info_json`] accept directly;
+/// failure `{"ok": false, "error": "..."}` (also in
+/// [`mmte_last_error`]). `pairs` counts Q&A records (0 for plain
+/// text); `epochs` echoes the clamped value actually run. Never
+/// returns null for bad input; null only if allocating the result
+/// string itself fails.
+#[no_mangle]
+pub extern "C" fn mmte_train_text_json(input_json: *const c_char) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if input_json.is_null() {
+            return train_error_json("mmte_train_text_json: null argument");
+        }
+        // SAFETY: as in mmte_predict_json, a non-null pointer must be
+        // a valid NUL-terminated string for the call duration.
+        let input_text = match unsafe { CStr::from_ptr(input_json) }.to_str() {
+            Ok(text) => text,
+            Err(_) => {
+                return train_error_json("mmte_train_text_json: input_json is not valid UTF-8")
+            }
+        };
+        match train_text_inner(input_text) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => train_error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => train_error_json("mmte_train_text_json: internal panic caught"),
+    };
+    into_c_string(json)
+}
+
+/// Train failures carry `"ok": false` (the train reply contract),
+/// unlike the older entry points' bare `{"error": ...}`.
+fn train_error_json(message: &str) -> String {
+    set_last_error(message);
+    format!("{{\"ok\":false,\"error\":{}}}", json_escape(message))
 }
 
 fn export_gguf_inner(model_json: &str) -> Result<Vec<u8>, String> {

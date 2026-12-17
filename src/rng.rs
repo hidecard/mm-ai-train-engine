@@ -3,6 +3,16 @@
 //! Used for weight initialisation, dataset shuffling and synthetic data.
 //! Same seed => same sequence, on every platform.
 
+/// Serializable snapshot of an [`Rng`] (checkpoint resume). Restoring it
+/// continues the exact same sequence — including a cached Box-Muller
+/// spare — so a resumed run shuffles batches identically to an
+/// uninterrupted one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RngState {
+    pub state: u64,
+    pub spare_normal: Option<f32>,
+}
+
 /// xorshift64* pseudo-random generator.
 #[derive(Debug, Clone)]
 pub struct Rng {
@@ -24,6 +34,27 @@ impl Rng {
             state,
             spare_normal: None,
         }
+    }
+
+    /// Snapshot the generator state for a checkpoint.
+    pub fn state(&self) -> RngState {
+        RngState {
+            state: self.state,
+            spare_normal: self.spare_normal,
+        }
+    }
+
+    /// Rebuild a generator from a snapshot taken by [`Rng::state`].
+    /// A zero state is remapped exactly as in [`Rng::new`].
+    pub fn from_state(state: RngState) -> Self {
+        let mut rng = Self::new(state.state);
+        rng.spare_normal = state.spare_normal;
+        rng
+    }
+
+    /// Replace this generator's state with a snapshot (checkpoint resume).
+    pub fn set_state(&mut self, state: RngState) {
+        *self = Self::from_state(state);
     }
 
     pub fn next_u64(&mut self) -> u64 {

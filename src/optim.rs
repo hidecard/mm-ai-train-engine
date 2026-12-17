@@ -4,12 +4,68 @@
 //! allocated lazily on the first step to match the parameter shapes.
 //! `step` reads `param.grad` and updates `param.data` in place; it does not
 //! clear gradients (the training loop zeroes them each step).
+//!
+//! The learning rate can be changed between steps with
+//! [`Optimizer::set_lr`] — that is how [`crate::schedule::LrSchedule`]
+//! drives an optimizer. Both built-in optimizers also expose their full
+//! state ([`AdamW::state`] / [`Sgd::state`]) so a checkpoint can resume
+//! training exactly where it stopped; see [`crate::checkpoint`].
 
+use crate::error::{Error, Result};
 use crate::nn::Param;
 
 /// Anything that can update parameters from their gradients.
 pub trait Optimizer {
     fn step(&mut self, params: &mut [Param]);
+
+    /// Set the learning rate used by the next [`step`](Optimizer::step).
+    /// Schedules call this before every update. The default ignores the
+    /// value (for optimizers with no learning rate); [`Sgd`] and [`AdamW`]
+    /// override it. A negative or non-finite rate is ignored by the
+    /// built-in optimizers rather than corrupting the weights.
+    fn set_lr(&mut self, _lr: f32) {}
+
+    /// Current learning rate. The default is 0 for optimizers that do not
+    /// expose one; training helpers use this as the schedule's base rate
+    /// when the caller does not supply one explicitly.
+    fn lr(&self) -> f32 {
+        0.0
+    }
+}
+
+fn accept_lr(lr: f32) -> Option<f32> {
+    if lr.is_finite() && lr >= 0.0 {
+        Some(lr)
+    } else {
+        None
+    }
+}
+
+fn check_state_shapes(what: &str, state: &[Vec<f32>], params: &[Param]) -> Result<()> {
+    if state.len() != params.len() {
+        return Err(Error::Checkpoint(format!(
+            "{what} state has {} parameter buffers, model has {} params",
+            state.len(),
+            params.len()
+        )));
+    }
+    for (buffer, param) in state.iter().zip(params) {
+        if buffer.len() != param.numel() {
+            return Err(Error::Checkpoint(format!(
+                "{what} state for param {:?} has {} values, model param has {}",
+                param.name,
+                buffer.len(),
+                param.numel()
+            )));
+        }
+        if buffer.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Checkpoint(format!(
+                "{what} state for param {:?} contains non-finite values",
+                param.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Stochastic gradient descent with (heavy-ball) momentum.
@@ -22,6 +78,16 @@ pub struct Sgd {
     velocity: Vec<Vec<f32>>,
 }
 
+/// Serializable snapshot of an [`Sgd`] optimizer (checkpoint resume).
+/// `velocity` holds one buffer per parameter, in parameter order; it is
+/// empty if the optimizer has not stepped yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgdState {
+    pub lr: f32,
+    pub momentum: f32,
+    pub velocity: Vec<Vec<f32>>,
+}
+
 impl Sgd {
     pub fn new(lr: f32, momentum: f32) -> Self {
         Self {
@@ -30,9 +96,41 @@ impl Sgd {
             velocity: Vec::new(),
         }
     }
+
+    /// Snapshot the full optimizer state for a checkpoint.
+    pub fn state(&self) -> SgdState {
+        SgdState {
+            lr: self.lr,
+            momentum: self.momentum,
+            velocity: self.velocity.clone(),
+        }
+    }
+
+    /// Restore a snapshot taken by [`Sgd::state`], validating buffer
+    /// shapes against `params` (the model being resumed). An empty
+    /// velocity (never stepped) restores as a fresh optimizer.
+    pub fn restore_state(&mut self, state: SgdState, params: &[Param]) -> Result<()> {
+        if !state.velocity.is_empty() {
+            check_state_shapes("sgd velocity", &state.velocity, params)?;
+        }
+        self.lr = state.lr;
+        self.momentum = state.momentum;
+        self.velocity = state.velocity;
+        Ok(())
+    }
 }
 
 impl Optimizer for Sgd {
+    fn set_lr(&mut self, lr: f32) {
+        if let Some(lr) = accept_lr(lr) {
+            self.lr = lr;
+        }
+    }
+
+    fn lr(&self) -> f32 {
+        self.lr
+    }
+
     fn step(&mut self, params: &mut [Param]) {
         if self.velocity.len() != params.len() {
             self.velocity = params.iter().map(|p| vec![0.0; p.numel()]).collect();
@@ -86,9 +184,94 @@ impl AdamW {
     pub fn step_count(&self) -> u64 {
         self.t
     }
+
+    /// Snapshot the full optimizer state for a checkpoint: hyper-parameters,
+    /// step count `t` (drives bias correction), and the `m` / `v` moment
+    /// buffers (one per parameter, in parameter order; empty before the
+    /// first step). Restoring this into a fresh [`AdamW`] and continuing
+    /// produces exactly the updates an uninterrupted run would.
+    pub fn state(&self) -> AdamWState {
+        AdamWState {
+            lr: self.lr,
+            beta1: self.beta1,
+            beta2: self.beta2,
+            eps: self.eps,
+            weight_decay: self.weight_decay,
+            t: self.t,
+            m: self.m.clone(),
+            v: self.v.clone(),
+        }
+    }
+
+    /// Restore a snapshot taken by [`AdamW::state`], validating the moment
+    /// buffers against `params` (the model being resumed). Errors — without
+    /// modifying the optimizer — if the buffers do not match the model, so
+    /// resuming a checkpoint onto a different architecture fails loudly.
+    pub fn restore_state(&mut self, state: AdamWState, params: &[Param]) -> Result<()> {
+        if state.m.is_empty() && state.v.is_empty() {
+            if state.t != 0 {
+                return Err(Error::Checkpoint(format!(
+                    "adamw state has step count {} but no moment buffers",
+                    state.t
+                )));
+            }
+        } else {
+            check_state_shapes("adamw m", &state.m, params)?;
+            check_state_shapes("adamw v", &state.v, params)?;
+        }
+        for (name, value) in [
+            ("lr", state.lr),
+            ("beta1", state.beta1),
+            ("beta2", state.beta2),
+            ("eps", state.eps),
+            ("weight_decay", state.weight_decay),
+        ] {
+            if !value.is_finite() {
+                return Err(Error::Checkpoint(format!(
+                    "adamw state {name} is not finite: {value}"
+                )));
+            }
+        }
+        self.lr = state.lr;
+        self.beta1 = state.beta1;
+        self.beta2 = state.beta2;
+        self.eps = state.eps;
+        self.weight_decay = state.weight_decay;
+        self.t = state.t;
+        self.m = state.m;
+        self.v = state.v;
+        Ok(())
+    }
+}
+
+/// Serializable snapshot of an [`AdamW`] optimizer (checkpoint resume).
+/// See [`AdamW::state`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdamWState {
+    pub lr: f32,
+    pub beta1: f32,
+    pub beta2: f32,
+    pub eps: f32,
+    pub weight_decay: f32,
+    /// Steps taken so far (bias-correction exponent).
+    pub t: u64,
+    /// First-moment buffers, one per parameter in parameter order.
+    pub m: Vec<Vec<f32>>,
+    /// Second-moment buffers, one per parameter in parameter order.
+    pub v: Vec<Vec<f32>>,
 }
 
 impl Optimizer for AdamW {
+    fn set_lr(&mut self, lr: f32) {
+        if let Some(lr) = accept_lr(lr) {
+            self.lr = lr;
+        }
+    }
+
+    fn lr(&self) -> f32 {
+        self.lr
+    }
+
     fn step(&mut self, params: &mut [Param]) {
         if self.m.len() != params.len() {
             self.m = params.iter().map(|p| vec![0.0; p.numel()]).collect();

@@ -19,6 +19,18 @@
 //! against the destination model, and rejects trailing bytes — a checkpoint
 //! for a different architecture fails loudly instead of silently corrupting
 //! weights.
+//!
+//! ## Resume state (optional trailing section)
+//!
+//! MLP checkpoints (both the MMP1 params format above and the MMT1/JSON
+//! model files below) may carry an optional, versioned **resume section**
+//! after the parameters: epoch + step counters, base learning rate,
+//! schedule, gradient-clip cap, shuffle-RNG state, AdamW moments and
+//! early-stopping state ([`ResumeState`]). Files without the section are
+//! exactly the old format and load as before; files with it still load
+//! through the plain loaders (which ignore the section), and the
+//! `*_with_resume` loaders return it. GGUF export does not carry resume
+//! state. See [`save_model_with_resume`].
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -26,13 +38,40 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::nn::{Activation, Mlp, Param};
-use crate::rng::Rng;
+use crate::optim::AdamWState;
+use crate::rng::{Rng, RngState};
+use crate::schedule::{EarlyStopping, LrSchedule};
 
 const MAGIC: &[u8; 4] = b"MMP1";
 const VERSION: u32 = 1;
 
 /// Save all parameters to `path`.
 pub fn save_params(path: impl AsRef<Path>, params: &[Param]) -> Result<()> {
+    let buf = params_buf(params);
+    create_parent_dirs(path.as_ref())?;
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+/// Save all parameters plus a [`ResumeState`] section to `path`, so MLP
+/// training can later continue exactly where it stopped. The file still
+/// loads through plain [`load_params`] (which ignores the section).
+pub fn save_params_with_resume(
+    path: impl AsRef<Path>,
+    params: &[Param],
+    resume: &ResumeState,
+) -> Result<()> {
+    validate_resume(resume, params)?;
+    let mut buf = params_buf(params);
+    write_resume_section(&mut buf, resume, params);
+    create_parent_dirs(path.as_ref())?;
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+fn params_buf(params: &[Param]) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
@@ -50,10 +89,7 @@ pub fn save_params(path: impl AsRef<Path>, params: &[Param]) -> Result<()> {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     }
-    create_parent_dirs(path.as_ref())?;
-    let mut file = File::create(path)?;
-    file.write_all(&buf)?;
-    Ok(())
+    buf
 }
 
 pub(crate) fn create_parent_dirs(path: &Path) -> Result<()> {
@@ -67,8 +103,23 @@ pub(crate) fn create_parent_dirs(path: &Path) -> Result<()> {
 
 /// Load parameters from `path` into `params`, which must already have the
 /// same names and shapes (e.g. a freshly built model of the same
-/// architecture). Gradients are zeroed on load.
+/// architecture). Gradients are zeroed on load. A resume section, if
+/// present, is validated and ignored; use [`load_params_with_resume`] to
+/// get it back.
 pub fn load_params(path: impl AsRef<Path>, params: &mut [Param]) -> Result<()> {
+    load_params_inner(path, params).map(|_| ())
+}
+
+/// [`load_params`], also returning the checkpoint's [`ResumeState`]
+/// (`None` for a plain/old checkpoint without a resume section).
+pub fn load_params_with_resume(
+    path: impl AsRef<Path>,
+    params: &mut [Param],
+) -> Result<Option<ResumeState>> {
+    load_params_inner(path, params)
+}
+
+fn load_params_inner(path: impl AsRef<Path>, params: &mut [Param]) -> Result<Option<ResumeState>> {
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;
     let mut cursor = Cursor {
@@ -130,13 +181,7 @@ pub fn load_params(path: impl AsRef<Path>, params: &mut [Param]) -> Result<()> {
         }
         param.zero_grad();
     }
-    if cursor.pos != bytes.len() {
-        return Err(Error::Checkpoint(format!(
-            "{} trailing bytes after checkpoint",
-            bytes.len() - cursor.pos
-        )));
-    }
-    Ok(())
+    read_resume_section(&mut cursor, params)
 }
 
 struct Cursor<'a> {
@@ -163,6 +208,23 @@ impl Cursor<'_> {
 
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn flag(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(Error::Checkpoint(format!(
+                "invalid boolean byte {other} in checkpoint"
+            ))),
+        }
     }
 
     fn f64(&mut self) -> Result<f64> {
@@ -202,6 +264,371 @@ impl Cursor<'_> {
         let b = self.take(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
+}
+
+// ---------------------------------------------------------- resume state
+//
+// Optional trailing section ("MMR1", version 1) appended after the
+// parameters of an MMP1 params checkpoint or an MMT1 model file, and an
+// optional "resume" object in the JSON model format. Layout (LE):
+//   magic "MMR1", version u32, section_len u32 (bytes after this field),
+//   epoch u64, step u64,
+//   has_base_lr u8 [, base_lr f32],
+//   has_schedule u8 [, tag u8 (0 constant, 1 cosine, 2 warmup-cosine,
+//                      3 step) + that variant's fields],
+//   has_grad_clip u8 [, grad_clip f32],
+//   has_rng u8 [, state u64, has_spare u8 [, spare f32]],
+//   has_early_stopping u8 [, patience u64, min_delta f64, best f64,
+//                            wait u64, last_was_best u8],
+//   has_adamw u8 [, lr/beta1/beta2/eps/weight_decay f32, t u64,
+//                   num_params u32, per param: name string, numel u32,
+//                   m numel*f32, v numel*f32].
+// The section must end exactly at EOF; anything else is trailing garbage
+// and rejected, as before. Old files simply have no section.
+
+const RESUME_MAGIC: &[u8; 4] = b"MMR1";
+const RESUME_VERSION: u32 = 1;
+
+/// Everything needed to resume MLP training exactly where it stopped,
+/// beyond the weights themselves.
+///
+/// Save it with [`save_params_with_resume`] / [`save_model_with_resume`]
+/// (or the `*_any_with_resume` variants) and read it back with the
+/// matching `load_*_with_resume`. To resume: rebuild the model and load
+/// the weights, restore `adamw` into a fresh
+/// [`AdamW`](crate::optim::AdamW) via `restore_state`, restore
+/// `rng_state` into the [`DataLoader`](crate::data::DataLoader) via
+/// `set_rng_state`, and continue with a
+/// [`TrainOptions`](crate::train::TrainOptions) whose `schedule`,
+/// `base_lr`, `grad_clip` and `step` come from here, starting at epoch
+/// `epoch` (epochs already completed). With the same data order and
+/// batch size, the resumed run then produces bit-identical updates to
+/// an uninterrupted run.
+///
+/// Every field except the counters is optional: a checkpoint may carry
+/// only what the saving code knew (e.g. epoch + optimizer, no schedule).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResumeState {
+    /// Epochs already completed when the checkpoint was saved.
+    pub epoch: u64,
+    /// Optimizer updates already taken (the schedule index of the next
+    /// update). Normally equals `adamw.t` when AdamW state is present.
+    pub step: u64,
+    /// The run's base (peak) learning rate, before scheduling.
+    pub base_lr: Option<f32>,
+    /// The run's learning-rate schedule.
+    pub schedule: Option<LrSchedule>,
+    /// The run's gradient-clipping cap, if clipping was enabled.
+    pub grad_clip: Option<f32>,
+    /// Shuffle-RNG state of the training data loader.
+    pub rng_state: Option<RngState>,
+    /// AdamW hyper-parameters, step count and moment buffers.
+    pub adamw: Option<AdamWState>,
+    /// Early-stopping state (best validation loss, wait counter).
+    pub early_stopping: Option<EarlyStopping>,
+}
+
+impl ResumeState {
+    /// Resume state with only the counters set; fill in the rest as
+    /// available.
+    pub fn new(epoch: u64, step: u64) -> Self {
+        Self {
+            epoch,
+            step,
+            ..Self::default()
+        }
+    }
+}
+
+fn validate_resume(resume: &ResumeState, params: &[Param]) -> Result<()> {
+    if let Some(schedule) = &resume.schedule {
+        schedule.validate()?;
+    }
+    if let Some(base_lr) = resume.base_lr {
+        if !base_lr.is_finite() || base_lr < 0.0 {
+            return Err(Error::Checkpoint(format!(
+                "resume base_lr must be finite and >= 0, got {base_lr}"
+            )));
+        }
+    }
+    if let Some(grad_clip) = resume.grad_clip {
+        if !grad_clip.is_finite() || grad_clip <= 0.0 {
+            return Err(Error::Checkpoint(format!(
+                "resume grad_clip must be finite and > 0, got {grad_clip}"
+            )));
+        }
+    }
+    if let Some(rng) = &resume.rng_state {
+        if let Some(spare) = rng.spare_normal {
+            if !spare.is_finite() {
+                return Err(Error::Checkpoint(
+                    "resume rng spare_normal is not finite".into(),
+                ));
+            }
+        }
+    }
+    if let Some(adamw) = &resume.adamw {
+        // Reuse the optimizer's own validation against a scratch instance.
+        let mut scratch = crate::optim::AdamW::new(0.0);
+        scratch.restore_state(adamw.clone(), params)?;
+    }
+    Ok(())
+}
+
+fn write_resume_section(buf: &mut Vec<u8>, resume: &ResumeState, params: &[Param]) {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(&resume.epoch.to_le_bytes());
+    body.extend_from_slice(&resume.step.to_le_bytes());
+    body.push(resume.base_lr.is_some() as u8);
+    if let Some(base_lr) = resume.base_lr {
+        body.extend_from_slice(&base_lr.to_le_bytes());
+    }
+    body.push(resume.schedule.is_some() as u8);
+    if let Some(schedule) = &resume.schedule {
+        match *schedule {
+            LrSchedule::Constant => body.push(0),
+            LrSchedule::Cosine {
+                total_steps,
+                min_lr_ratio,
+            } => {
+                body.push(1);
+                body.extend_from_slice(&total_steps.to_le_bytes());
+                body.extend_from_slice(&min_lr_ratio.to_le_bytes());
+            }
+            LrSchedule::WarmupCosine {
+                warmup_steps,
+                total_steps,
+                min_lr_ratio,
+            } => {
+                body.push(2);
+                body.extend_from_slice(&warmup_steps.to_le_bytes());
+                body.extend_from_slice(&total_steps.to_le_bytes());
+                body.extend_from_slice(&min_lr_ratio.to_le_bytes());
+            }
+            LrSchedule::Step {
+                step_size,
+                gamma,
+                min_lr_ratio,
+            } => {
+                body.push(3);
+                body.extend_from_slice(&step_size.to_le_bytes());
+                body.extend_from_slice(&gamma.to_le_bytes());
+                body.extend_from_slice(&min_lr_ratio.to_le_bytes());
+            }
+        }
+    }
+    body.push(resume.grad_clip.is_some() as u8);
+    if let Some(grad_clip) = resume.grad_clip {
+        body.extend_from_slice(&grad_clip.to_le_bytes());
+    }
+    body.push(resume.rng_state.is_some() as u8);
+    if let Some(rng) = &resume.rng_state {
+        body.extend_from_slice(&rng.state.to_le_bytes());
+        body.push(rng.spare_normal.is_some() as u8);
+        if let Some(spare) = rng.spare_normal {
+            body.extend_from_slice(&spare.to_le_bytes());
+        }
+    }
+    body.push(resume.early_stopping.is_some() as u8);
+    if let Some(early) = &resume.early_stopping {
+        body.extend_from_slice(&(early.patience() as u64).to_le_bytes());
+        body.extend_from_slice(&early.min_delta().to_le_bytes());
+        body.extend_from_slice(&early.best().to_le_bytes());
+        body.extend_from_slice(&(early.wait() as u64).to_le_bytes());
+        body.push(early.is_best() as u8);
+    }
+    body.push(resume.adamw.is_some() as u8);
+    if let Some(adamw) = &resume.adamw {
+        for value in [
+            adamw.lr,
+            adamw.beta1,
+            adamw.beta2,
+            adamw.eps,
+            adamw.weight_decay,
+        ] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&adamw.t.to_le_bytes());
+        // Moment buffers are stored with parameter names so a resume
+        // section can never be silently applied to a different model.
+        // A never-stepped optimizer has no buffers; store zero params.
+        if adamw.m.is_empty() {
+            body.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            body.extend_from_slice(&(params.len() as u32).to_le_bytes());
+            for (i, param) in params.iter().enumerate() {
+                write_string(&mut body, &param.name);
+                body.extend_from_slice(&(param.numel() as u32).to_le_bytes());
+                for &v in &adamw.m[i] {
+                    body.extend_from_slice(&v.to_le_bytes());
+                }
+                for &v in &adamw.v[i] {
+                    body.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    buf.extend_from_slice(RESUME_MAGIC);
+    buf.extend_from_slice(&RESUME_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&body);
+}
+
+/// Read the optional resume section at the cursor. `Ok(None)` at clean
+/// EOF (an old/plain checkpoint); an error on any trailing garbage.
+fn read_resume_section(cursor: &mut Cursor, params: &[Param]) -> Result<Option<ResumeState>> {
+    if cursor.pos == cursor.bytes.len() {
+        return Ok(None);
+    }
+    let magic = cursor.take(4)?;
+    if magic != RESUME_MAGIC {
+        return Err(Error::Checkpoint(format!(
+            "{} trailing bytes after checkpoint (expected end of file or an MMR1 resume section)",
+            cursor.bytes.len() - cursor.pos + 4
+        )));
+    }
+    let version = cursor.u32()?;
+    if version != RESUME_VERSION {
+        return Err(Error::Checkpoint(format!(
+            "unsupported resume section version {version}"
+        )));
+    }
+    let section_len = cursor.u32()? as usize;
+    let section_end = cursor.pos + section_len;
+    if section_end != cursor.bytes.len() {
+        return Err(Error::Checkpoint(format!(
+            "resume section length {section_len} does not end at end of file"
+        )));
+    }
+    let mut resume = ResumeState {
+        epoch: cursor.u64()?,
+        step: cursor.u64()?,
+        ..ResumeState::default()
+    };
+    if cursor.flag()? {
+        resume.base_lr = Some(cursor.f32()?);
+    }
+    if cursor.flag()? {
+        resume.schedule = Some(match cursor.u8()? {
+            0 => LrSchedule::Constant,
+            1 => LrSchedule::Cosine {
+                total_steps: cursor.u64()?,
+                min_lr_ratio: cursor.f32()?,
+            },
+            2 => LrSchedule::WarmupCosine {
+                warmup_steps: cursor.u64()?,
+                total_steps: cursor.u64()?,
+                min_lr_ratio: cursor.f32()?,
+            },
+            3 => LrSchedule::Step {
+                step_size: cursor.u64()?,
+                gamma: cursor.f32()?,
+                min_lr_ratio: cursor.f32()?,
+            },
+            other => {
+                return Err(Error::Checkpoint(format!(
+                    "unknown schedule tag {other} in resume section"
+                )))
+            }
+        });
+    }
+    if cursor.flag()? {
+        resume.grad_clip = Some(cursor.f32()?);
+    }
+    if cursor.flag()? {
+        let state = cursor.u64()?;
+        let spare_normal = if cursor.flag()? {
+            Some(cursor.f32()?)
+        } else {
+            None
+        };
+        resume.rng_state = Some(RngState {
+            state,
+            spare_normal,
+        });
+    }
+    if cursor.flag()? {
+        let patience = cursor.u64()? as usize;
+        let min_delta = cursor.f64()?;
+        let best = cursor.f64()?;
+        let wait = cursor.u64()? as usize;
+        let last_was_best = cursor.flag()?;
+        resume.early_stopping = Some(EarlyStopping::from_state(
+            patience,
+            min_delta,
+            best,
+            wait,
+            last_was_best,
+        )?);
+    }
+    if cursor.flag()? {
+        let lr = cursor.f32()?;
+        let beta1 = cursor.f32()?;
+        let beta2 = cursor.f32()?;
+        let eps = cursor.f32()?;
+        let weight_decay = cursor.f32()?;
+        let t = cursor.u64()?;
+        let num_params = cursor.u32()? as usize;
+        let (m, v) = if num_params == 0 {
+            (Vec::new(), Vec::new())
+        } else {
+            if num_params != params.len() {
+                return Err(Error::Checkpoint(format!(
+                    "resume adamw state has {num_params} params, model has {}",
+                    params.len()
+                )));
+            }
+            let mut m = Vec::with_capacity(num_params);
+            let mut v = Vec::with_capacity(num_params);
+            for param in params {
+                let name = cursor.string()?;
+                if name != param.name {
+                    return Err(Error::Checkpoint(format!(
+                        "resume adamw param name mismatch: checkpoint has {name:?}, \
+                         model expects {:?}",
+                        param.name
+                    )));
+                }
+                let numel = cursor.u32()? as usize;
+                if numel != param.numel() {
+                    return Err(Error::Checkpoint(format!(
+                        "resume adamw param {name} numel mismatch: checkpoint {numel}, \
+                         model {}",
+                        param.numel()
+                    )));
+                }
+                let mut m_buf = Vec::with_capacity(numel);
+                for _ in 0..numel {
+                    m_buf.push(cursor.f32()?);
+                }
+                let mut v_buf = Vec::with_capacity(numel);
+                for _ in 0..numel {
+                    v_buf.push(cursor.f32()?);
+                }
+                m.push(m_buf);
+                v.push(v_buf);
+            }
+            (m, v)
+        };
+        resume.adamw = Some(AdamWState {
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            t,
+            m,
+            v,
+        });
+    }
+    if cursor.pos != section_end {
+        return Err(Error::Checkpoint(format!(
+            "resume section has {} unparsed bytes",
+            section_end - cursor.pos
+        )));
+    }
+    validate_resume(&resume, params)?;
+    Ok(Some(resume))
 }
 
 #[cfg(test)]
@@ -381,6 +808,32 @@ fn write_f32_list(buf: &mut Vec<u8>, values: &[f32]) {
 
 /// Save a [`ModelFile`] to `path`.
 pub fn save_model(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
+    let buf = model_buf(model, None)?;
+    create_parent_dirs(path.as_ref())?;
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+/// Save a [`ModelFile`] plus a [`ResumeState`] section to `path`. The
+/// file still loads through plain [`load_model`] / [`load_model_any`]
+/// (which ignore the section); [`load_model_with_resume`] returns it.
+pub fn save_model_with_resume(
+    path: impl AsRef<Path>,
+    model: &ModelFile,
+    resume: &ResumeState,
+) -> Result<()> {
+    let buf = model_buf(model, Some(resume))?;
+    create_parent_dirs(path.as_ref())?;
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
+}
+
+fn model_buf(model: &ModelFile, resume: Option<&ResumeState>) -> Result<Vec<u8>> {
+    if let Some(resume) = resume {
+        validate_resume(resume, &model.params)?;
+    }
     let mut buf: Vec<u8> = Vec::new();
     buf.extend_from_slice(MODEL_MAGIC);
     buf.extend_from_slice(&MODEL_VERSION.to_le_bytes());
@@ -417,14 +870,25 @@ pub fn save_model(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     }
-    create_parent_dirs(path.as_ref())?;
-    let mut file = File::create(path)?;
-    file.write_all(&buf)?;
-    Ok(())
+    if let Some(resume) = resume {
+        write_resume_section(&mut buf, resume, &model.params);
+    }
+    Ok(buf)
 }
 
-/// Load a [`ModelFile`] saved by [`save_model`].
+/// Load a [`ModelFile`] saved by [`save_model`]. A resume section, if
+/// present, is validated and ignored.
 pub fn load_model(path: impl AsRef<Path>) -> Result<ModelFile> {
+    load_model_inner(path).map(|(model, _)| model)
+}
+
+/// [`load_model`], also returning the file's [`ResumeState`] (`None`
+/// for a plain/old model file without a resume section).
+pub fn load_model_with_resume(path: impl AsRef<Path>) -> Result<(ModelFile, Option<ResumeState>)> {
+    load_model_inner(path)
+}
+
+fn load_model_inner(path: impl AsRef<Path>) -> Result<(ModelFile, Option<ResumeState>)> {
     let mut bytes = Vec::new();
     File::open(path)?.read_to_end(&mut bytes)?;
     let mut cursor = Cursor {
@@ -491,33 +955,31 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<ModelFile> {
         }
         params.push(Param::new(name, shape, data)?);
     }
-    if cursor.pos != bytes.len() {
-        return Err(Error::Checkpoint(format!(
-            "{} trailing bytes after model file",
-            bytes.len() - cursor.pos
-        )));
-    }
+    let resume = read_resume_section(&mut cursor, &params)?;
     if mean.len() != feature_names.len() || std.len() != feature_names.len() {
         return Err(Error::Checkpoint(
             "standardization stats do not match feature names".into(),
         ));
     }
-    Ok(ModelFile {
-        sizes,
-        activation,
-        classification,
-        feature_names,
-        label_name,
-        class_names,
-        output_names,
-        mean,
-        std,
-        target_mean,
-        target_std,
-        final_loss,
-        final_accuracy,
-        params,
-    })
+    Ok((
+        ModelFile {
+            sizes,
+            activation,
+            classification,
+            feature_names,
+            label_name,
+            class_names,
+            output_names,
+            mean,
+            std,
+            target_mean,
+            target_std,
+            final_loss,
+            final_accuracy,
+            params,
+        },
+        resume,
+    ))
 }
 
 // ------------------------------------------------------- JSON model format
@@ -559,6 +1021,29 @@ fn json_f32_list(values: &[f32]) -> String {
 
 /// Save a [`ModelFile`] as human-readable JSON.
 pub fn save_model_json(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
+    let out = model_json_string(model, None)?;
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Save a [`ModelFile`] as JSON with an embedded `"resume"` object
+/// (see [`ResumeState`]). Plain JSON loaders ignore the object.
+pub fn save_model_json_with_resume(
+    path: impl AsRef<Path>,
+    model: &ModelFile,
+    resume: &ResumeState,
+) -> Result<()> {
+    let out = model_json_string(model, Some(resume))?;
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+fn model_json_string(model: &ModelFile, resume: Option<&ResumeState>) -> Result<String> {
+    if let Some(resume) = resume {
+        validate_resume(resume, &model.params)?;
+    }
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str("  \"format\": \"mm-ai-train-engine-model\",\n");
@@ -615,6 +1100,12 @@ pub fn save_model_json(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> 
         Some(acc) => out.push_str(&format!("  \"final_accuracy\": {acc:?},\n")),
         None => out.push_str("  \"final_accuracy\": null,\n"),
     }
+    if let Some(resume) = resume {
+        out.push_str(&format!(
+            "  \"resume\": {},\n",
+            resume_json_string(resume, &model.params)
+        ));
+    }
     out.push_str("  \"params\": [\n");
     for (i, param) in model.params.iter().enumerate() {
         out.push_str(&format!(
@@ -631,9 +1122,7 @@ pub fn save_model_json(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> 
         ));
     }
     out.push_str("  ]\n}\n");
-    create_parent_dirs(path.as_ref())?;
-    std::fs::write(path, out)?;
-    Ok(())
+    Ok(out)
 }
 
 fn json_err<T>(msg: impl Into<String>) -> Result<T> {
@@ -706,15 +1195,30 @@ fn json_as_usize_list(value: &Json, field: &str) -> Result<Vec<usize>> {
 }
 
 /// Load a [`ModelFile`] from JSON written by [`save_model_json`].
+/// An embedded `"resume"` object, if present, is validated and ignored.
 pub fn load_model_json(path: impl AsRef<Path>) -> Result<ModelFile> {
     let text = std::fs::read_to_string(path)?;
     parse_model_json(&text)
+}
+
+/// [`load_model_json`], also returning the embedded [`ResumeState`]
+/// (`None` when the JSON has no `"resume"` object).
+pub fn load_model_json_with_resume(
+    path: impl AsRef<Path>,
+) -> Result<(ModelFile, Option<ResumeState>)> {
+    let text = std::fs::read_to_string(path)?;
+    parse_model_json_with_resume(&text)
 }
 
 /// Parse a [`ModelFile`] from a JSON string (same format as
 /// [`save_model_json`]). Used by the FFI layer, where the model arrives
 /// as a string rather than a file.
 pub fn parse_model_json(text: &str) -> Result<ModelFile> {
+    parse_model_json_with_resume(text).map(|(model, _)| model)
+}
+
+/// [`parse_model_json`], also returning the embedded [`ResumeState`].
+pub fn parse_model_json_with_resume(text: &str) -> Result<(ModelFile, Option<ResumeState>)> {
     let value = parse_json_document(text)?;
     let obj = match &value {
         Json::Obj(entries) => entries,
@@ -780,22 +1284,281 @@ pub fn parse_model_json(text: &str) -> Result<ModelFile> {
     if mean.len() != feature_names.len() || std.len() != feature_names.len() {
         return json_err("model json: standardization stats do not match feature names");
     }
-    Ok(ModelFile {
-        sizes,
-        activation,
-        classification,
-        feature_names,
-        label_name,
-        class_names,
-        output_names,
-        mean,
-        std,
-        target_mean,
-        target_std,
-        final_loss,
-        final_accuracy,
-        params,
-    })
+    let resume = match object_field(obj, "resume") {
+        Some(value) => Some(parse_resume_json(value, &params)?),
+        None => None,
+    };
+    Ok((
+        ModelFile {
+            sizes,
+            activation,
+            classification,
+            feature_names,
+            label_name,
+            class_names,
+            output_names,
+            mean,
+            std,
+            target_mean,
+            target_std,
+            final_loss,
+            final_accuracy,
+            params,
+        },
+        resume,
+    ))
+}
+
+// Resume state as a JSON object. u64 counters are stored as strings:
+// JSON numbers here parse as f64, which cannot represent every u64
+// (an RNG state especially) exactly.
+
+fn resume_json_string(resume: &ResumeState, params: &[Param]) -> String {
+    let mut fields: Vec<String> = vec![
+        format!("\"epoch\": \"{}\"", resume.epoch),
+        format!("\"step\": \"{}\"", resume.step),
+    ];
+    if let Some(base_lr) = resume.base_lr {
+        fields.push(format!("\"base_lr\": {base_lr:?}"));
+    }
+    if let Some(schedule) = &resume.schedule {
+        let schedule = match *schedule {
+            LrSchedule::Constant => "{\"kind\": \"constant\"}".to_string(),
+            LrSchedule::Cosine {
+                total_steps,
+                min_lr_ratio,
+            } => format!(
+                "{{\"kind\": \"cosine\", \"total_steps\": \"{total_steps}\", \
+                 \"min_lr_ratio\": {min_lr_ratio:?}}}"
+            ),
+            LrSchedule::WarmupCosine {
+                warmup_steps,
+                total_steps,
+                min_lr_ratio,
+            } => format!(
+                "{{\"kind\": \"warmup-cosine\", \"warmup_steps\": \"{warmup_steps}\", \
+                 \"total_steps\": \"{total_steps}\", \"min_lr_ratio\": {min_lr_ratio:?}}}"
+            ),
+            LrSchedule::Step {
+                step_size,
+                gamma,
+                min_lr_ratio,
+            } => format!(
+                "{{\"kind\": \"step\", \"step_size\": \"{step_size}\", \
+                 \"gamma\": {gamma:?}, \"min_lr_ratio\": {min_lr_ratio:?}}}"
+            ),
+        };
+        fields.push(format!("\"schedule\": {schedule}"));
+    }
+    if let Some(grad_clip) = resume.grad_clip {
+        fields.push(format!("\"grad_clip\": {grad_clip:?}"));
+    }
+    if let Some(rng) = &resume.rng_state {
+        let spare = match rng.spare_normal {
+            Some(spare) => format!("{spare:?}"),
+            None => "null".to_string(),
+        };
+        fields.push(format!(
+            "\"rng_state\": {{\"state\": \"{}\", \"spare_normal\": {spare}}}",
+            rng.state
+        ));
+    }
+    if let Some(early) = &resume.early_stopping {
+        // best is +inf before the first evaluation; JSON has no infinity.
+        let best = if early.best().is_finite() {
+            format!("{:?}", early.best())
+        } else {
+            "null".to_string()
+        };
+        fields.push(format!(
+            "\"early_stopping\": {{\"patience\": \"{}\", \"min_delta\": {:?}, \
+             \"best\": {best}, \"wait\": \"{}\", \"last_was_best\": {}}}",
+            early.patience(),
+            early.min_delta(),
+            early.wait(),
+            early.is_best()
+        ));
+    }
+    if let Some(adamw) = &resume.adamw {
+        let mut adamw_fields = vec![
+            format!("\"lr\": {:?}", adamw.lr),
+            format!("\"beta1\": {:?}", adamw.beta1),
+            format!("\"beta2\": {:?}", adamw.beta2),
+            format!("\"eps\": {:?}", adamw.eps),
+            format!("\"weight_decay\": {:?}", adamw.weight_decay),
+            format!("\"t\": \"{}\"", adamw.t),
+        ];
+        if !adamw.m.is_empty() {
+            let buffers: Vec<String> = params
+                .iter()
+                .enumerate()
+                .map(|(i, param)| {
+                    format!(
+                        "{{\"name\": {}, \"m\": {}, \"v\": {}}}",
+                        json_escape(&param.name),
+                        json_f32_list(&adamw.m[i]),
+                        json_f32_list(&adamw.v[i])
+                    )
+                })
+                .collect();
+            adamw_fields.push(format!("\"params\": [{}]", buffers.join(", ")));
+        }
+        fields.push(format!("\"adamw\": {{{}}}", adamw_fields.join(", ")));
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+fn json_as_u64(value: &Json, field: &str) -> Result<u64> {
+    match value {
+        // Written as a string (see above); a plain non-negative integer
+        // is also accepted for hand-written files.
+        Json::Str(s) => s
+            .parse::<u64>()
+            .map_err(|_| Error::Checkpoint(format!("model json: field {field:?} is not a u64"))),
+        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => Ok(*n as u64),
+        _ => json_err(format!("model json: field {field:?} must be a u64 string")),
+    }
+}
+
+fn json_as_f32(value: &Json, field: &str) -> Result<f32> {
+    match value {
+        Json::Num(n) => Ok(*n as f32),
+        _ => json_err(format!("model json: field {field:?} must be a number")),
+    }
+}
+
+fn json_as_obj<'a>(value: &'a Json, field: &str) -> Result<&'a [(String, Json)]> {
+    match value {
+        Json::Obj(entries) => Ok(entries),
+        _ => json_err(format!("model json: field {field:?} must be an object")),
+    }
+}
+
+fn parse_resume_json(value: &Json, params: &[Param]) -> Result<ResumeState> {
+    let obj = json_as_obj(value, "resume")?;
+    let mut resume = ResumeState {
+        epoch: json_as_u64(json_get(obj, "epoch")?, "epoch")?,
+        step: json_as_u64(json_get(obj, "step")?, "step")?,
+        ..ResumeState::default()
+    };
+    if let Some(value) = object_field(obj, "base_lr") {
+        resume.base_lr = Some(json_as_f32(value, "base_lr")?);
+    }
+    if let Some(value) = object_field(obj, "schedule") {
+        let schedule = json_as_obj(value, "schedule")?;
+        let kind = json_as_str(json_get(schedule, "kind")?, "kind")?;
+        resume.schedule = Some(match kind.as_str() {
+            "constant" => LrSchedule::Constant,
+            "cosine" => LrSchedule::Cosine {
+                total_steps: json_as_u64(json_get(schedule, "total_steps")?, "total_steps")?,
+                min_lr_ratio: json_as_f32(json_get(schedule, "min_lr_ratio")?, "min_lr_ratio")?,
+            },
+            "warmup-cosine" => LrSchedule::WarmupCosine {
+                warmup_steps: json_as_u64(json_get(schedule, "warmup_steps")?, "warmup_steps")?,
+                total_steps: json_as_u64(json_get(schedule, "total_steps")?, "total_steps")?,
+                min_lr_ratio: json_as_f32(json_get(schedule, "min_lr_ratio")?, "min_lr_ratio")?,
+            },
+            "step" => LrSchedule::Step {
+                step_size: json_as_u64(json_get(schedule, "step_size")?, "step_size")?,
+                gamma: json_as_f32(json_get(schedule, "gamma")?, "gamma")?,
+                min_lr_ratio: json_as_f32(json_get(schedule, "min_lr_ratio")?, "min_lr_ratio")?,
+            },
+            other => {
+                return json_err(format!(
+                    "model json: unknown schedule kind {other:?} in resume state"
+                ))
+            }
+        });
+    }
+    if let Some(value) = object_field(obj, "grad_clip") {
+        resume.grad_clip = Some(json_as_f32(value, "grad_clip")?);
+    }
+    if let Some(value) = object_field(obj, "rng_state") {
+        let rng = json_as_obj(value, "rng_state")?;
+        let spare_normal = match json_get(rng, "spare_normal")? {
+            Json::Null => None,
+            value => Some(json_as_f32(value, "spare_normal")?),
+        };
+        resume.rng_state = Some(RngState {
+            state: json_as_u64(json_get(rng, "state")?, "state")?,
+            spare_normal,
+        });
+    }
+    if let Some(value) = object_field(obj, "early_stopping") {
+        let early = json_as_obj(value, "early_stopping")?;
+        let best = match json_get(early, "best")? {
+            Json::Null => f64::INFINITY,
+            Json::Num(n) => *n,
+            _ => return json_err("model json: field \"best\" must be a number or null"),
+        };
+        let last_was_best = match json_get(early, "last_was_best")? {
+            Json::Bool(b) => *b,
+            _ => return json_err("model json: field \"last_was_best\" must be a boolean"),
+        };
+        resume.early_stopping = Some(EarlyStopping::from_state(
+            json_as_u64(json_get(early, "patience")?, "patience")? as usize,
+            match json_get(early, "min_delta")? {
+                Json::Num(n) => *n,
+                _ => return json_err("model json: field \"min_delta\" must be a number"),
+            },
+            best,
+            json_as_u64(json_get(early, "wait")?, "wait")? as usize,
+            last_was_best,
+        )?);
+    }
+    if let Some(value) = object_field(obj, "adamw") {
+        let adamw = json_as_obj(value, "adamw")?;
+        let (m, v) = match object_field(adamw, "params") {
+            None => (Vec::new(), Vec::new()),
+            Some(Json::Arr(items)) => {
+                if items.len() != params.len() {
+                    return json_err(format!(
+                        "model json: resume adamw state has {} params, model has {}",
+                        items.len(),
+                        params.len()
+                    ));
+                }
+                let mut m = Vec::with_capacity(items.len());
+                let mut v = Vec::with_capacity(items.len());
+                for (item, param) in items.iter().zip(params) {
+                    let entry = json_as_obj(item, "adamw.params")?;
+                    let name = json_as_str(json_get(entry, "name")?, "name")?;
+                    if name != param.name {
+                        return json_err(format!(
+                            "model json: resume adamw param name mismatch: file has \
+                             {name:?}, model expects {:?}",
+                            param.name
+                        ));
+                    }
+                    let m_buf = json_as_f32_list(json_get(entry, "m")?, "m")?;
+                    let v_buf = json_as_f32_list(json_get(entry, "v")?, "v")?;
+                    if m_buf.len() != param.numel() || v_buf.len() != param.numel() {
+                        return json_err(format!(
+                            "model json: resume adamw param {name} buffer length does \
+                             not match model numel {}",
+                            param.numel()
+                        ));
+                    }
+                    m.push(m_buf);
+                    v.push(v_buf);
+                }
+                (m, v)
+            }
+            Some(_) => return json_err("model json: field \"params\" must be an array"),
+        };
+        resume.adamw = Some(AdamWState {
+            lr: json_as_f32(json_get(adamw, "lr")?, "lr")?,
+            beta1: json_as_f32(json_get(adamw, "beta1")?, "beta1")?,
+            beta2: json_as_f32(json_get(adamw, "beta2")?, "beta2")?,
+            eps: json_as_f32(json_get(adamw, "eps")?, "eps")?,
+            weight_decay: json_as_f32(json_get(adamw, "weight_decay")?, "weight_decay")?,
+            t: json_as_u64(json_get(adamw, "t")?, "t")?,
+            m,
+            v,
+        });
+    }
+    validate_resume(&resume, params)?;
+    Ok(resume)
 }
 
 fn has_extension(path: &Path, ext: &str) -> bool {
@@ -818,25 +1581,58 @@ pub fn save_model_any(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
     }
 }
 
+/// [`save_model_any`] with a [`ResumeState`]: binary and JSON model
+/// files embed it; GGUF cannot carry it and is an error (save the
+/// resume checkpoint as `.bin`/`.json`, export GGUF separately).
+pub fn save_model_any_with_resume(
+    path: impl AsRef<Path>,
+    model: &ModelFile,
+    resume: &ResumeState,
+) -> Result<()> {
+    let path = path.as_ref();
+    if has_extension(path, "gguf") {
+        return Err(Error::Checkpoint(
+            "resume state cannot be stored in a GGUF file; save the resume              checkpoint as binary or JSON and export GGUF separately"
+                .into(),
+        ));
+    }
+    if has_extension(path, "json") {
+        save_model_json_with_resume(path, model, resume)
+    } else {
+        save_model_with_resume(path, model, resume)
+    }
+}
+
 /// Load a model saved by [`save_model_any`]: JSON if the extension is
 /// `.json` or the content starts with `{`, binary otherwise.
 pub fn load_model_any(path: impl AsRef<Path>) -> Result<ModelFile> {
+    load_model_any_with_resume(path).map(|(model, _)| model)
+}
+
+/// [`load_model_any`], also returning the file's [`ResumeState`]
+/// (`None` for plain/old files and for GGUF, which never carries one).
+pub fn load_model_any_with_resume(
+    path: impl AsRef<Path>,
+) -> Result<(ModelFile, Option<ResumeState>)> {
     let path = path.as_ref();
     let is_json_ext = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     if is_json_ext {
-        return load_model_json(path);
+        return load_model_json_with_resume(path);
     }
     let bytes = std::fs::read(path)?;
     if crate::gguf::is_gguf(&bytes) {
-        return crate::gguf::mlp_from_gguf(&crate::gguf::parse_gguf_bytes(&bytes)?);
+        return Ok((
+            crate::gguf::mlp_from_gguf(&crate::gguf::parse_gguf_bytes(&bytes)?)?,
+            None,
+        ));
     }
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-        return load_model_json(path);
+        return load_model_json_with_resume(path);
     }
-    load_model(path)
+    load_model_with_resume(path)
 }
 
 // ------------------------------------------------------- text model file

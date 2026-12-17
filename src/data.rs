@@ -7,7 +7,7 @@
 //! reproducible for a given seed.
 
 use crate::error::{shape_err, Result};
-use crate::rng::Rng;
+use crate::rng::{Rng, RngState};
 
 /// In-memory dataset of `(features, label/target)` rows.
 #[derive(Debug, Clone)]
@@ -147,6 +147,19 @@ impl DataLoader {
 
     pub fn dataset(&self) -> &Dataset {
         &self.dataset
+    }
+
+    /// Snapshot the shuffle RNG state (checkpoint resume). Store this
+    /// alongside the weights/optimizer and restore it with
+    /// [`DataLoader::set_rng_state`] so the resumed run sees the same
+    /// batch order an uninterrupted run would.
+    pub fn rng_state(&self) -> RngState {
+        self.rng.state()
+    }
+
+    /// Restore a shuffle RNG snapshot taken by [`DataLoader::rng_state`].
+    pub fn set_rng_state(&mut self, state: RngState) {
+        self.rng.set_state(state);
     }
 
     /// Number of batches per epoch (last batch may be smaller).

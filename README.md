@@ -30,7 +30,7 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
 - **Image training (v0.3, PNG v0.5, JPEG v0.7)** — `train-image` folder-per-class
   image (`.png`/`.jpg`/`.pgm`/`.ppm`) small CNN train, `predict-image` predict.
   Dataset `demo-image` synthetic shapes (circle/square/triangle).
-  Baseline JPEG ရပါပြီ (progressive မရသေးပါ)။
+  Baseline + progressive JPEG နဲ့ EXIF orientation ရပါပြီ (v0.8)။
 - **App model save (v0.5)** — Train page **Save model JSON file**
   train model file device storage save (copy လည်း ရတုန်းပါ)။
 - **SQLite + PDF (v0.4)** — SQLite `.db` file ကို တိုက်ရိုက် train လို့ရပြီး
@@ -197,8 +197,10 @@ onto white. Honest limits: the model input is still small grayscale
 (no color channels, no augmentation), CPU single-threaded, fixed
 two-conv architecture. JPEG decoding is also our own (`src/jpeg.rs`):
 baseline DCT/Huffman, grayscale + YCbCr color, 4:4:4/4:2:2/4:2:0/4:1:1
-sampling, restart markers; progressive/arithmetic/12-bit/CMYK JPEGs
-give a clear error (convert those to PNG/baseline first).
+sampling, restart markers, progressive (SOF2 spectral selection +
+successive approximation, v0.8); arithmetic/12-bit/CMYK JPEGs give a
+clear error. EXIF orientation (JPEG APP1 / PNG eXIf, all 8 values) is
+applied on load so phone photos train upright (v0.8).
 
 ### You define the output, you choose the save target
 
@@ -239,8 +241,10 @@ auth/TLS** — put a reverse proxy in front for public use.
 (std Rust has no TLS client); `/start`/`/help` supported, text models
 answer questions, MLP models predict from comma-separated values.
 `--quantize q8_0` writes real GGUF Q8_0 blocks (32 values, f16 scale +
-i8 quants, ~3.8x smaller weights, small loss); this engine reads them
-back transparently. F32 stays the default.
+i8 quants, ~3.8x smaller weights, small loss); `--quantize q4_0`
+(v0.8) writes Q4_0 blocks (f16 scale + packed nibbles, smaller still,
+lossier — Q8_0 is the safer default). This engine reads both back
+transparently. F32 stays the default.
 
 ## Flutter app (Train page + Bot page)
 
@@ -325,9 +329,10 @@ formats allowed. PNG: own decoder (gray/RGB/RGBA/palette/gray+alpha,
 1-16 bit, filters, Adam7, CRC checked). Color becomes grayscale
 (BT.601 luma), alpha is composited onto white, pixels normalized to
 0..1, bilinear-resized to `--size`. Train with `train-image`, predict
-with `predict-image`. JPEG: own baseline decoder (Huffman/DCT,
-4:4:4/4:2:2/4:2:0/4:1:1, restart markers); progressive/arithmetic/
-12-bit/CMYK JPEGs give a clear error — we don't pretend otherwise.
+with `predict-image`. JPEG: own decoder (Huffman/DCT,
+4:4:4/4:2:2/4:2:0/4:1:1, restart markers, progressive SOF2);
+arithmetic/12-bit/CMYK JPEGs give a clear error — we don't pretend
+otherwise. EXIF orientation is applied for JPEG and PNG.
 
 ### SQLite — supported now (v0.4, direct reader)
 
@@ -470,7 +475,7 @@ cd app && flutter analyze && flutter test
 
 - CPU only, single-threaded, `f32`; bias-row broadcasting only;
   MLP + tiny GPT + small CNN models. Image model input is small
-  grayscale (PNG/JPEG/PGM/PPM in; baseline JPEG only, no color channels, no
+  grayscale (PNG/JPEG/PGM/PPM in; no color channels, no
   augmentation; PNG gamma/color profiles ignored). The GPT is
   tiny by design — a learning/small-data model, not an LLM. Generation
   recomputes the full context each token (no KV cache).
@@ -501,8 +506,13 @@ cd app && flutter analyze && flutter test
    GGUF model files~~ — done in v0.6. Text model in app is next.
 4. ~~Telegram/web bot wrapper~~ — done in v0.7 (`serve` web chat +
    `telegram` bot; also JPEG decoder, GGUF Q8_0 quantization, app
-   Save-GGUF via FFI). Text model in app is next.
-5. GPU backend, f16/mixed precision, safetensors/ONNX export, KV cache
+   Save-GGUF via FFI).
+   ~~KV cache; Q&A loss masking; progressive JPEG + EXIF; GGUF Q4_0;
+   text Q&A in app Bot page via FFI~~ — done in v0.8
+   (`train-text --mask-prompt` default true for Q&A JSONL: loss on
+   answer tokens only; Bot page picks a .gguf text model and chats
+   when the Rust library is bundled, clear fallback otherwise).
+5. GPU backend, f16/mixed precision, safetensors/ONNX export
 6. GUI wrapper for the CLI; iOS app
 
 ## Repo layout

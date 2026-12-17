@@ -226,6 +226,8 @@ pub fn load_image(path: impl AsRef<Path>) -> Result<GrayImage> {
 pub fn parse_image(bytes: &[u8]) -> Result<GrayImage> {
     if crate::png::is_png(bytes) {
         crate::png::parse_png(bytes)
+    } else if crate::jpeg::is_jpeg(bytes) {
+        crate::jpeg::decode_jpeg(bytes)
     } else {
         parse_pnm(bytes)
     }
@@ -285,6 +287,8 @@ impl ImageDataset {
 fn is_image_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         e.eq_ignore_ascii_case("png")
+            || e.eq_ignore_ascii_case("jpg")
+            || e.eq_ignore_ascii_case("jpeg")
             || e.eq_ignore_ascii_case("pgm")
             || e.eq_ignore_ascii_case("ppm")
     })
@@ -307,7 +311,7 @@ pub fn load_folder_dataset(root: impl AsRef<Path>, size: usize) -> Result<ImageD
     if !root.is_dir() {
         return image_err(format!(
             "{} is not a folder-per-class dataset directory \
-             (expected one sub-folder per class with .png/.pgm/.ppm images)",
+             (expected one sub-folder per class with .png/.jpg/.jpeg/.pgm/.ppm images)",
             root.display()
         ));
     }
@@ -334,7 +338,7 @@ pub fn load_folder_dataset(root: impl AsRef<Path>, size: usize) -> Result<ImageD
         }
         if found == 0 {
             return image_err(format!(
-                "class folder {} has no .png/.pgm/.ppm images",
+                "class folder {} has no .png/.jpg/.jpeg/.pgm/.ppm images",
                 class_dir.display()
             ));
         }

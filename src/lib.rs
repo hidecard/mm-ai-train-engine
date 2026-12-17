@@ -19,7 +19,7 @@
 //!   pre-LN, GELU MLP) for text / Q&A training and generation.
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
 //!   for grayscale image classification.
-//! - [`image`] — PNG/PGM/PPM loading, folder-per-class datasets,
+//! - [`image`] — PNG/JPEG/PGM/PPM loading, folder-per-class datasets,
 //!   synthetic shapes generator.
 //! - [`png`] — PNG decoder (gray/RGB/RGBA/palette, filters, Adam7).
 //! - [`optim`] — SGD with momentum, AdamW.
@@ -30,6 +30,9 @@
 //! - [`inflate`] — DEFLATE/zlib decoder (own implementation).
 //! - [`pdf`] — PDF text extraction (FlateDecode streams, Tj/TJ operators).
 //! - [`gguf`] — GGUF v3 container read/write (custom mmte-* architectures).
+//! - [`jpeg`] — baseline JPEG decoder (Huffman/DCT, 4:2:0 etc).
+//! - [`serve`] — web chat server (own HTTP/1.1, localhost default).
+//! - [`telegram`] — Telegram bot via system curl transport.
 //! - [`ffi`] — C ABI (`mmte_*`) for embedding in the Flutter app.
 //! - [`checkpoint`] — own documented binary format, validated load.
 //! - [`train`] — epoch helpers: forward -> loss -> backward -> step.
@@ -76,12 +79,15 @@ pub mod gguf;
 pub mod gpt;
 pub mod image;
 pub mod inflate;
+pub mod jpeg;
 pub mod nn;
 pub mod optim;
 pub mod pdf;
 pub mod png;
 pub mod rng;
+pub mod serve;
 pub mod sqlite;
 pub mod tape;
+pub mod telegram;
 pub mod tokenizer;
 pub mod train;

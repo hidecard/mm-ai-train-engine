@@ -6,13 +6,18 @@
 //!   valid until the next `mmte_*` call on the same thread.
 //! - [`mmte_predict_json`] returns a heap-allocated C string owned by
 //!   the caller; free it exactly once with [`mmte_free_string`].
+//! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
+//!   by the caller; free it exactly once with [`mmte_free_bytes`],
+//!   passing back the length it reported through `out_len`.
 //! - Input strings are borrowed for the duration of the call only.
 //!
 //! Every function is null-safe and panic-safe (`catch_unwind`): bad
-//! input yields a `{"error": "..."}` JSON string (and sets
-//! [`mmte_last_error`]), never a crash across the FFI boundary. This is
-//! deliberate — the app treats the native library as an enhancement and
-//! falls back to its pure-Dart engine if loading or calling fails.
+//! input to [`mmte_predict_json`] yields a `{"error": "..."}` JSON
+//! string, bad input to [`mmte_export_gguf`] yields null, and both
+//! set [`mmte_last_error`] — never a crash across the FFI boundary.
+//! This is deliberate — the app treats the native library as an
+//! enhancement and falls back to its pure-Dart engine if loading or
+//! calling fails.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
@@ -20,6 +25,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::checkpoint::parse_model_json;
 use crate::formats::{object_field, parse_json_document, Json};
+use crate::gguf::{write_gguf_bytes, MetaValue};
 
 static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -225,6 +231,175 @@ pub extern "C" fn mmte_predict_json(
     }
 }
 
+fn export_gguf_inner(model_json: &str) -> Result<Vec<u8>, String> {
+    let model = parse_model_json(model_json).map_err(|e| e.to_string())?;
+    // Refuse to export a model whose tensors do not match its
+    // architecture (or hold non-finite values): the file would not
+    // load back, so fail here with a clear error instead.
+    model.to_mlp().map_err(|e| e.to_string())?;
+    let finite = model
+        .params
+        .iter()
+        .all(|p| p.data.iter().all(|v| v.is_finite()))
+        && model
+            .mean
+            .iter()
+            .chain(&model.std)
+            .chain(&model.target_mean)
+            .chain(&model.target_std)
+            .all(|v| v.is_finite());
+    if !finite {
+        return Err("model contains non-finite values; cannot export GGUF".into());
+    }
+    // Same metadata `gguf::save_mlp_gguf` writes for a path, built
+    // here from the public gguf API so the bytes can cross the FFI
+    // boundary without a temporary file. Keep the keys in sync with
+    // `gguf::mlp_from_gguf`, which reads them back.
+    let metadata = vec![
+        (
+            "general.architecture".into(),
+            MetaValue::Str("mmte-mlp".into()),
+        ),
+        (
+            "general.name".into(),
+            MetaValue::Str(model.label_name.clone()),
+        ),
+        (
+            "mmte.task".into(),
+            MetaValue::Str(
+                if model.classification {
+                    "classification"
+                } else {
+                    "regression"
+                }
+                .into(),
+            ),
+        ),
+        (
+            "mmte.activation".into(),
+            MetaValue::Str(model.activation.name().into()),
+        ),
+        (
+            "mmte.sizes".into(),
+            MetaValue::ArrayU32(model.sizes.iter().map(|s| *s as u32).collect()),
+        ),
+        (
+            "mmte.feature_names".into(),
+            MetaValue::ArrayStr(model.feature_names.clone()),
+        ),
+        (
+            "mmte.label_name".into(),
+            MetaValue::Str(model.label_name.clone()),
+        ),
+        (
+            "mmte.class_names".into(),
+            MetaValue::ArrayStr(model.class_names.clone()),
+        ),
+        (
+            "mmte.output_names".into(),
+            MetaValue::ArrayStr(model.output_names.clone()),
+        ),
+        (
+            "mmte.standardization.mean".into(),
+            MetaValue::ArrayF32(model.mean.clone()),
+        ),
+        (
+            "mmte.standardization.std".into(),
+            MetaValue::ArrayF32(model.std.clone()),
+        ),
+        (
+            "mmte.target_standardization.mean".into(),
+            MetaValue::ArrayF32(model.target_mean.clone()),
+        ),
+        (
+            "mmte.target_standardization.std".into(),
+            MetaValue::ArrayF32(model.target_std.clone()),
+        ),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        (
+            "mmte.has_final_accuracy".into(),
+            MetaValue::Bool(model.final_accuracy.is_some()),
+        ),
+        (
+            "mmte.final_accuracy".into(),
+            MetaValue::F64(model.final_accuracy.unwrap_or(0.0)),
+        ),
+    ];
+    write_gguf_bytes(&metadata, &model.params).map_err(|e| e.to_string())
+}
+
+/// Export an MLP model as GGUF v3 bytes (`general.architecture =
+/// "mmte-mlp"`, the same file `mm-ai-train export --out model.gguf`
+/// writes; only this engine reads the custom architecture back).
+///
+/// - `model_json`: model JSON in the format `mm-ai-train export --out
+///   model.json` writes (same format the app exports).
+/// - `out_len`: receives the byte length on success, `0` on failure.
+///   Must not be null.
+///
+/// Returns a caller-owned buffer of `*out_len` bytes (free exactly
+/// once with [`mmte_free_bytes`], passing the same length), or null
+/// on any bad input, with the reason in [`mmte_last_error`].
+#[no_mangle]
+pub extern "C" fn mmte_export_gguf(model_json: *const c_char, out_len: *mut usize) -> *mut u8 {
+    if out_len.is_null() {
+        set_last_error("mmte_export_gguf: out_len is null");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: out_len is non-null; the caller guarantees it points to
+    // a writable usize for the call duration (documented contract).
+    unsafe {
+        *out_len = 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if model_json.is_null() {
+            return Err("mmte_export_gguf: null argument".to_string());
+        }
+        // SAFETY: as in mmte_predict_json, a non-null pointer must be
+        // a valid NUL-terminated string for the call duration.
+        let model_text = unsafe { CStr::from_ptr(model_json) }
+            .to_str()
+            .map_err(|_| "mmte_export_gguf: model_json is not valid UTF-8".to_string())?;
+        export_gguf_inner(model_text)
+    }));
+    let bytes = match result {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(message)) => {
+            set_last_error(&message);
+            return std::ptr::null_mut();
+        }
+        Err(_) => {
+            set_last_error("mmte_export_gguf: internal panic caught");
+            return std::ptr::null_mut();
+        }
+    };
+    clear_last_error();
+    let boxed = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    // SAFETY: out_len checked non-null above.
+    unsafe {
+        *out_len = len;
+    }
+    ptr
+}
+
+/// Free a buffer returned by [`mmte_export_gguf`]. `len` must be the
+/// length that call reported through `out_len`. Null is a no-op.
+/// Freeing any other pointer (or freeing twice, or with a different
+/// length) is undefined behaviour, as with C `free`.
+#[no_mangle]
+pub extern "C" fn mmte_free_bytes(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees ptr/len came from mmte_export_gguf
+    // and have not been freed before (documented ownership rule).
+    unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +420,28 @@ mod tests {
         {"name": "layer0.bias", "shape": [3], "data": [0.0, 0.0, -1.0]}
       ]
     }"#;
+
+    fn regression_model() -> String {
+        MODEL
+            .replace("\"classification\"", "\"regression\"")
+            .replace(
+                "\"class_names\": [\"alpha\", \"beta\", \"gamma\"], \"output_names\": []",
+                "\"class_names\": [], \"output_names\": [\"price\"]",
+            )
+            .replace("\"sizes\": [2, 3]", "\"sizes\": [2, 1]")
+            .replace(
+                "\"shape\": [2, 3],\n         \"data\": [2.0, 0.0, 0.0, 0.0, 2.0, 0.0]",
+                "\"shape\": [2, 1], \"data\": [2.0, 3.0]",
+            )
+            .replace(
+                "\"shape\": [3], \"data\": [0.0, 0.0, -1.0]",
+                "\"shape\": [1], \"data\": [1.0]",
+            )
+            .replace(
+                "\"target_standardization\": {\"mean\": [], \"std\": []}",
+                "\"target_standardization\": {\"mean\": [100.0], \"std\": [10.0]}",
+            )
+    }
 
     fn call(model: &str, features: &str) -> String {
         let model_c = CString::new(model).unwrap();
@@ -281,26 +478,7 @@ mod tests {
 
     #[test]
     fn predict_regression_outputs() {
-        let model = MODEL
-            .replace("\"classification\"", "\"regression\"")
-            .replace(
-                "\"class_names\": [\"alpha\", \"beta\", \"gamma\"], \"output_names\": []",
-                "\"class_names\": [], \"output_names\": [\"price\"]",
-            )
-            .replace("\"sizes\": [2, 3]", "\"sizes\": [2, 1]")
-            .replace(
-                "\"shape\": [2, 3],\n         \"data\": [2.0, 0.0, 0.0, 0.0, 2.0, 0.0]",
-                "\"shape\": [2, 1], \"data\": [2.0, 3.0]",
-            )
-            .replace(
-                "\"shape\": [3], \"data\": [0.0, 0.0, -1.0]",
-                "\"shape\": [1], \"data\": [1.0]",
-            )
-            .replace(
-                "\"target_standardization\": {\"mean\": [], \"std\": []}",
-                "\"target_standardization\": {\"mean\": [100.0], \"std\": [10.0]}",
-            );
-        let json = call(&model, "[1.0, 1.0]");
+        let json = call(&regression_model(), "[1.0, 1.0]");
         // raw = 2+3+1 = 6, un-standardized = 6*10+100 = 160.
         assert!(json.contains("\"outputs\": [160.0]"), "{json}");
     }
@@ -328,5 +506,96 @@ mod tests {
         assert!(text.contains("null argument"), "{text}");
         mmte_free_string(ptr);
         mmte_free_string(std::ptr::null_mut());
+    }
+
+    fn export_gguf(model: &str) -> Vec<u8> {
+        let model_c = CString::new(model).unwrap();
+        let mut len = usize::MAX;
+        let ptr = mmte_export_gguf(model_c.as_ptr(), &mut len);
+        assert!(!ptr.is_null(), "export failed");
+        assert!(len > 0 && len != usize::MAX);
+        // SAFETY: ptr/len are a fresh mmte_export_gguf result; copy
+        // the bytes out before freeing exactly once.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        mmte_free_bytes(ptr, len);
+        bytes
+    }
+
+    fn last_error() -> String {
+        // SAFETY: library-owned string, valid until the next call.
+        unsafe { CStr::from_ptr(mmte_last_error()) }
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn export_gguf_round_trip_predictions_match() {
+        for model_json in [MODEL.to_string(), regression_model()] {
+            let bytes = export_gguf(&model_json);
+            assert_eq!(&bytes[0..4], b"GGUF");
+            assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 3);
+            assert_eq!(last_error(), "", "success clears the last error");
+
+            let file = crate::gguf::parse_gguf_bytes(&bytes).unwrap();
+            assert_eq!(crate::gguf::architecture(&file), Some("mmte-mlp"));
+            let restored = crate::gguf::mlp_from_gguf(&file).unwrap();
+            let original = parse_model_json(&model_json).unwrap();
+            assert_eq!(restored.class_names, original.class_names);
+            assert_eq!(restored.output_names, original.output_names);
+            assert_eq!(restored.feature_names, original.feature_names);
+            assert_eq!(restored.params.len(), original.params.len());
+            for (a, b) in restored.params.iter().zip(&original.params) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.shape, b.shape);
+                assert_eq!(a.data, b.data);
+            }
+            // Same predictions through both models, display values
+            // included (regression un-standardization included).
+            for features in [[3.0f32, 0.0], [0.0, 3.0], [1.0, 1.0]] {
+                let run = |model: &crate::checkpoint::ModelFile| {
+                    let standardized = model.standardize(&features).unwrap();
+                    let raw = model.to_mlp().unwrap().predict(&standardized, 1).unwrap();
+                    model.display_outputs(&raw)
+                };
+                assert_eq!(run(&restored), run(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn export_gguf_bad_input_returns_null_not_crash() {
+        // Not JSON, and JSON whose tensors do not match its sizes.
+        for model in [
+            "not json",
+            &MODEL.replace("\"sizes\": [2, 3]", "\"sizes\": [2, 4]"),
+        ] {
+            let model_c = CString::new(model).unwrap();
+            let mut len = usize::MAX;
+            let ptr = mmte_export_gguf(model_c.as_ptr(), &mut len);
+            assert!(ptr.is_null());
+            assert_eq!(len, 0);
+            assert!(!last_error().is_empty());
+        }
+        // Null model: null out, length zeroed, error set.
+        let mut len = usize::MAX;
+        let ptr = mmte_export_gguf(std::ptr::null(), &mut len);
+        assert!(ptr.is_null());
+        assert_eq!(len, 0);
+        assert!(last_error().contains("null argument"), "{}", last_error());
+        // Null out_len: null out, error set, no dereference.
+        let model_c = CString::new(MODEL).unwrap();
+        let ptr = mmte_export_gguf(model_c.as_ptr(), std::ptr::null_mut());
+        assert!(ptr.is_null());
+        assert!(last_error().contains("out_len"), "{}", last_error());
+        // Invalid UTF-8 model string.
+        let bad_utf8: [c_char; 2] = [-1, 0];
+        let mut len = usize::MAX;
+        let ptr = mmte_export_gguf(bad_utf8.as_ptr(), &mut len);
+        assert!(ptr.is_null());
+        assert_eq!(len, 0);
+        assert!(last_error().contains("UTF-8"), "{}", last_error());
+        // Freeing null is a no-op.
+        mmte_free_bytes(std::ptr::null_mut(), 0);
     }
 }

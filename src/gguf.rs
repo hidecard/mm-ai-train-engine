@@ -16,9 +16,10 @@
 //! metadata KV: key string (u64 len + bytes), value_type u32, value
 //! tensor infos: name string, n_dims u32, dims u64[n_dims] (reversed
 //!   vs our row-major shape, ggml convention: ne[0] is fastest),
-//!   type u32 (0 = F32), offset u64 (from start of tensor data)
+//!   type u32 (0 = F32, 8 = Q8_0), offset u64 (from start of tensor data)
 //! padding to general.alignment (32)
-//! tensor data: F32 little-endian, each tensor at an aligned offset
+//! tensor data: F32 little-endian (or Q8_0 blocks, see [`Quantization`]),
+//!   each tensor at an aligned offset
 //! ```
 
 use std::collections::BTreeMap;
@@ -34,6 +35,12 @@ const MAGIC: &[u8; 4] = b"GGUF";
 const VERSION: u32 = 3;
 const ALIGNMENT: usize = 32;
 const TYPE_F32: u32 = 0;
+/// ggml tensor type id for Q8_0.
+const TYPE_Q8_0: u32 = 8;
+/// Values per Q8_0 block (ggml `QK8_0`).
+const Q8_0_BLOCK_VALUES: usize = 32;
+/// Bytes per Q8_0 block: f16 scale `d` + 32 i8 quants.
+const Q8_0_BLOCK_BYTES: usize = 34;
 
 // GGUF metadata value types.
 const T_UINT32: u32 = 4;
@@ -106,11 +113,49 @@ impl MetaValue {
 }
 
 /// A parsed GGUF file: metadata + F32 tensors (row-major shapes).
+/// Q8_0 tensors are dequantized to F32 while parsing, so `tensors`
+/// always holds plain F32 data whichever type the file used.
 #[derive(Debug, Clone)]
 pub struct GgufFile {
     pub version: u32,
     pub metadata: BTreeMap<String, MetaValue>,
     pub tensors: Vec<Param>,
+}
+
+/// Tensor storage type used when writing a GGUF file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quantization {
+    /// Plain F32 tensors (ggml type 0). The default; lossless.
+    #[default]
+    F32,
+    /// Q8_0 (ggml type 8): blocks of 32 values stored as an f16 scale
+    /// plus 32 i8 quants — 34 bytes per 32 values instead of 128
+    /// (~3.76x smaller for quantized tensors, lossy). Only tensors
+    /// whose element count is a multiple of 32 (and at least 32) are
+    /// quantized; the rest (e.g. small biases) stay F32, exactly like
+    /// ggml's own quantizer. Files that contain Q8_0 tensors carry
+    /// `mmte.quantization = "q8_0"` metadata.
+    Q8_0,
+}
+
+impl Quantization {
+    /// Stable lowercase name (`"f32"` / `"q8_0"`), as stored in
+    /// `mmte.quantization` metadata and accepted by [`Self::from_name`].
+    pub fn name(self) -> &'static str {
+        match self {
+            Quantization::F32 => "f32",
+            Quantization::Q8_0 => "q8_0",
+        }
+    }
+
+    /// Parse a quantization name (`"f32"`, `"q8_0"`; also `"q8"`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "f32" => Some(Quantization::F32),
+            "q8_0" | "q8" => Some(Quantization::Q8_0),
+            _ => None,
+        }
+    }
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -179,20 +224,207 @@ fn align_up(value: usize, alignment: usize) -> usize {
     value.div_ceil(alignment) * alignment
 }
 
+/// Convert an f32 to IEEE 754 half precision (f16) bits,
+/// round-to-nearest-even. Overflow becomes infinity, tiny values
+/// become f16 subnormals or signed zero, NaN stays NaN.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // Infinity, or NaN (quiet, payload dropped).
+        return sign | if mant != 0 { 0x7e00 } else { 0x7c00 };
+    }
+    if exp == 0 {
+        // Zero, or an f32 subnormal: far below half the smallest f16
+        // subnormal (2^-25), so it rounds to signed zero.
+        return sign;
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00; // overflow to infinity
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign; // below 2^-25: rounds to signed zero
+        }
+        // f16 subnormal: value / 2^-24, rounded to nearest even.
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let mut half = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway || (rem == halfway && half & 1 == 1) {
+            half += 1; // may reach 0x400 = smallest f16 normal, correct
+        }
+        return sign | half as u16;
+    }
+    let mut half_mant = mant >> 13;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && half_mant & 1 == 1) {
+        half_mant += 1;
+        if half_mant == 0x400 {
+            // Mantissa carried into the exponent.
+            let e = e + 1;
+            if e >= 31 {
+                return sign | 0x7c00;
+            }
+            return sign | ((e as u16) << 10);
+        }
+    }
+    sign | ((e as u16) << 10) | half_mant as u16
+}
+
+/// Convert IEEE 754 half precision (f16) bits to f32. Exact for every
+/// finite f16 value; infinity/NaN map to their f32 counterparts.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let mant = (bits & 0x3ff) as u32;
+    let magnitude = match exp {
+        // Zero or subnormal: mant * 2^-24 (exact in f32).
+        0 => (mant as f32) * (1.0 / 16_777_216.0),
+        31 => {
+            if mant == 0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => f32::from_bits(((exp + 112) << 23) | (mant << 13)),
+    };
+    f32::from_bits(magnitude.to_bits() | (sign << 31))
+}
+
+/// Quantize values as ggml Q8_0 blocks: per 32 values, an f16 scale
+/// `d = max_abs / 127` followed by 32 i8 quants `round(v / d)`
+/// clamped to [-127, 127]. A trailing partial block is zero-padded
+/// (pass the true count to [`dequantize_q8_0`] to trim it back).
+/// Non-finite inputs are stored as 0. The scale is saturated to the
+/// largest finite f16, so blocks whose `max_abs` exceeds
+/// `127 * 65504` saturate their quants instead of storing infinity.
+pub fn quantize_q8_0(data: &[f32]) -> Vec<u8> {
+    let blocks = data.len().div_ceil(Q8_0_BLOCK_VALUES);
+    let mut out = Vec::with_capacity(blocks * Q8_0_BLOCK_BYTES);
+    for chunk in data.chunks(Q8_0_BLOCK_VALUES) {
+        let max_abs = chunk
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, |acc, v| acc.max(v.abs()));
+        if max_abs == 0.0 {
+            out.extend_from_slice(&[0u8; Q8_0_BLOCK_BYTES]);
+            continue;
+        }
+        let mut d_bits = f32_to_f16(max_abs / 127.0);
+        if d_bits == 0 {
+            d_bits = 1; // scale underflowed f16: use smallest subnormal
+        } else if d_bits >= 0x7c00 {
+            d_bits = 0x7bff; // saturate at largest finite f16
+        }
+        // Quantize against the scale as stored (f16-rounded), so the
+        // dequantized error stays within half a quant step.
+        let d = f16_to_f32(d_bits);
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        for i in 0..Q8_0_BLOCK_VALUES {
+            let v = chunk.get(i).copied().unwrap_or(0.0);
+            let v = if v.is_finite() { v } else { 0.0 };
+            let q = (v / d).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+/// Dequantize Q8_0 blocks back to `count` F32 values (`q * d` per
+/// value). `bytes` must hold exactly `ceil(count / 32)` blocks.
+/// A non-finite or negative block scale is reported as corruption
+/// rather than producing NaN/inf weights.
+pub fn dequantize_q8_0(bytes: &[u8], count: usize) -> Result<Vec<f32>> {
+    let blocks = count.div_ceil(Q8_0_BLOCK_VALUES);
+    let expected = blocks
+        .checked_mul(Q8_0_BLOCK_BYTES)
+        .ok_or_else(|| Error::Checkpoint("gguf: q8_0 size overflow".into()))?;
+    if bytes.len() != expected {
+        return err(format!(
+            "q8_0 data is {} bytes, expected {expected} for {count} values",
+            bytes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(count);
+    for block in bytes.chunks_exact(Q8_0_BLOCK_BYTES) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        if !d.is_finite() || d < 0.0 {
+            return err("q8_0 block scale is not a finite non-negative number");
+        }
+        for &q in &block[2..] {
+            out.push(q as i8 as f32 * d);
+        }
+    }
+    out.truncate(count);
+    Ok(out)
+}
+
+/// True if a tensor of `numel` values can be stored as Q8_0
+/// (ggml requires whole 32-value blocks).
+fn quantizable(numel: usize) -> bool {
+    numel >= Q8_0_BLOCK_VALUES && numel % Q8_0_BLOCK_VALUES == 0
+}
+
 /// Serialize metadata + F32 tensors as GGUF v3 bytes.
 /// `general.alignment` is set automatically if absent.
 pub fn write_gguf_bytes(metadata: &[(String, MetaValue)], tensors: &[Param]) -> Result<Vec<u8>> {
-    let mut metadata: Vec<(String, MetaValue)> = metadata.to_vec();
+    write_gguf_bytes_quantized(metadata, tensors, Quantization::F32)
+}
+
+/// Serialize metadata + tensors as GGUF v3 bytes, storing eligible
+/// tensors (element count a multiple of 32) as Q8_0 when `quant` is
+/// [`Quantization::Q8_0`]; all other tensors stay F32. When at least
+/// one tensor is quantized, `mmte.quantization = "q8_0"` metadata is
+/// added (any caller-supplied value for that key is replaced).
+/// `general.alignment` is set automatically if absent.
+pub fn write_gguf_bytes_quantized(
+    metadata: &[(String, MetaValue)],
+    tensors: &[Param],
+    quant: Quantization,
+) -> Result<Vec<u8>> {
+    // Encode each tensor first: (ggml type id, stored bytes).
+    let mut encoded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(tensors.len());
+    let mut any_quantized = false;
+    for tensor in tensors {
+        if quant == Quantization::Q8_0 && quantizable(tensor.data.len()) {
+            any_quantized = true;
+            encoded.push((TYPE_Q8_0, quantize_q8_0(&tensor.data)));
+        } else {
+            let mut bytes = Vec::with_capacity(tensor.data.len() * 4);
+            for value in &tensor.data {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            encoded.push((TYPE_F32, bytes));
+        }
+    }
+
+    let mut metadata: Vec<(String, MetaValue)> = metadata
+        .iter()
+        .filter(|(k, _)| k != "mmte.quantization")
+        .cloned()
+        .collect();
     if !metadata.iter().any(|(k, _)| k == "general.alignment") {
         metadata.push(("general.alignment".into(), MetaValue::U32(ALIGNMENT as u32)));
+    }
+    if any_quantized {
+        metadata.push((
+            "mmte.quantization".into(),
+            MetaValue::Str(Quantization::Q8_0.name().into()),
+        ));
     }
     // Tensor data offsets (aligned, relative to data start).
     let mut offsets = Vec::with_capacity(tensors.len());
     let mut cursor = 0usize;
-    for tensor in tensors {
+    for (_, bytes) in &encoded {
         cursor = align_up(cursor, ALIGNMENT);
         offsets.push(cursor);
-        cursor += tensor.data.len() * 4;
+        cursor += bytes.len();
     }
     let data_len = cursor;
 
@@ -205,24 +437,22 @@ pub fn write_gguf_bytes(metadata: &[(String, MetaValue)], tensors: &[Param]) -> 
         write_string(&mut buf, key);
         write_value(&mut buf, value);
     }
-    for (tensor, offset) in tensors.iter().zip(&offsets) {
+    for ((tensor, (tensor_type, _)), offset) in tensors.iter().zip(&encoded).zip(&offsets) {
         write_string(&mut buf, &tensor.name);
         buf.extend_from_slice(&(tensor.shape.len() as u32).to_le_bytes());
         // ggml convention: dims reversed (ne[0] = fastest-varying).
         for dim in tensor.shape.iter().rev() {
             buf.extend_from_slice(&(*dim as u64).to_le_bytes());
         }
-        buf.extend_from_slice(&TYPE_F32.to_le_bytes());
+        buf.extend_from_slice(&tensor_type.to_le_bytes());
         buf.extend_from_slice(&(*offset as u64).to_le_bytes());
     }
     let data_start = align_up(buf.len(), ALIGNMENT);
     buf.resize(data_start, 0);
     buf.resize(data_start + data_len, 0);
-    for (tensor, offset) in tensors.iter().zip(&offsets) {
+    for ((_, bytes), offset) in encoded.iter().zip(&offsets) {
         let start = data_start + offset;
-        for (i, value) in tensor.data.iter().enumerate() {
-            buf[start + i * 4..start + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
-        }
+        buf[start..start + bytes.len()].copy_from_slice(bytes);
     }
     Ok(buf)
 }
@@ -233,7 +463,18 @@ pub fn write_gguf(
     metadata: &[(String, MetaValue)],
     tensors: &[Param],
 ) -> Result<()> {
-    let bytes = write_gguf_bytes(metadata, tensors)?;
+    write_gguf_quantized(path, metadata, tensors, Quantization::F32)
+}
+
+/// Write a GGUF file to `path` with the given tensor quantization
+/// (parent dirs created).
+pub fn write_gguf_quantized(
+    path: impl AsRef<Path>,
+    metadata: &[(String, MetaValue)],
+    tensors: &[Param],
+    quant: Quantization,
+) -> Result<()> {
+    let bytes = write_gguf_bytes_quantized(metadata, tensors, quant)?;
     create_parent_dirs(path.as_ref())?;
     std::fs::write(path, bytes)?;
     Ok(())
@@ -308,21 +549,21 @@ impl Reader<'_> {
                 }
                 match elem_type {
                     T_STRING => {
-                        let mut items = Vec::with_capacity(count as usize);
+                        let mut items = Vec::with_capacity((count as usize).min(1024));
                         for _ in 0..count {
                             items.push(self.string()?);
                         }
                         MetaValue::ArrayStr(items)
                     }
                     T_FLOAT32 => {
-                        let mut items = Vec::with_capacity(count as usize);
+                        let mut items = Vec::with_capacity((count as usize).min(1024));
                         for _ in 0..count {
                             items.push(self.f32()?);
                         }
                         MetaValue::ArrayF32(items)
                     }
                     T_UINT32 | 0 | 1 | 2 | 3 | 5 => {
-                        let mut items = Vec::with_capacity(count as usize);
+                        let mut items = Vec::with_capacity((count as usize).min(1024));
                         for _ in 0..count {
                             match self.value(elem_type, depth + 1)? {
                                 MetaValue::U32(v) => items.push(v),
@@ -349,8 +590,10 @@ impl Reader<'_> {
     }
 }
 
-/// Parse GGUF bytes (v2/v3, F32 tensors only — other tensor types give
-/// a clear error rather than garbage weights).
+/// Parse GGUF bytes (v2/v3; F32 and Q8_0 tensors — Q8_0 is
+/// dequantized to F32 transparently, other tensor types give a clear
+/// error rather than garbage weights). Malformed input is an error,
+/// never a panic.
 pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
     let mut reader = Reader { bytes, pos: 0 };
     if reader.take(4)? != MAGIC {
@@ -375,6 +618,7 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
     struct Info {
         name: String,
         shape: Vec<usize>,
+        tensor_type: u32,
         offset: usize,
         numel: usize,
     }
@@ -394,17 +638,28 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
             dims.push(dim as usize);
         }
         let tensor_type = reader.u32()?;
-        if tensor_type != TYPE_F32 {
+        if tensor_type != TYPE_F32 && tensor_type != TYPE_Q8_0 {
             return err(format!(
-                "tensor {name:?} has type {tensor_type}; only F32 (0) is supported"
+                "tensor {name:?} has type {tensor_type}; only F32 (0) and Q8_0 (8) are supported"
             ));
         }
         let offset = reader.u64()? as usize;
-        let numel = dims.iter().product::<usize>();
+        let numel = dims
+            .iter()
+            .try_fold(1usize, |acc, dim| acc.checked_mul(*dim))
+            .ok_or_else(|| {
+                Error::Checkpoint(format!("gguf: tensor {name:?} element count overflow"))
+            })?;
+        if tensor_type == TYPE_Q8_0 && !quantizable(numel) {
+            return err(format!(
+                "tensor {name:?} is Q8_0 but has {numel} elements, not a multiple of 32"
+            ));
+        }
         dims.reverse(); // back to row-major shape
         infos.push(Info {
             name,
             shape: dims,
+            tensor_type,
             offset,
             numel,
         });
@@ -422,10 +677,11 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
         let start = data_start
             .checked_add(info.offset)
             .ok_or_else(|| Error::Checkpoint("gguf: tensor offset overflow".into()))?;
-        let byte_len = info
-            .numel
-            .checked_mul(4)
-            .ok_or_else(|| Error::Checkpoint("gguf: tensor size overflow".into()))?;
+        let byte_len = match info.tensor_type {
+            TYPE_Q8_0 => (info.numel / Q8_0_BLOCK_VALUES).checked_mul(Q8_0_BLOCK_BYTES),
+            _ => info.numel.checked_mul(4),
+        }
+        .ok_or_else(|| Error::Checkpoint("gguf: tensor size overflow".into()))?;
         if start
             .checked_add(byte_len)
             .is_none_or(|end| end > bytes.len())
@@ -435,11 +691,18 @@ pub fn parse_gguf_bytes(bytes: &[u8]) -> Result<GgufFile> {
                 info.name
             ));
         }
-        let mut data = Vec::with_capacity(info.numel);
-        for i in 0..info.numel {
-            let b = &bytes[start + i * 4..start + i * 4 + 4];
-            data.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        }
+        let raw = &bytes[start..start + byte_len];
+        let data = if info.tensor_type == TYPE_Q8_0 {
+            dequantize_q8_0(raw, info.numel).map_err(|e| {
+                let msg = e.to_string();
+                let detail = msg.strip_prefix("gguf: ").unwrap_or(&msg);
+                Error::Checkpoint(format!("gguf: tensor {:?}: {detail}", info.name))
+            })?
+        } else {
+            raw.chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
         tensors.push(Param::new(info.name, info.shape, data)?);
     }
     Ok(GgufFile {
@@ -507,6 +770,16 @@ fn require_f32s(file: &GgufFile, key: &str) -> Result<Vec<f32>> {
 
 /// Save an MLP model as GGUF (`general.architecture = "mmte-mlp"`).
 pub fn save_mlp_gguf(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
+    save_mlp_gguf_quantized(path, model, Quantization::F32)
+}
+
+/// Save an MLP model as GGUF with the given tensor quantization
+/// (see [`Quantization`]; eligible tensors only, biases may stay F32).
+pub fn save_mlp_gguf_quantized(
+    path: impl AsRef<Path>,
+    model: &ModelFile,
+    quant: Quantization,
+) -> Result<()> {
     let metadata = vec![
         meta_str("general.architecture", "mmte-mlp"),
         meta_str("general.name", &model.label_name),
@@ -541,7 +814,7 @@ pub fn save_mlp_gguf(path: impl AsRef<Path>, model: &ModelFile) -> Result<()> {
             MetaValue::F64(model.final_accuracy.unwrap_or(0.0)),
         ),
     ];
-    write_gguf(path, &metadata, &model.params)
+    write_gguf_quantized(path, &metadata, &model.params, quant)
 }
 
 pub fn mlp_from_gguf(file: &GgufFile) -> Result<ModelFile> {
@@ -595,6 +868,15 @@ pub fn mlp_from_gguf(file: &GgufFile) -> Result<ModelFile> {
 /// and the vocab size in `tokenizer.ggml.tokens` length terms
 /// (`mmte.vocab_size`), so the file is self-contained for this engine.
 pub fn save_text_gguf(path: impl AsRef<Path>, model: &TextModelFile) -> Result<()> {
+    save_text_gguf_quantized(path, model, Quantization::F32)
+}
+
+/// Save a text (GPT) model as GGUF with the given tensor quantization.
+pub fn save_text_gguf_quantized(
+    path: impl AsRef<Path>,
+    model: &TextModelFile,
+    quant: Quantization,
+) -> Result<()> {
     let merges: Vec<String> = model
         .merges
         .iter()
@@ -613,7 +895,7 @@ pub fn save_text_gguf(path: impl AsRef<Path>, model: &TextModelFile) -> Result<(
         ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
         meta_u32("mmte.train_tokens", model.train_tokens),
     ];
-    write_gguf(path, &metadata, &model.params)
+    write_gguf_quantized(path, &metadata, &model.params, quant)
 }
 
 pub fn text_from_gguf(file: &GgufFile) -> Result<TextModelFile> {
@@ -653,6 +935,15 @@ pub fn text_from_gguf(file: &GgufFile) -> Result<TextModelFile> {
 
 /// Save an image (CNN) model as GGUF (`general.architecture = "mmte-cnn"`).
 pub fn save_image_gguf(path: impl AsRef<Path>, model: &ImageModelFile) -> Result<()> {
+    save_image_gguf_quantized(path, model, Quantization::F32)
+}
+
+/// Save an image (CNN) model as GGUF with the given tensor quantization.
+pub fn save_image_gguf_quantized(
+    path: impl AsRef<Path>,
+    model: &ImageModelFile,
+    quant: Quantization,
+) -> Result<()> {
     let metadata = vec![
         meta_str("general.architecture", "mmte-cnn"),
         meta_str("general.name", "mm-ai-train-engine image model"),
@@ -672,7 +963,7 @@ pub fn save_image_gguf(path: impl AsRef<Path>, model: &ImageModelFile) -> Result
         ),
         meta_u32("mmte.train_images", model.train_images),
     ];
-    write_gguf(path, &metadata, &model.params)
+    write_gguf_quantized(path, &metadata, &model.params, quant)
 }
 
 pub fn image_from_gguf(file: &GgufFile) -> Result<ImageModelFile> {
@@ -706,6 +997,15 @@ pub fn image_from_gguf(file: &GgufFile) -> Result<ImageModelFile> {
 pub fn architecture(file: &GgufFile) -> Option<&str> {
     file.metadata
         .get("general.architecture")
+        .and_then(|v| v.as_str())
+}
+
+/// Quantization the file's tensors were stored with, from
+/// `mmte.quantization` metadata (`None` for plain F32 files written
+/// before quantization existed, or by other tools).
+pub fn quantization(file: &GgufFile) -> Option<&str> {
+    file.metadata
+        .get("mmte.quantization")
         .and_then(|v| v.as_str())
 }
 

@@ -5,6 +5,11 @@
 //! tiny GPT text model, and `train-image`, `predict-image`, `demo-image`
 //! for the small CNN image model.
 
+#[path = "cli/completions.rs"]
+mod completions;
+#[path = "cli/config.rs"]
+mod config;
+
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -46,26 +51,38 @@ USAGE:
     mm-ai-train <command> [options]
 
 COMMANDS:
-    train     Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
-    tables    List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
-    extract-pdf Extract text from a PDF file       (PDF ကနေ text ထုတ်ရန်)
-    train-text Train a tiny GPT on text/Q&A data    (text model train လုပ်ရန်)
-    generate  Generate text from a text model       (text ဆက်ရေးရန်)
-    chat      Chat with a Q&A text model            (chat bot အနေနဲ့ စမ်းရန်)
-    train-image Train a CNN on image folders        (image model train လုပ်ရန်)
-    predict-image Predict an image's class          (image ခန့်မှန်းရန်)
-    demo-image Synthetic shapes CNN demo            (shapes demo စမ်းရန်)
-    predict   Predict with a trained model          (ခန့်မှန်းရန်)
-    inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
-    export    Convert model file bin/json/gguf/onnx  (model file export လုပ်ရန်)
-    bot       Interactive prediction bot            (bot အနေနဲ့ စမ်းရန်)
-    serve     Web chat server for a model           (web chat ဖွင့်ရန်)
-    telegram  Telegram bot for a model              (Telegram bot သုံးရန်)
-    demo      XOR end-to-end demo                   (စမ်းသပ် demo)
-    doctor    Check engine health + self-checks    (engine အခြေအနေ စစ်ရန်)
-    bench     Measure engine speed on this machine (speed တိုင်းရန်)
+    train         Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
+    tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
+    extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
+    train-text    Train a tiny GPT on text/Q&A data    (text model train လုပ်ရန်)
+    generate      Generate text from a text model      (text ဆက်ရေးရန်)
+    chat          Chat with a Q&A text model           (chat bot အနေနဲ့ စမ်းရန်)
+    train-image   Train a CNN on image folders         (image model train လုပ်ရန်)
+    predict-image Predict an image's class             (image ခန့်မှန်းရန်)
+    demo-image    Synthetic shapes CNN demo            (shapes demo စမ်းရန်)
+    predict       Predict with a trained model         (ခန့်မှန်းရန်)
+    inspect       Show a trained model's metadata      (model အချက်အလက် ကြည့်ရန်)
+    export        Convert model file bin/json/gguf/onnx (model file export လုပ်ရန်)
+    bot           Interactive prediction bot           (bot အနေနဲ့ စမ်းရန်)
+    serve         Web chat server for a model          (web chat ဖွင့်ရန်)
+    telegram      Telegram bot for a model             (Telegram bot သုံးရန်)
+    demo          XOR end-to-end demo                  (စမ်းသပ် demo)
+    doctor        Check engine health + self-checks    (engine အခြေအနေ စစ်ရန်)
+    bench         Measure engine speed on this machine (speed တိုင်းရန်)
+    completions   Shell completion script bash/zsh/fish (shell completion ထုတ်ရန်)
 
-Run `mm-ai-train <command> --help` for command options.
+Run `mm-ai-train <command> --help` for command options and examples.
+
+CONFIG FILE (train, train-text, train-image, demo-image):
+    --config <file>   Default option values from a key=value file
+                      (or set MM_AI_TRAIN_CONFIG). Command-line flags
+                      override config values. See `mm-ai-train train --help`.
+    Config file ထဲမှာ default option တွေ သိမ်းထားနိုင်ပြီး command line flag က အမြဲ အနိုင်ရပါတယ်။
+
+EXAMPLE:
+    mm-ai-train train --data examples/sample.csv --label label --out model.bin
+    mm-ai-train predict --model model.bin --input \"1.2,3.4\"
+    mm-ai-train completions bash > ~/.local/share/bash-completion/completions/mm-ai-train
 ";
 
 const TRAIN_HELP: &str = "\
@@ -110,6 +127,8 @@ OPTIONS:
                          validated against the data labels)
     --output-name <names> Regression output name(s), comma-separated, e.g. \"price\"
                          (stored in the model, shown by predict/inspect/bot)
+    --config <path>      Config file with default option values (key=value,
+                         see CONFIG below; or set MM_AI_TRAIN_CONFIG)
     --out <path>         Model file to write, any name/path [default: model.bin]
                          .json writes human-readable JSON, .gguf writes a GGUF v3
                          container (custom mmte-* architecture: this engine reads
@@ -117,8 +136,32 @@ OPTIONS:
                          anything else writes the binary format. Parent folders
                          are created if needed.
 
+CONFIG:
+    --config names a key=value file of default options, so a run is
+    reproducible without a long command line. Keys are flag names
+    without --; # starts a comment; [train] / [train-text] /
+    [train-image] / [demo-image] sections apply to one command only
+    (keys before any section apply to all four; a global key that
+    does not apply to the running command is ignored with a warning,
+    while an unknown key in the command's own section is an error).
+    Command-line flags override config
+    values, which override built-in defaults. --resume cannot be set
+    in a config file. Example mm-ai-train.conf:
+
+        # my defaults
+        epochs = 50
+        lr = 0.005
+        hidden = 16,8
+
+        [train-text]
+        epochs = 10
+
+    Config file ထဲမှာ epochs/lr စတဲ့ default တွေ ထားနိုင်ပါတယ်။
+    Command line မှာ ပေးတဲ့ flag က config ထက် အမြဲ ဦးစားပေးပါတယ်။
+
 EXAMPLE:
     mm-ai-train train --data examples/sample.csv --label label --epochs 100 --hidden 16,8 --out model.bin
+    mm-ai-train train --config mm-ai-train.conf --data examples/sample.csv --label label
     mm-ai-train tables --data data.db
     mm-ai-train train --data data.db --table samples --label label --out model.bin
 ";
@@ -142,6 +185,7 @@ OPTIONS:
 
 EXAMPLE:
     mm-ai-train predict --model model.bin --input \"1.2,3.4\"
+    mm-ai-train predict --model model.bin --data rows.csv --predict-out preds.json
 ";
 
 const INSPECT_HELP: &str = "\
@@ -149,7 +193,15 @@ mm-ai-train inspect — show a trained model's metadata
 Model ရဲ့ architecture, feature, class, training result တွေ ပြပေးပါတယ်။
 
 USAGE:
-    mm-ai-train inspect --model <model.bin>
+    mm-ai-train inspect --model <model.bin|model.json|model.gguf>
+
+OPTIONS:
+    --model <path>   Model file from train / train-text / train-image [required]
+                     (.bin, .json and .gguf are all accepted)
+
+EXAMPLE:
+    mm-ai-train inspect --model model.bin
+    mm-ai-train inspect --model qa-model.gguf
 ";
 
 const DEMO_HELP: &str = "\
@@ -158,13 +210,30 @@ File မလိုဘဲ XOR problem ကို train ပြတဲ့ demo ပါ�
 
 USAGE:
     mm-ai-train demo
+
+Trains a tiny MLP on the XOR problem and checks the four expected
+outputs. Takes no options. For the CNN version see demo-image;
+for engine health checks see doctor.
+
+EXAMPLE:
+    mm-ai-train demo
 ";
 
 const EXPORT_HELP: &str = "mm-ai-train export — convert a model file between binary, JSON and GGUF
 Model file ကို bin ကနေ json (သို့) json ကနေ bin ပြောင်းပေးပါတယ်။
 
 USAGE:
-    mm-ai-train export --model <in.bin|in.json|in.gguf> --out <out.json|out.bin|out.gguf|out.onnx> [--quantize q8_0|q4_0] [--softmax]
+    mm-ai-train export --model <in.bin|in.json|in.gguf> --out <out.json|out.bin|out.gguf|out.onnx> [options]
+
+OPTIONS:
+    --model <path>      Model file to convert [required]
+    --out <path>        Output file; the extension picks the format [required]
+    --quantize <kind>   GGUF quantization: f32 | q8_0 | q4_0 [default: f32]
+                        (needs a .gguf --out)
+    --softmax <bool>    ONNX only: true appends Softmax so the graph outputs
+                        classification probabilities [default: false]
+    --format <kind>     Force the output format: onnx (instead of picking
+                        it from the --out extension)
 
 The exported file is self-contained: weights + architecture + feature
 names + normalization + output spec (classes / output names). predict,
@@ -173,7 +242,8 @@ inspect and bot can load either format.
 EXAMPLE:
     mm-ai-train export --model my-model.bin --out my-model.json
     mm-ai-train export --model qa-model.bin --out qa-model.gguf
-    mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0|q4_0
+    mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0
+    mm-ai-train export --model model.bin --out model.onnx --softmax true
 
 ONNX note: .onnx exports an MLP model as a standard ONNX graph
 (ir 7, opset 13, Gemm + activation; --softmax appends Softmax for
@@ -192,7 +262,10 @@ const BOT_HELP: &str = "mm-ai-train bot — interactive prediction bot from a tr
 Train ပြီးသား model ကို bot အနေနဲ့ terminal မှာ စမ်းလို့ရပါတယ်။
 
 USAGE:
-    mm-ai-train bot --model <model.bin|model.json>
+    mm-ai-train bot --model <model.bin|model.json|model.gguf>
+
+OPTIONS:
+    --model <path>   Model file from `mm-ai-train train` [required]
 
 The bot asks for each feature by name, one by one, and replies with the
 prediction. You can also type all values comma-separated in feature order
@@ -235,7 +308,11 @@ OPTIONS:
                       [default: constant; --warmup > 0 implies warmup-cosine]
     --warmup <steps>  LR warmup optimizer steps [default: 0]
     --min-lr-ratio <f> LR floor as fraction of --lr [default: 0.1]
+    --step-size <steps> Step-decay interval [default: total steps / 3]
+    --gamma <f>       Step-decay factor [default: 0.5]
     --clip <f>        Gradient clipping max norm, 0 = off [default: 1.0]
+    --config <path>   Config file with default option values (key=value;
+                      see `mm-ai-train train --help`, or MM_AI_TRAIN_CONFIG)
 
 EXAMPLE:
     mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
@@ -277,6 +354,10 @@ OPTIONS:
     --temperature <t>    0 = greedy, higher = more random [default: 0.7]
     --top-k <n>          Sample from top-k tokens, 0 = off [default: 40]
     --seed <n>           Random seed [default: 42]
+
+EXAMPLE:
+    mm-ai-train chat --model qa-model.bin
+    mm-ai-train chat --model qa-model.bin --temperature 0
 ";
 
 const TRAIN_IMAGE_HELP: &str = "\
@@ -307,6 +388,8 @@ OPTIONS:
     --lr <rate>       Learning rate [default: 0.005]
     --batch <n>       Batch size [default: 32]
     --seed <n>        Random seed [default: 42]
+    --config <path>   Config file with default option values (key=value;
+                      see `mm-ai-train train --help`, or MM_AI_TRAIN_CONFIG)
 
 EXAMPLE:
     mm-ai-train train-image --data data/shapes --epochs 30 --out shapes.bin
@@ -322,6 +405,10 @@ USAGE:
 
 The image (PNG/baseline JPEG/PGM/PPM) is converted to grayscale
 (alpha composited onto white) and resized to the model's input size.
+
+OPTIONS:
+    --model <path>   CNN model from `mm-ai-train train-image` [required]
+    --input <path>   Image file (.png/.jpg/.jpeg/.pgm/.ppm) [required]
 
 EXAMPLE:
     mm-ai-train predict-image --model shapes.bin --input test.pgm
@@ -341,6 +428,12 @@ OPTIONS:
     --epochs <n>  Training epochs [default: 25]
     --seed <n>    Random seed [default: 42]
     --out <path>  Also save the trained model to this file
+    --config <path> Config file with default option values (key=value;
+                  see `mm-ai-train train --help`, or MM_AI_TRAIN_CONFIG)
+
+EXAMPLE:
+    mm-ai-train demo-image --epochs 25 --out shapes.bin
+    mm-ai-train predict-image --model shapes.bin --input test.pgm
 ";
 
 const TABLES_HELP: &str = "\
@@ -349,6 +442,9 @@ SQLite database file ထဲက table နဲ့ column တွေ ပြပေး�
 
 USAGE:
     mm-ai-train tables --data <file.db>
+
+OPTIONS:
+    --data <path>   SQLite database file [required]
 
 EXAMPLE:
     mm-ai-train tables --data data.db
@@ -388,6 +484,11 @@ Model ကို web chat page အဖြစ် ဖွင့်ပေးပါတ�
 USAGE:
     mm-ai-train serve --model <model.bin|json|gguf> [--host 127.0.0.1] [--port 8080]
 
+OPTIONS:
+    --model <path>   Model file to serve [required]
+    --host <addr>    Bind address [default: 127.0.0.1]
+    --port <n>       Bind port [default: 8080]
+
 Open http://127.0.0.1:8080 in a browser. Text models chat, MLP models
 predict from feature inputs. API: GET /api/info, POST /api/chat,
 POST /api/predict. Default bind is localhost only; --host 0.0.0.0 exposes
@@ -402,6 +503,11 @@ Model ကို Telegram bot အဖြစ် သုံးနိုင်ပါ�
 
 USAGE:
     mm-ai-train telegram --model <model.bin|json|gguf> [--token <TOKEN>] [--api-base <URL>]
+
+OPTIONS:
+    --model <path>    Model file for the bot [required]
+    --token <token>   Bot token from @BotFather (or TELEGRAM_BOT_TOKEN)
+    --api-base <url>  Telegram API base URL (for a local Bot API server)
 
 Token from @BotFather; pass --token or set TELEGRAM_BOT_TOKEN (preferred,
 keeps it out of shell history). Requires system curl for HTTPS.
@@ -422,6 +528,9 @@ USAGE:
 Runs real checks (MLP training, GPT generate, GGUF round-trip, Myanmar
 tokenizer, CNN forward) and prints PASS/FAIL with timings. Exit code is
 non-zero if any self-check fails. No files or network needed.
+
+EXAMPLE:
+    mm-ai-train doctor
 ";
 
 const BENCH_HELP: &str = "\
@@ -438,6 +547,32 @@ OPTIONS:
 Tiny randomly-initialized models on fixed synthetic data; setup and a
 warmup run are excluded, rates come from the median repeat. Use a
 release build for meaningful numbers (debug builds are much slower).
+
+EXAMPLE:
+    mm-ai-train bench --quick
+    mm-ai-train bench --full
+";
+
+const COMPLETIONS_HELP: &str = "\
+mm-ai-train completions — print a shell completion script
+Bash/zsh/fish အတွက် tab-completion script ထုတ်ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train completions <bash|zsh|fish>
+
+Prints the completion script for that shell to stdout, covering every
+subcommand and flag. Save it where your shell looks for completions:
+
+EXAMPLE:
+    # bash
+    mm-ai-train completions bash > ~/.local/share/bash-completion/completions/mm-ai-train
+    # zsh (then restart zsh, or run: compinit)
+    mm-ai-train completions zsh > \"${fpath[1]}/_mm-ai-train\"
+    # fish
+    mm-ai-train completions fish > ~/.config/fish/completions/mm-ai-train.fish
+
+Regenerate the script after upgrading mm-ai-train so new subcommands
+and flags show up. Version အသစ်တင်ပြီးရင် script ကို ပြန်ထုတ်ပါ။
 ";
 
 fn cmd_doctor() -> std::result::Result<(), String> {
@@ -523,6 +658,10 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{MAIN_HELP}");
             Ok(())
         }
+        "--version" | "-V" | "version" => {
+            println!("mm-ai-train {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "tables" if wants_help => {
             print!("{TABLES_HELP}");
             Ok(())
@@ -595,6 +734,10 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{BENCH_HELP}");
             Ok(())
         }
+        "completions" if wants_help => {
+            print!("{COMPLETIONS_HELP}");
+            Ok(())
+        }
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
@@ -613,8 +756,79 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "demo" => cmd_demo().map_err(|e| e.to_string()),
         "doctor" => cmd_doctor(),
         "bench" => cmd_bench(rest),
+        "completions" => cmd_completions(rest),
         other => Err(format!("unknown command {other:?}\n\n{MAIN_HELP}")),
     }
+}
+
+/// `mm-ai-train completions <bash|zsh|fish>`: print the generated
+/// completion script for that shell (see `cli/completions.rs`).
+fn cmd_completions(rest: &[String]) -> std::result::Result<(), String> {
+    match rest {
+        [shell] => match completions::generate(shell) {
+            Some(script) => {
+                print!("{script}");
+                Ok(())
+            }
+            None => Err(format!(
+                "completions: unknown shell {shell:?} (use {})\n\n{COMPLETIONS_HELP}",
+                completions::SHELLS.join(", ")
+            )),
+        },
+        [] => Err(format!(
+            "completions: missing shell (use {})\n\n{COMPLETIONS_HELP}",
+            completions::SHELLS.join(", ")
+        )),
+        _ => Err(format!(
+            "completions: expected exactly one shell argument\n\n{COMPLETIONS_HELP}"
+        )),
+    }
+}
+
+/// Commands that accept `--config` (see `cli/config.rs`). Also the
+/// valid `[section]` names inside a config file.
+const CONFIG_COMMANDS: &[&str] = &["train", "train-text", "train-image", "demo-image"];
+
+/// Like [`parse_options`], plus `--config <path>` support: default
+/// option values are read from the config file (or the file named by
+/// `MM_AI_TRAIN_CONFIG`), and command-line flags override them.
+/// `--resume` is the one flag that cannot come from a config file.
+fn parse_options_with_config(
+    args: &[String],
+    command: &str,
+    allowed: &[&str],
+) -> std::result::Result<HashMap<String, String>, String> {
+    let (config_path, rest) = config::extract_config_arg(args)?;
+    let config_path = config_path.or_else(|| {
+        std::env::var("MM_AI_TRAIN_CONFIG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    let mut options = match &config_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read config file {path:?}: {e}"))?;
+            let parsed = config::parse_config(&text, path, CONFIG_COMMANDS)?;
+            let (values, ignored) = parsed.values_for(command, allowed, &["resume"], path)?;
+            if !ignored.is_empty() {
+                eprintln!(
+                    "warning: config {path}: ignoring key(s) {} \
+                     (not {command} options; put command-specific keys \
+                     in a [{command}] section)",
+                    ignored.join(", ")
+                );
+            }
+            println!(
+                "config: {path} ({} setting(s) for {command}; command-line flags override)",
+                values.len()
+            );
+            values
+        }
+        None => HashMap::new(),
+    };
+    // Command-line flags win over config values.
+    options.extend(parse_options(&rest, allowed)?);
+    Ok(options)
 }
 
 /// Parse `--key value` and `--key=value` options; reject unknown keys.
@@ -683,8 +897,9 @@ fn split_list(raw: &str) -> Vec<String> {
 // ------------------------------------------------------------------- train
 
 fn cmd_train(args: &[String]) -> Result<()> {
-    let options = parse_options(
+    let options = parse_options_with_config(
         args,
+        "train",
         &[
             "data",
             "table",
@@ -2253,8 +2468,9 @@ fn load_text_model(path: &str) -> Result<(TextModelFile, Gpt, Tokenizer)> {
 }
 
 fn cmd_train_text(args: &[String]) -> Result<()> {
-    let options = parse_options(
+    let options = parse_options_with_config(
         args,
+        "train-text",
         &[
             "data",
             "out",
@@ -2569,8 +2785,9 @@ fn split_dataset(
 }
 
 fn cmd_train_image(args: &[String]) -> Result<()> {
-    let options = parse_options(
+    let options = parse_options_with_config(
         args,
+        "train-image",
         &[
             "data",
             "out",
@@ -2732,7 +2949,8 @@ fn cmd_predict_image(args: &[String]) -> Result<()> {
 // -------------------------------------------------------------- demo-image
 
 fn cmd_demo_image(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["epochs", "seed", "out"]).map_err(to_engine_error)?;
+    let options = parse_options_with_config(args, "demo-image", &["epochs", "seed", "out"])
+        .map_err(to_engine_error)?;
     let epochs: usize = parse_or(&options, "epochs", 25).map_err(to_engine_error)?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
     let mask_prompt = match options.get("mask-prompt").map(|v| v.as_str()) {

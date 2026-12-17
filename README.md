@@ -33,6 +33,9 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   Baseline + progressive JPEG နဲ့ EXIF orientation ရပါပြီ (v0.8)။
 - **App model save (v0.5)** — Train page **Save model JSON file**
   train model file device storage save (copy လည်း ရတုန်းပါ)။
+- **v0.9** — App Train page မှာ Text Q&A train လို့ရပြီ (Rust FFI, GGUF save,
+  Bot မှာ တန်းသုံး)၊ CLI `doctor`/`bench`၊ LR schedule + gradient clipping +
+  early stopping + checkpoint `--resume`၊ MLP ကို ONNX export လုပ်လို့ရပြီ။
 - **SQLite + PDF (v0.4)** — SQLite `.db` file ကို တိုက်ရိုက် train လို့ရပြီး
   (`tables` နဲ့ table/column ကြည့်လို့ရ)၊ PDF ကနေ text extract လုပ်ပြီး
   `train-text` နဲ့ တန်း� train လို့ရပါတယ်။ App မှာလည်း CSV/model JSON file
@@ -105,6 +108,45 @@ mm-ai-train predict --model price-model.json --input "100,3"
 
 Other commands: `mm-ai-train demo` (XOR end-to-end),
 `mm-ai-train <command> --help` for every command.
+
+### Training quality + diagnostics (v0.9)
+
+```sh
+# LR schedule + gradient clipping + early stopping on a validation split
+mm-ai-train train --data examples/sample.csv --label label --epochs 100   --schedule warmup-cosine --warmup 20 --clip 1.0 --patience 8 --out model.bin
+# Continue later from the checkpoint (weights + AdamW + schedule + RNG
+# restored; --epochs counts additional epochs, same data/batch)
+mm-ai-train train --data examples/sample.csv --label label --epochs 50   --resume model.bin --out model.bin
+# train-text accepts --schedule/--warmup/--min-lr-ratio/--clip too
+# (clip default 1.0 there, 0 disables)
+
+mm-ai-train doctor       # version, features, 5 real self-checks PASS/FAIL
+mm-ai-train bench --quick  # measured train/predict/generate/export rates
+```
+
+Schedules: `constant | cosine | warmup-cosine | step` (`--warmup > 0`
+implies warmup-cosine; `--min-lr-ratio` floors the rate). `--patience`
+early-stops on held-out validation loss (`--val-split`, default 0.2 when
+patience is set) and restores the best-epoch weights. Every `train`
+checkpoint (.bin/.json) now carries resume state; GGUF cannot, and the
+CLI says so. Resume is MLP-only and exact only with the same data,
+batch size and standardization.
+
+### ONNX export (v0.9, MLP)
+
+```sh
+mm-ai-train export --model model.bin --out model.onnx
+mm-ai-train export --model model.bin --out model.onnx --softmax true
+```
+
+Own protobuf writer, ONNX ir 7 / opset 13, `Gemm` + activation nodes
+(+ `Softmax` with `--softmax true`; default output is raw
+logits/regression values). Input is the raw feature vector in training
+order — feature normalization/names are **not** in the graph, so apply
+the model's mean/std (see `inspect`) before feeding it. MLP only
+(no GPT/CNN), f32 only. Validated by parsing the graph back with our
+own reader and matching `predict` outputs; not yet checked with
+onnxruntime in CI.
 
 ### Text training: tiny GPT (v0.2)
 
@@ -261,6 +303,12 @@ for the optional Rust engine).
   button, then **Use in Bot**, **Export model JSON** (copy to clipboard),
   or **Save model JSON file** / **Save GGUF file** (v0.7, via the Rust
   FFI engine when bundled; clear message + JSON fallback otherwise).
+  **Text Q&A mode (v0.9)** — paste or pick `.jsonl`/`.txt`, load the
+  bundled sample Q&A, train a tiny GPT on-device through the Rust FFI
+  engine (`mmte_train_text_json`, in an isolate so the UI stays live;
+  data ≤ 256 KB, epochs ≤ 200, small model clamps), then **Save GGUF
+  file** or **Use in Bot** to chat with it. Without the Rust library
+  the mode shows a clear Myanmar+English fallback — no fake Dart GPT.
 - **Bot page** — chat bubbles; the bot greets in Myanmar + English, shows
   the active model/task/classes, asks each feature by name one by one
   (validates numbers, re-asks on bad input), answers with the class name +
@@ -416,6 +464,9 @@ writes them. We do not claim llama.cpp compatibility.
 | `src/pdf.rs` | PDF text extraction: FlateDecode streams, Tj/TJ operators, literal/hex strings. |
 | `src/checkpoint.rs` | Binary (MMT1 MLP / MMG1 text / MMI1 image) + JSON model files with metadata; platform-independent little-endian layout. |
 | `src/train.rs` | Epoch helpers: forward → loss → backward → optimizer step. |
+| `src/schedule.rs` | LR schedules (cosine/warmup/step), gradient clipping, early stopping. |
+| `src/onnx.rs` | ONNX export for MLP (own protobuf writer/reader, ir 7, opset 13). |
+| `src/diag.rs` | `doctor` self-checks + `bench` measured speed rates. |
 | `src/rng.rs` | Deterministic xorshift64* RNG. Same seed ⇒ same run. |
 | `src/bin/mm-ai-train.rs` | The CLI tool: train / train-text / generate / chat / train-image / predict-image / demo-image / tables / extract-pdf / predict / inspect / export / bot / demo. |
 | `app/lib/` | Flutter app: pure-Dart model inference + trainer + two-page UI. |
@@ -471,20 +522,24 @@ cd app && flutter analyze && flutter test
   exported model was also loaded by the Rust CLI (`inspect`/`predict`/`bot`)
   to prove format compatibility the other way.
 
-## Honest limitations (v0.7)
+## Honest limitations (v0.9)
 
 - CPU only, single-threaded, `f32`; bias-row broadcasting only;
   MLP + tiny GPT + small CNN models. Image model input is small
   grayscale (PNG/JPEG/PGM/PPM in; no color channels, no
   augmentation; PNG gamma/color profiles ignored). The GPT is
   tiny by design — a learning/small-data model, not an LLM. Generation
-  recomputes the full context each token (no KV cache).
+  uses a KV cache (v0.8); sliding past the context re-prefills.
 - App regression training is single-output (CLI supports multi-output).
-- No LR schedules, gradient clipping, mixed precision, or distributed
+- LR schedules, gradient clipping, early stopping and MLP checkpoint
+  resume landed in v0.9; still no mixed precision or distributed
   training. Kernels are correctness-first, not BLAS-class.
 - Android is via the Flutter app. Since v0.6 the Bot page can predict
   through the Rust core via FFI when the native library is bundled,
-  with automatic pure-Dart fallback; app *training* is still pure Dart.
+  with automatic pure-Dart fallback; app CSV training is pure Dart,
+  app text Q&A training (v0.9) runs in the Rust core via FFI and
+  needs the bundled library. ONNX export is MLP-only and not yet
+  validated with onnxruntime in CI.
   GGUF files use our custom `mmte-*` architectures — llama.cpp will
   not run them yet (container is real GGUF v3).
 - SQLite reader: main database file only (no WAL/journal), UTF-8 only,
@@ -512,8 +567,11 @@ cd app && flutter analyze && flutter test
    (`train-text --mask-prompt` default true for Q&A JSONL: loss on
    answer tokens only; Bot page picks a .gguf text model and chats
    when the Rust library is bundled, clear fallback otherwise).
-5. GPU backend, f16/mixed precision, safetensors/ONNX export
-6. GUI wrapper for the CLI; iOS app
+5. ~~App text Q&A training; doctor/bench; LR schedules + clipping +
+   early stopping + resume; ONNX export (MLP)~~ — done in v0.9
+6. GPU backend, f16/mixed precision, safetensors export,
+   onnxruntime CI validation
+7. GUI wrapper for the CLI; iOS app
 
 ## Repo layout
 

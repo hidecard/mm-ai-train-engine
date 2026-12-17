@@ -11,25 +11,32 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mm_ai_train_engine::checkpoint::{
-    load_any_model, save_image_model_any, save_model_any, save_text_model_any, AnyModelFile,
-    ImageModelFile, ModelFile, TextModelFile,
+    load_any_model, load_model_any_with_resume, save_image_model_any, save_model_any,
+    save_model_any_with_resume, save_text_model_any, AnyModelFile, ImageModelFile, ModelFile,
+    ResumeState, TextModelFile,
 };
 use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
+use mm_ai_train_engine::diag::{bench, doctor};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gguf::Quantization;
+use mm_ai_train_engine::gpt::GptTrainOptions;
 use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
 use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::pdf;
 use mm_ai_train_engine::rng::Rng;
+use mm_ai_train_engine::schedule::{EarlyStopping, LrSchedule};
 use mm_ai_train_engine::serve::{serve, ServeConfig};
 use mm_ai_train_engine::sqlite::{Database, Value};
 use mm_ai_train_engine::telegram::run_bot;
 use mm_ai_train_engine::tokenizer::{Tokenizer, EOS_ID};
-use mm_ai_train_engine::train::{accuracy, train_epoch_classification, train_epoch_regression};
+use mm_ai_train_engine::train::{accuracy, train_epoch_regression};
+use mm_ai_train_engine::train::{
+    train_epoch_classification_with_stats, train_epoch_regression_with_stats, TrainOptions,
+};
 
 const MAIN_HELP: &str = "\
 Mm AI Train Engine — free offline AI training tool (pure Rust, from scratch)
@@ -50,11 +57,13 @@ COMMANDS:
     demo-image Synthetic shapes CNN demo            (shapes demo စမ်းရန်)
     predict   Predict with a trained model          (ခန့်မှန်းရန်)
     inspect   Show a trained model's metadata       (model အချက်အလက် ကြည့်ရန်)
-    export    Convert model file bin/json/gguf       (model file export လုပ်ရန်)
+    export    Convert model file bin/json/gguf/onnx  (model file export လုပ်ရန်)
     bot       Interactive prediction bot            (bot အနေနဲ့ စမ်းရန်)
     serve     Web chat server for a model           (web chat ဖွင့်ရန်)
     telegram  Telegram bot for a model              (Telegram bot သုံးရန်)
     demo      XOR end-to-end demo                   (စမ်းသပ် demo)
+    doctor    Check engine health + self-checks    (engine အခြေအနေ စစ်ရန်)
+    bench     Measure engine speed on this machine (speed တိုင်းရန်)
 
 Run `mm-ai-train <command> --help` for command options.
 ";
@@ -82,6 +91,20 @@ OPTIONS:
     --lr <rate>          Learning rate [default: 0.01]
     --batch <n>          Batch size [default: 32]
     --seed <n>           Random seed [default: 42]
+    --schedule <name>    constant | cosine | warmup-cosine | step
+                         [default: constant; --warmup > 0 implies warmup-cosine]
+    --warmup <steps>     LR warmup optimizer steps [default: 0]
+    --min-lr-ratio <f>   LR floor as fraction of --lr [default: 0.1]
+    --step-size <steps>  Step-decay interval [default: total steps / 3]
+    --gamma <f>          Step-decay factor [default: 0.5]
+    --clip <f>           Gradient clipping max norm, 0 = off [default: 0]
+    --patience <epochs>  Early stopping patience, 0 = off [default: 0]
+    --min-delta <f>      Early stopping min improvement [default: 0]
+    --val-split <f>      Held-out validation fraction [default: 0, or 0.2
+                         when --patience is set]
+    --resume <path>      Continue training from a checkpoint saved by train
+                         (weights + AdamW + schedule + RNG restored;
+                         --epochs counts additional epochs; same data/batch)
     --classes <names>    Custom class names for classification, comma-separated,
                          e.g. \"cat,dog,bird\" (output dim = number of classes;
                          validated against the data labels)
@@ -141,7 +164,7 @@ const EXPORT_HELP: &str = "mm-ai-train export — convert a model file between b
 Model file ကို bin ကနေ json (သို့) json ကနေ bin ပြောင်းပေးပါတယ်။
 
 USAGE:
-    mm-ai-train export --model <in.bin|in.json|in.gguf> --out <out.json|out.bin|out.gguf>
+    mm-ai-train export --model <in.bin|in.json|in.gguf> --out <out.json|out.bin|out.gguf|out.onnx> [--quantize q8_0|q4_0] [--softmax]
 
 The exported file is self-contained: weights + architecture + feature
 names + normalization + output spec (classes / output names). predict,
@@ -151,6 +174,14 @@ EXAMPLE:
     mm-ai-train export --model my-model.bin --out my-model.json
     mm-ai-train export --model qa-model.bin --out qa-model.gguf
     mm-ai-train export --model qa-model.bin --out qa-model-q8.gguf --quantize q8_0|q4_0
+
+ONNX note: .onnx exports an MLP model as a standard ONNX graph
+(ir 7, opset 13, Gemm + activation; --softmax appends Softmax for
+classification probabilities, default is raw logits/regression).
+Input is the raw feature vector in training order — feature
+normalization/names are NOT in the graph, so apply the same
+normalization as training (see inspect) before feeding it.
+GPT/CNN models cannot export to ONNX yet.
 
 GGUF note: .gguf is the real GGUF v3 container, but the architecture
 is custom (mmte-mlp/mmte-gpt/mmte-cnn), so llama.cpp/other GGUF
@@ -200,6 +231,11 @@ OPTIONS:
     --mask-prompt <true|false>
                       Q&A only: train loss on answer tokens only,
                       prompt masked out [default: true]
+    --schedule <name> constant | cosine | warmup-cosine | step
+                      [default: constant; --warmup > 0 implies warmup-cosine]
+    --warmup <steps>  LR warmup optimizer steps [default: 0]
+    --min-lr-ratio <f> LR floor as fraction of --lr [default: 0.1]
+    --clip <f>        Gradient clipping max norm, 0 = off [default: 1.0]
 
 EXAMPLE:
     mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
@@ -376,6 +412,105 @@ EXAMPLE:
     TELEGRAM_BOT_TOKEN=123:abc mm-ai-train telegram --model qa-model.gguf
 ";
 
+const DOCTOR_HELP: &str = "\
+mm-ai-train doctor — check engine version, features and self-checks
+Engine version, ရနိုင်တဲ့ feature တွေနဲ့ self-check ရလဒ်တွေ ပြပေးပါတယ်။
+
+USAGE:
+    mm-ai-train doctor
+
+Runs real checks (MLP training, GPT generate, GGUF round-trip, Myanmar
+tokenizer, CNN forward) and prints PASS/FAIL with timings. Exit code is
+non-zero if any self-check fails. No files or network needed.
+";
+
+const BENCH_HELP: &str = "\
+mm-ai-train bench — measure engine speed on this machine
+ဒီ machine မှာ engine speed ကို တိုင်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train bench [--quick | --full]
+
+OPTIONS:
+    --quick   Fewer repeats, finishes in about a second (release build)
+    --full    More repeats for stabler numbers [default]
+
+Tiny randomly-initialized models on fixed synthetic data; setup and a
+warmup run are excluded, rates come from the median repeat. Use a
+release build for meaningful numbers (debug builds are much slower).
+";
+
+fn cmd_doctor() -> std::result::Result<(), String> {
+    let report = doctor();
+    println!("{report}");
+    if report.all_passed() {
+        Ok(())
+    } else {
+        Err("doctor self-checks failed (see FAIL lines above)".to_string())
+    }
+}
+
+fn cmd_bench(rest: &[String]) -> std::result::Result<(), String> {
+    let mut quick = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--quick" => quick = true,
+            "--full" => quick = false,
+            other => {
+                return Err(format!(
+                    "bench: unknown option {other} (try --quick or --full)"
+                ))
+            }
+        }
+    }
+    let report = bench(quick);
+    println!("{report}");
+    if report.all_ok() {
+        Ok(())
+    } else {
+        Err("bench failed (see FAIL lines above)".to_string())
+    }
+}
+
+/// Build an LR schedule from CLI flags. `total_steps` is the planned
+/// number of optimizer updates. Returns None when the user gave no
+/// schedule flags at all (caller may fall back to a stored schedule).
+fn schedule_from_options(
+    options: &HashMap<String, String>,
+    total_steps: u64,
+) -> Result<Option<LrSchedule>> {
+    let warmup: u64 = parse_or(options, "warmup", 0).map_err(to_engine_error)?;
+    let name = options.get("schedule").map(|s| s.as_str());
+    if name.is_none() && warmup == 0 {
+        return Ok(None);
+    }
+    let min_ratio: f32 = parse_or(options, "min-lr-ratio", 0.1).map_err(to_engine_error)?;
+    let schedule = match name {
+        None | Some("warmup-cosine") if warmup > 0 => {
+            LrSchedule::warmup_cosine(warmup, total_steps.max(warmup + 1), min_ratio)?
+        }
+        Some("constant") => LrSchedule::Constant,
+        Some("cosine") => LrSchedule::cosine(total_steps.max(1), min_ratio)?,
+        None | Some("warmup-cosine") => {
+            return Err(to_engine_error(
+                "--schedule warmup-cosine needs --warmup <steps>".into(),
+            ))
+        }
+        Some("step") => {
+            let step_size: u64 = parse_or(options, "step-size", (total_steps / 3).max(1))
+                .map_err(to_engine_error)?;
+            let gamma: f32 = parse_or(options, "gamma", 0.5).map_err(to_engine_error)?;
+            LrSchedule::step_decay(step_size, gamma, min_ratio)?
+        }
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "unknown --schedule {other:?} (use constant, cosine, warmup-cosine or step)"
+            )))
+        }
+    };
+    Ok(Some(schedule))
+}
+
 fn run(args: &[String]) -> std::result::Result<(), String> {
     let Some(command) = args.first() else {
         print!("{MAIN_HELP}");
@@ -452,6 +587,14 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{DEMO_HELP}");
             Ok(())
         }
+        "doctor" if wants_help => {
+            print!("{DOCTOR_HELP}");
+            Ok(())
+        }
+        "bench" if wants_help => {
+            print!("{BENCH_HELP}");
+            Ok(())
+        }
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
@@ -468,6 +611,8 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "serve" => cmd_serve(rest).map_err(|e| e.to_string()),
         "telegram" => cmd_telegram(rest).map_err(|e| e.to_string()),
         "demo" => cmd_demo().map_err(|e| e.to_string()),
+        "doctor" => cmd_doctor(),
+        "bench" => cmd_bench(rest),
         other => Err(format!("unknown command {other:?}\n\n{MAIN_HELP}")),
     }
 }
@@ -556,6 +701,16 @@ fn cmd_train(args: &[String]) -> Result<()> {
             "out",
             "classes",
             "output-name",
+            "schedule",
+            "warmup",
+            "min-lr-ratio",
+            "step-size",
+            "gamma",
+            "clip",
+            "patience",
+            "min-delta",
+            "val-split",
+            "resume",
         ],
     )
     .map_err(to_engine_error)?;
@@ -727,22 +882,227 @@ fn cmd_train(args: &[String]) -> Result<()> {
             class_names.join(", ")
         );
     }
-    println!("model: MLP {sizes:?} activation={} ", activation.name());
 
-    let mut loader = DataLoader::new(standardized.clone(), batch, true, seed)?;
+    // Optional held-out validation split (for early stopping). Split is
+    // a deterministic seeded shuffle of the standardized rows.
+    let patience: usize = parse_or(&options, "patience", 0).map_err(to_engine_error)?;
+    let min_delta: f64 = parse_or(&options, "min-delta", 0.0).map_err(to_engine_error)?;
+    let val_split: f32 = match options.get("val-split") {
+        Some(_) => parse_or(&options, "val-split", 0.0).map_err(to_engine_error)?,
+        None if patience > 0 => 0.2,
+        None => 0.0,
+    };
+    if !(0.0..0.9).contains(&val_split) {
+        return Err(to_engine_error(format!(
+            "--val-split must be in [0, 0.9), got {val_split}"
+        )));
+    }
+    let (train_set, val_set) = if val_split > 0.0 && standardized.len() >= 10 {
+        let mut order: Vec<usize> = (0..standardized.len()).collect();
+        let mut shuffle_rng = Rng::new(seed ^ 0x5eed);
+        for i in (1..order.len()).rev() {
+            let j = (shuffle_rng.next_u64() % (i as u64 + 1)) as usize;
+            order.swap(i, j);
+        }
+        let val_n = ((standardized.len() as f32 * val_split) as usize).max(1);
+        let (val_idx, train_idx) = order.split_at(val_n);
+        let pick = |idx: &[usize]| -> Result<Dataset> {
+            let inputs: Vec<Vec<f32>> = idx
+                .iter()
+                .map(|&i| standardized.inputs()[i].clone())
+                .collect();
+            if regression {
+                let targets: Vec<Vec<f32>> = idx
+                    .iter()
+                    .map(|&i| standardized.targets()[i].clone())
+                    .collect();
+                Dataset::regression(inputs, targets)
+            } else {
+                let labels: Vec<usize> = idx.iter().map(|&i| standardized.labels()[i]).collect();
+                Dataset::classification(inputs, labels)
+            }
+        };
+        println!(
+            "validation split: {} train / {} validation samples",
+            train_idx.len(),
+            val_idx.len()
+        );
+        (pick(train_idx)?, Some(pick(val_idx)?))
+    } else {
+        if patience > 0 {
+            println!(
+                "note: --patience needs >= 10 samples for a validation split;                  early stopping on train loss instead"
+            );
+        }
+        (standardized.clone(), None)
+    };
+
+    let mut loader = DataLoader::new(train_set, batch, true, seed)?;
     let mut model = Mlp::new(&sizes, activation, &mut Rng::new(seed))?;
-    println!("parameters: {}", model.param_count());
     let mut optimizer = AdamW::new(lr);
+    let total_steps = (epochs as u64) * (loader.num_batches() as u64);
+    let clip_flag: Option<f32> = match options.get("clip") {
+        Some(_) => {
+            let c: f32 = parse_or(&options, "clip", 0.0).map_err(to_engine_error)?;
+            if c > 0.0 {
+                Some(c)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let mut train_options = TrainOptions::new(
+        schedule_from_options(&options, total_steps)?.unwrap_or(LrSchedule::Constant),
+        lr,
+    );
+    if let Some(c) = clip_flag {
+        train_options = train_options.with_grad_clip(c);
+    }
+    let mut early = if patience > 0 {
+        Some(EarlyStopping::new(patience, min_delta)?)
+    } else {
+        None
+    };
+    let mut start_epoch: u64 = 0;
+
+    // Resume: restore weights/optimizer/schedule/RNG from a checkpoint
+    // saved by an earlier `train` run. Explicit flags override stored
+    // schedule/clip/lr; --epochs counts additional epochs.
+    if let Some(resume_path) = options.get("resume") {
+        let (file, resume) = load_model_any_with_resume(resume_path)?;
+        let resume = resume.ok_or_else(|| {
+            to_engine_error(format!(
+                "{resume_path} has no resume state (train with this version first;                  GGUF files cannot carry resume state)"
+            ))
+        })?;
+        if file.feature_names != feature_names
+            || file.classification == regression
+            || file.sizes.first() != Some(&input_dim)
+            || file.sizes.last() != Some(&output_dim)
+        {
+            return Err(to_engine_error(format!(
+                "{resume_path} does not match this data/task (features, task or                  input/output size differ); resume needs the same data setup"
+            )));
+        }
+        if file.mean.len() == mean.len()
+            && file
+                .mean
+                .iter()
+                .zip(&mean)
+                .any(|(a, b)| (a - b).abs() > 1e-4)
+        {
+            println!(
+                "warning: data standardization differs from checkpoint;                  exact resume needs the same data"
+            );
+        }
+        sizes = file.sizes.clone();
+        model = file.to_mlp()?;
+        if let Some(state) = resume.adamw.clone() {
+            optimizer.restore_state(state, model.params())?;
+        }
+        if let Some(rng_state) = resume.rng_state {
+            loader.set_rng_state(rng_state);
+        }
+        if options.get("schedule").is_none() && options.get("warmup").is_none() {
+            if let Some(schedule) = resume.schedule {
+                train_options.schedule = schedule;
+            }
+        }
+        if options.get("lr").is_none() {
+            if let Some(base_lr) = resume.base_lr {
+                train_options.base_lr = Some(base_lr);
+            }
+        }
+        if options.get("clip").is_none() {
+            train_options.grad_clip = resume.grad_clip;
+        }
+        train_options.step = resume.step;
+        if patience == 0 {
+            early = resume.early_stopping.clone();
+        }
+        start_epoch = resume.epoch;
+        println!(
+            "resumed from {resume_path}: epoch {}, step {}, schedule {}",
+            resume.epoch,
+            resume.step,
+            train_options.schedule.name()
+        );
+    }
+    println!("model: MLP {sizes:?} activation={}", activation.name());
+    println!("parameters: {}", model.param_count());
+    if train_options.schedule != LrSchedule::Constant || train_options.grad_clip.is_some() {
+        println!(
+            "schedule: {} (base lr {}), grad clip: {}",
+            train_options.schedule.name(),
+            train_options.base_lr.unwrap_or(lr),
+            train_options
+                .grad_clip
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "off".into())
+        );
+    }
+
     let print_every = (epochs / 10).max(1);
     let mut final_loss = f64::NAN;
+    let mut best_params: Option<Vec<mm_ai_train_engine::nn::Param>> = None;
+    let mut epochs_done: u64 = 0;
     for epoch in 1..=epochs {
-        final_loss = if regression {
-            train_epoch_regression(&mut model, &mut loader, &mut optimizer)?
+        let stats = if regression {
+            train_epoch_regression_with_stats(
+                &mut model,
+                &mut loader,
+                &mut optimizer,
+                &mut train_options,
+            )?
         } else {
-            train_epoch_classification(&mut model, &mut loader, &mut optimizer)?
+            train_epoch_classification_with_stats(
+                &mut model,
+                &mut loader,
+                &mut optimizer,
+                &mut train_options,
+            )?
+        };
+        final_loss = stats.loss;
+        epochs_done = epoch as u64;
+        let monitored = match &val_set {
+            Some(val) => Some(validation_loss(&model, val, regression)?),
+            None => None,
         };
         if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
-            println!("epoch {epoch}/{epochs}  loss {final_loss:.6}");
+            match monitored {
+                Some(val_loss) => println!(
+                    "epoch {}/{}  loss {final_loss:.6}  val_loss {val_loss:.6}  lr {:.6}",
+                    start_epoch + epoch as u64,
+                    start_epoch + epochs as u64,
+                    stats.last_lr
+                ),
+                None => println!(
+                    "epoch {}/{}  loss {final_loss:.6}  lr {:.6}",
+                    start_epoch + epoch as u64,
+                    start_epoch + epochs as u64,
+                    stats.last_lr
+                ),
+            }
+        }
+        if let Some(early) = &mut early {
+            let stop = early.update(monitored.unwrap_or(final_loss));
+            if early.is_best() {
+                best_params = Some(model.params().to_vec());
+            }
+            if stop {
+                println!(
+                    "early stopping at epoch {} (best val loss {:.6}, patience {})",
+                    start_epoch + epoch as u64,
+                    early.best(),
+                    early.patience()
+                );
+                if let Some(best) = best_params.take() {
+                    model.params_mut().clone_from_slice(&best);
+                    println!("restored best-epoch weights");
+                }
+                break;
+            }
         }
     }
 
@@ -794,9 +1154,50 @@ fn cmd_train(args: &[String]) -> Result<()> {
         final_accuracy,
         params: model.params().to_vec(),
     };
-    save_model_any(&out_path, &model_file)?;
-    println!("saved model to {out_path}");
+    if out_path.to_lowercase().ends_with(".gguf") {
+        save_model_any(&out_path, &model_file)?;
+        println!(
+            "saved model to {out_path} (note: GGUF cannot carry resume state;              save .bin/.json to use --resume later)"
+        );
+    } else {
+        let resume = ResumeState {
+            epoch: start_epoch + epochs_done,
+            step: train_options.step,
+            base_lr: train_options.base_lr,
+            schedule: Some(train_options.schedule.clone()),
+            grad_clip: train_options.grad_clip,
+            rng_state: Some(loader.rng_state()),
+            adamw: Some(optimizer.state()),
+            early_stopping: early.clone(),
+        };
+        save_model_any_with_resume(&out_path, &model_file, &resume)?;
+        println!("saved model to {out_path} (with resume state)");
+    }
     Ok(())
+}
+
+/// Mean validation loss: softmax cross-entropy (classification) or MSE
+/// (regression) on standardized data.
+fn validation_loss(model: &Mlp, val: &Dataset, regression: bool) -> Result<f64> {
+    let flat: Vec<f32> = val.inputs().iter().flatten().copied().collect();
+    let preds = model.predict(&flat, val.len())?;
+    let out_dim = preds.len() / val.len().max(1);
+    let mut total = 0f64;
+    if regression {
+        for (row, target) in preds.chunks(out_dim).zip(val.targets()) {
+            for (p, t) in row.iter().zip(target) {
+                total += ((p - t) as f64).powi(2);
+            }
+        }
+        Ok(total / (val.len() * out_dim) as f64)
+    } else {
+        for (row, &label) in preds.chunks(out_dim).zip(val.labels()) {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f64 = row.iter().map(|v| ((v - max) as f64).exp()).sum();
+            total += (max as f64) + sum_exp.ln() - (row[label] as f64);
+        }
+        Ok(total / val.len() as f64)
+    }
 }
 
 fn load_csv(
@@ -1496,7 +1897,8 @@ fn join_floats(values: &[f32]) -> String {
 // ------------------------------------------------------------------ export
 
 fn cmd_export(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["model", "out", "quantize"]).map_err(to_engine_error)?;
+    let options = parse_options(args, &["model", "out", "quantize", "softmax", "format"])
+        .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let out_path = required(&options, "out").map_err(to_engine_error)?;
     let quant = match options.get("quantize").map(|v| v.as_str()) {
@@ -1515,7 +1917,50 @@ fn cmd_export(args: &[String]) -> Result<()> {
             )))
         }
     };
+    let want_onnx = out_path.to_lowercase().ends_with(".onnx")
+        || matches!(options.get("format").map(|v| v.as_str()), Some("onnx"));
+    if let Some(fmt) = options.get("format") {
+        if fmt != "onnx" {
+            return Err(to_engine_error(format!(
+                "unknown --format {fmt:?} for export (use onnx, or pick the format by --out extension)"
+            )));
+        }
+    }
+    let softmax = match options.get("softmax").map(|v| v.as_str()) {
+        None | Some("false") | Some("no") | Some("0") => false,
+        Some("true") | Some("yes") | Some("1") => true,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "--softmax takes true or false, got {other:?}"
+            )))
+        }
+    };
     match load_any_model(model_path)? {
+        AnyModelFile::Mlp(model) if want_onnx => {
+            if quant != Quantization::F32 {
+                return Err(to_engine_error(
+                    "--quantize applies to GGUF output, not ONNX".into(),
+                ));
+            }
+            let mlp = model.to_mlp()?;
+            let bytes = mm_ai_train_engine::onnx::export_mlp_onnx(&mlp, softmax)?;
+            if let Some(parent) = Path::new(out_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(out_path, &bytes)?;
+            println!(
+                "exported {model_path} -> {out_path} (ONNX ir 7, opset 13, {} bytes, {} parameters, output: {})",
+                bytes.len(),
+                model.param_count(),
+                if softmax { "class probabilities (Softmax)" } else { "raw logits / regression values" }
+            );
+            println!(
+                "note: ONNX input is the raw feature vector in training order ({});                  apply the model's normalization (mean/std, see inspect) yourself",
+                model.feature_names.join(", ")
+            );
+        }
         AnyModelFile::Mlp(model) => {
             if quant != Quantization::F32 {
                 mm_ai_train_engine::gguf::save_mlp_gguf_quantized(out_path, &model, quant)?;
@@ -1528,6 +1973,11 @@ fn cmd_export(args: &[String]) -> Result<()> {
             );
         }
         AnyModelFile::Text(model) => {
+            if want_onnx {
+                return Err(to_engine_error(
+                    "ONNX export supports MLP models only (this is a text/GPT model)".into(),
+                ));
+            }
             if quant != Quantization::F32 {
                 mm_ai_train_engine::gguf::save_text_gguf_quantized(out_path, &model, quant)?;
             } else {
@@ -1539,6 +1989,11 @@ fn cmd_export(args: &[String]) -> Result<()> {
             );
         }
         AnyModelFile::Image(model) => {
+            if want_onnx {
+                return Err(to_engine_error(
+                    "ONNX export supports MLP models only (this is a CNN image model)".into(),
+                ));
+            }
             if quant != Quantization::F32 {
                 mm_ai_train_engine::gguf::save_image_gguf_quantized(out_path, &model, quant)?;
             } else {
@@ -1812,6 +2267,12 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             "lr",
             "seed",
             "mask-prompt",
+            "schedule",
+            "warmup",
+            "min-lr-ratio",
+            "step-size",
+            "gamma",
+            "clip",
         ],
     )
     .map_err(to_engine_error)?;
@@ -1929,12 +2390,33 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     println!("parameters: {}", model.param_count());
 
     let print_every = (epochs / 10).max(1);
-    let final_loss =
-        model.train_on_masked_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
+    // Steps estimate: one optimizer step per sequence per epoch (long
+    // sequences split into windows, so this is a lower bound).
+    let total_steps = (epochs as u64) * (sequences.len() as u64).max(1);
+    let mut gpt_options = GptTrainOptions::new(lr);
+    if let Some(schedule) = schedule_from_options(&options, total_steps)? {
+        gpt_options.schedule = schedule;
+        println!("schedule: {} (base lr {lr})", gpt_options.schedule.name());
+    }
+    if let Some(raw) = options.get("clip") {
+        gpt_options.grad_clip = raw
+            .parse::<f32>()
+            .map_err(|_| to_engine_error(format!("--clip value {raw:?} is not valid")))?;
+        if gpt_options.grad_clip < 0.0 {
+            return Err(to_engine_error("--clip must be >= 0 (0 disables)".into()));
+        }
+    }
+    let final_loss = model.train_on_masked_sequences_with_options(
+        &sequences,
+        epochs,
+        &mut gpt_options,
+        seed,
+        |epoch, loss| {
             if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
                 println!("epoch {epoch}/{epochs}  loss {loss:.6}");
             }
-        })?;
+        },
+    )?;
     println!("final train loss: {final_loss:.6}");
 
     let model_file = TextModelFile {

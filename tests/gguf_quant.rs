@@ -1,12 +1,14 @@
-//! GGUF Q8_0 quantization: block codec, f16 conversion, mixed
-//! F32/Q8_0 tensors, and model save/load with close predictions.
+//! GGUF Q8_0/Q4_0 quantization: block codecs, f16 conversion, mixed
+//! F32/quantized tensors, and model save/load with close predictions.
 
 use std::path::PathBuf;
 
-use mm_ai_train_engine::checkpoint::{ModelFile, TextModelFile};
+use mm_ai_train_engine::checkpoint::{ImageModelFile, ModelFile, TextModelFile};
+use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::gguf::{
-    dequantize_q8_0, f16_to_f32, f32_to_f16, mlp_from_gguf, parse_gguf_bytes, quantization,
-    quantize_q8_0, read_gguf, save_mlp_gguf, save_mlp_gguf_quantized, save_text_gguf,
+    dequantize_q4_0, dequantize_q8_0, f16_to_f32, f32_to_f16, image_from_gguf, mlp_from_gguf,
+    parse_gguf_bytes, quantization, quantize_q4_0, quantize_q8_0, read_gguf, save_image_gguf,
+    save_image_gguf_quantized, save_mlp_gguf, save_mlp_gguf_quantized, save_text_gguf,
     save_text_gguf_quantized, text_from_gguf, write_gguf_bytes_quantized, MetaValue, Quantization,
 };
 use mm_ai_train_engine::gpt::{Gpt, GptConfig};
@@ -431,4 +433,370 @@ fn text_q8_0_save_load_round_trip() {
         .generate(&[72, 101, 108, 108, 111], 5, 0.0, 0, &mut Rng::new(1))
         .unwrap();
     assert!(!out.is_empty());
+}
+
+#[test]
+fn q4_0_name_and_from_name() {
+    assert_eq!(Quantization::Q4_0.name(), "q4_0");
+    assert_eq!(Quantization::from_name("q4_0"), Some(Quantization::Q4_0));
+    assert_eq!(Quantization::from_name("Q4"), Some(Quantization::Q4_0));
+    assert_eq!(Quantization::from_name("q4_1"), None);
+}
+
+#[test]
+fn q4_0_block_packing_known_values() {
+    // max_abs = 7, so the stored scale is exactly d = 1 and integer
+    // values in -7..=7 round-trip exactly as nibble = value + 8.
+    let mut data = [0.0f32; 32];
+    data[0] = 7.0; // nibble 15, low half of byte 0
+    data[16] = -7.0; // nibble 1, high half of byte 0
+    data[1] = 0.0; // nibble 8
+    data[17] = 3.0; // nibble 11
+    data[2] = -1.0; // nibble 7
+    data[18] = 1.0; // nibble 9
+    let bytes = quantize_q4_0(&data);
+    assert_eq!(bytes.len(), 18);
+    assert_eq!(
+        u16::from_le_bytes([bytes[0], bytes[1]]),
+        f32_to_f16(1.0),
+        "f16 scale d"
+    );
+    // ggml packing: byte j = nibble[j] | nibble[j + 16] << 4.
+    assert_eq!(bytes[2], 0x1f);
+    assert_eq!(bytes[3], 0xb8);
+    assert_eq!(bytes[4], 0x97);
+    assert!(bytes[5..].iter().all(|b| *b == 0x88));
+    assert_eq!(dequantize_q4_0(&bytes, 32).unwrap(), data.to_vec());
+
+    // A ggml-written block may carry a negative scale (ggml signs d
+    // by the largest-magnitude element): d = -0.5, nibbles 0 and 15
+    // dequantize as -0.5 * (0 - 8) = 4 and -0.5 * (15 - 8) = -3.5.
+    let mut block = vec![0x88u8; 18];
+    block[0..2].copy_from_slice(&f32_to_f16(-0.5).to_le_bytes());
+    block[2] = 0xf0;
+    let restored = dequantize_q4_0(&block, 32).unwrap();
+    assert_eq!(restored[0], 4.0);
+    assert_eq!(restored[16], -3.5);
+    assert!(restored[1..16].iter().all(|v| *v == 0.0));
+    assert!(restored[17..].iter().all(|v| *v == 0.0));
+}
+
+#[test]
+fn q4_0_block_round_trip_error_bound() {
+    // Several blocks at very different scales, incl. an all-zero
+    // block and a block with one large outlier.
+    let mut data = values(32, 0.01, 11);
+    data.extend(values(32, 3.0, 22));
+    data.extend([0.0; 32]);
+    let mut outlier = values(32, 0.001, 33);
+    outlier[7] = 12.5;
+    data.extend(outlier);
+    data.extend(values(64, 1.0, 44));
+
+    let bytes = quantize_q4_0(&data);
+    assert_eq!(bytes.len(), 6 * 18);
+    // All-zero block is all-zero bytes.
+    assert!(bytes[2 * 18..3 * 18].iter().all(|b| *b == 0));
+
+    let restored = dequantize_q4_0(&bytes, data.len()).unwrap();
+    assert_eq!(restored.len(), data.len());
+    for (block_idx, (orig, back)) in data
+        .chunks_exact(32)
+        .zip(restored.chunks_exact(32))
+        .enumerate()
+    {
+        let scale_bits = u16::from_le_bytes([bytes[block_idx * 18], bytes[block_idx * 18 + 1]]);
+        let d = f16_to_f32(scale_bits);
+        assert!(d >= 0.0, "block {block_idx}: written scale is positive");
+        let max_abs = orig.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        for (o, b) in orig.iter().zip(back) {
+            let err = (o - b).abs();
+            // Within half a quant step of the stored scale...
+            assert!(
+                err <= d / 2.0 + 1e-9,
+                "block {block_idx}: err {err} > d/2 {}",
+                d / 2.0
+            );
+            // ...i.e. roughly max_abs / 14 (f16 scale rounding aside).
+            assert!(err <= max_abs / 13.9 + 1e-9, "block {block_idx}: err {err}");
+        }
+    }
+
+    // Trailing partial block: padded on write, trimmed on read.
+    let partial = values(40, 1.0, 55);
+    let bytes = quantize_q4_0(&partial);
+    assert_eq!(bytes.len(), 2 * 18);
+    let restored = dequantize_q4_0(&bytes, 40).unwrap();
+    assert_eq!(restored.len(), 40);
+    for (o, b) in partial.iter().zip(&restored) {
+        assert!((o - b).abs() < 0.1);
+    }
+    assert!(quantize_q4_0(&[]).is_empty());
+    assert!(dequantize_q4_0(&[], 0).unwrap().is_empty());
+}
+
+#[test]
+fn q4_0_corrupt_data_errors() {
+    // Wrong byte length for the claimed count.
+    assert!(dequantize_q4_0(&[0u8; 17], 32).is_err());
+    assert!(dequantize_q4_0(&[0u8; 36], 32).is_err());
+    assert!(dequantize_q4_0(&[], 32).is_err());
+    // NaN / infinite block scale is corruption, not weights. (A
+    // negative finite scale is legitimate ggml; see packing test.)
+    for scale in [0x7e00u16, 0x7c00, 0xfc00] {
+        let mut block = vec![0x88u8; 18];
+        block[0..2].copy_from_slice(&scale.to_le_bytes());
+        assert!(dequantize_q4_0(&block, 32).is_err(), "scale {scale:#x}");
+    }
+
+    // A quantized file truncated inside tensor data errors cleanly.
+    let tensors = vec![Param::new("w", vec![64], values(64, 1.0, 66)).unwrap()];
+    let bytes = write_gguf_bytes_quantized(&[], &tensors, Quantization::Q4_0).unwrap();
+    assert!(parse_gguf_bytes(&bytes[..bytes.len() - 10]).is_err());
+
+    // Corrupting a stored block scale to NaN errors on parse.
+    let (infos, data_start) = tensor_infos(&bytes);
+    assert_eq!(infos[0].1, 2);
+    let mut corrupt = bytes.clone();
+    let scale_pos = data_start + infos[0].2;
+    corrupt[scale_pos..scale_pos + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
+    assert!(parse_gguf_bytes(&corrupt).is_err());
+
+    // A Q4_0 tensor whose element count is not a multiple of 32
+    // (type field patched from F32 to Q4_0) is rejected, as is an
+    // unsupported tensor type.
+    let odd = vec![Param::new("w", vec![48], values(48, 1.0, 77)).unwrap()];
+    let bytes = write_gguf_bytes_quantized(&[], &odd, Quantization::F32).unwrap();
+    let (infos, _) = tensor_infos(&bytes);
+    assert_eq!(infos[0].1, 0);
+    let name_pos = bytes
+        .windows(1)
+        .position(|w| w == b"w")
+        .expect("tensor name present");
+    let type_pos = name_pos + 1 + 4 + 8; // name, n_dims, one dim
+    for patched in [2u32, 1] {
+        let mut bytes = bytes.clone();
+        bytes[type_pos..type_pos + 4].copy_from_slice(&patched.to_le_bytes());
+        assert!(
+            parse_gguf_bytes(&bytes).is_err(),
+            "patched type {patched} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn mixed_tensor_sizes_q4_0_bias_stays_f32() {
+    let weight = values(64, 1.0, 101);
+    let bias = values(3, 1.0, 102);
+    let odd = values(48, 1.0, 103); // not a multiple of 32
+    let exact_block = values(32, 1.0, 104);
+    let tensors = vec![
+        Param::new("layer0.weight", vec![8, 8], weight.clone()).unwrap(),
+        Param::new("layer0.bias", vec![3], bias.clone()).unwrap(),
+        Param::new("odd.weight", vec![48], odd.clone()).unwrap(),
+        Param::new("one.block", vec![32], exact_block.clone()).unwrap(),
+    ];
+    // A caller-supplied mmte.quantization is replaced by the truth.
+    let metadata = vec![(
+        "mmte.quantization".to_string(),
+        MetaValue::Str("q8_0".into()),
+    )];
+    let bytes = write_gguf_bytes_quantized(&metadata, &tensors, Quantization::Q4_0).unwrap();
+
+    // On-disk ggml type ids: Q4_0 (2) only for whole-block tensors.
+    let (infos, _) = tensor_infos(&bytes);
+    let types: Vec<u32> = infos.iter().map(|(_, t, _)| *t).collect();
+    assert_eq!(types, vec![2, 0, 0, 2]);
+
+    let file = parse_gguf_bytes(&bytes).unwrap();
+    assert_eq!(quantization(&file), Some("q4_0"));
+    assert_eq!(
+        file.metadata.get("mmte.quantization"),
+        Some(&MetaValue::Str("q4_0".into()))
+    );
+    // F32 tensors come back bit-exact; Q4_0 tensors approximately
+    // (block max_abs <= 1, so error <= ~1/14).
+    assert_eq!(file.tensors[1].data, bias);
+    assert_eq!(file.tensors[2].data, odd);
+    for (orig, back) in weight.iter().zip(&file.tensors[0].data) {
+        assert!((orig - back).abs() < 0.1);
+    }
+    for (orig, back) in exact_block.iter().zip(&file.tensors[3].data) {
+        assert!((orig - back).abs() < 0.1);
+    }
+    assert_eq!(file.tensors[0].shape, vec![8, 8]);
+
+    // Q4_0 requested but nothing eligible: no metadata claim, F32 data.
+    let small = vec![Param::new("b", vec![3], bias.clone()).unwrap()];
+    let bytes = write_gguf_bytes_quantized(&[], &small, Quantization::Q4_0).unwrap();
+    let (infos, _) = tensor_infos(&bytes);
+    assert!(infos.iter().all(|(_, t, _)| *t == 0));
+    let file = parse_gguf_bytes(&bytes).unwrap();
+    assert_eq!(quantization(&file), None);
+    assert_eq!(file.tensors[0].data, bias);
+}
+
+#[test]
+fn mlp_q4_0_save_load_predictions_close_and_smaller_than_q8_0() {
+    let dir = temp_dir("mlp-q4");
+    let model = sample_mlp(&[16, 64, 64, 4]);
+    let f32_path = dir.join("model-f32.gguf");
+    let q8_path = dir.join("model-q8.gguf");
+    let q4_path = dir.join("model-q4.gguf");
+    save_mlp_gguf(&f32_path, &model).unwrap();
+    save_mlp_gguf_quantized(&q8_path, &model, Quantization::Q8_0).unwrap();
+    save_mlp_gguf_quantized(&q4_path, &model, Quantization::Q4_0).unwrap();
+
+    let f32_len = std::fs::metadata(&f32_path).unwrap().len();
+    let q8_len = std::fs::metadata(&q8_path).unwrap().len();
+    let q4_len = std::fs::metadata(&q4_path).unwrap().len();
+    // Weights dominate: Q4_0 tensor data is 18/128 of F32 and
+    // 18/34 of Q8_0 (metadata/alignment dilute both ratios).
+    assert!(q4_len < q8_len && q8_len < f32_len);
+    assert!(
+        (q4_len as f64) < 0.30 * f32_len as f64,
+        "q4 {q4_len} vs f32 {f32_len}"
+    );
+    assert!(
+        (q4_len as f64) < 0.75 * q8_len as f64,
+        "q4 {q4_len} vs q8 {q8_len}"
+    );
+
+    let q4_file = read_gguf(&q4_path).unwrap();
+    assert_eq!(quantization(&q4_file), Some("q4_0"));
+    let q4_model = mlp_from_gguf(&q4_file).unwrap();
+
+    // Weights are close: block max_abs <= 0.6, so error <= ~0.6/14.
+    let mut max_weight_err = 0.0f32;
+    for (orig, back) in model.params.iter().zip(&q4_model.params) {
+        assert_eq!(orig.shape, back.shape);
+        for (o, b) in orig.data.iter().zip(&back.data) {
+            max_weight_err = max_weight_err.max((o - b).abs());
+        }
+    }
+    assert!(max_weight_err < 0.05, "max weight err {max_weight_err}");
+
+    // Predictions on a batch of inputs stay close to the F32 model.
+    let inputs = values(16 * 8, 1.0, 4242);
+    let expected = model.to_mlp().unwrap().predict(&inputs, 8).unwrap();
+    let actual = q4_model.to_mlp().unwrap().predict(&inputs, 8).unwrap();
+    let mut max_pred_err = 0.0f32;
+    for (e, a) in expected.iter().zip(&actual) {
+        max_pred_err = max_pred_err.max((e - a).abs());
+    }
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0
+    };
+    let argmax_agree = (0..8)
+        .filter(|row| {
+            argmax(&expected[row * 4..row * 4 + 4]) == argmax(&actual[row * 4..row * 4 + 4])
+        })
+        .count();
+    assert!(max_pred_err < 0.4, "max prediction err {max_pred_err}");
+    assert!(argmax_agree >= 6, "argmax agree {argmax_agree}/8");
+}
+
+#[test]
+fn text_q4_0_save_load_round_trip_smaller_than_q8_0() {
+    let dir = temp_dir("text-q4");
+    let config = GptConfig {
+        vocab_size: 257,
+        context: 16,
+        d_model: 32,
+        n_layer: 2,
+        n_head: 4,
+    };
+    let gpt = Gpt::new(config, &mut Rng::new(7)).unwrap();
+    let model = TextModelFile {
+        config,
+        merges: Vec::new(),
+        final_loss: 1.5,
+        train_tokens: 1234,
+        params: gpt.params().to_vec(),
+    };
+    let f32_path = dir.join("text-f32.gguf");
+    let q8_path = dir.join("text-q8.gguf");
+    let q4_path = dir.join("text-q4.gguf");
+    save_text_gguf(&f32_path, &model).unwrap();
+    save_text_gguf_quantized(&q8_path, &model, Quantization::Q8_0).unwrap();
+    save_text_gguf_quantized(&q4_path, &model, Quantization::Q4_0).unwrap();
+    let f32_len = std::fs::metadata(&f32_path).unwrap().len();
+    let q8_len = std::fs::metadata(&q8_path).unwrap().len();
+    let q4_len = std::fs::metadata(&q4_path).unwrap().len();
+    assert!(q4_len < q8_len && q8_len < f32_len);
+    assert!(
+        (q4_len as f64) < 0.35 * f32_len as f64,
+        "q4 {q4_len} vs f32 {f32_len}"
+    );
+
+    let q4_file = read_gguf(&q4_path).unwrap();
+    assert_eq!(quantization(&q4_file), Some("q4_0"));
+    let restored = text_from_gguf(&q4_file).unwrap();
+    assert_eq!(restored.params.len(), model.params.len());
+    let mut max_err = 0.0f32;
+    for (orig, back) in model.params.iter().zip(&restored.params) {
+        assert_eq!(orig.name, back.name);
+        assert_eq!(orig.shape, back.shape);
+        for (o, b) in orig.data.iter().zip(&back.data) {
+            max_err = max_err.max((o - b).abs());
+        }
+    }
+    assert!(max_err < 0.02, "max weight err {max_err}");
+    // The dequantized model still runs generation.
+    let restored_gpt = restored.to_gpt().unwrap();
+    let out = restored_gpt
+        .generate(&[72, 101, 108, 108, 111], 5, 0.0, 0, &mut Rng::new(1))
+        .unwrap();
+    assert!(!out.is_empty());
+}
+
+#[test]
+fn image_q4_0_save_load_round_trip() {
+    let dir = temp_dir("image-q4");
+    let config = CnnConfig {
+        input_size: 16,
+        channels1: 4,
+        channels2: 8,
+        num_classes: 3,
+    };
+    let cnn = Cnn::new(config, &mut Rng::new(9)).unwrap();
+    let model = ImageModelFile {
+        config,
+        class_names: vec!["a".into(), "b".into(), "c".into()],
+        final_loss: 0.5,
+        final_accuracy: Some(0.9),
+        train_images: 100,
+        params: cnn.params().to_vec(),
+    };
+    let f32_path = dir.join("image-f32.gguf");
+    let q4_path = dir.join("image-q4.gguf");
+    save_image_gguf(&f32_path, &model).unwrap();
+    save_image_gguf_quantized(&q4_path, &model, Quantization::Q4_0).unwrap();
+    let f32_len = std::fs::metadata(&f32_path).unwrap().len();
+    let q4_len = std::fs::metadata(&q4_path).unwrap().len();
+    assert!(q4_len < f32_len, "q4 {q4_len} vs f32 {f32_len}");
+
+    let q4_file = read_gguf(&q4_path).unwrap();
+    assert_eq!(quantization(&q4_file), Some("q4_0"));
+    let restored = image_from_gguf(&q4_file).unwrap();
+    assert_eq!(restored.params.len(), model.params.len());
+    let mut max_err = 0.0f32;
+    for (orig, back) in model.params.iter().zip(&restored.params) {
+        assert_eq!(orig.name, back.name);
+        assert_eq!(orig.shape, back.shape);
+        // Tensors that are not a multiple of 32 (conv1.weight, biases)
+        // stay F32 and come back bit-exact.
+        if orig.data.len() % 32 != 0 {
+            assert_eq!(orig.data, back.data, "{} must stay F32", orig.name);
+        }
+        for (o, b) in orig.data.iter().zip(&back.data) {
+            max_err = max_err.max((o - b).abs());
+        }
+    }
+    assert!(max_err < 0.1, "max weight err {max_err}");
+    restored.to_cnn().unwrap();
 }

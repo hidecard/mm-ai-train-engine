@@ -322,6 +322,71 @@ fn interlaced_adam7_rgb() {
     close(&img.pixels, &expected);
 }
 
+/// Bare-TIFF `eXIf` chunk payload with one orientation entry.
+fn exif_chunk(orientation: u16, little: bool) -> Vec<u8> {
+    let (u16b, u32b): (fn(u16) -> [u8; 2], fn(u32) -> [u8; 4]) = if little {
+        (u16::to_le_bytes, u32::to_le_bytes)
+    } else {
+        (u16::to_be_bytes, u32::to_be_bytes)
+    };
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(if little { b"II" } else { b"MM" });
+    tiff.extend_from_slice(&u16b(42));
+    tiff.extend_from_slice(&u32b(8));
+    tiff.extend_from_slice(&u16b(1));
+    tiff.extend_from_slice(&u16b(0x0112));
+    tiff.extend_from_slice(&u16b(3)); // SHORT
+    tiff.extend_from_slice(&u32b(1));
+    tiff.extend_from_slice(&u16b(orientation));
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&u32b(0));
+    chunk(b"eXIf", &tiff)
+}
+
+#[test]
+fn exif_orientation_chunk_applied_all_eight() {
+    // 3x2 gray: 0 51 102 / 153 204 255 -> 0.0 0.2 0.4 / 0.6 0.8 1.0.
+    // Expected outputs derived by hand from the EXIF definitions.
+    let rows = vec![vec![0, 51, 102], vec![153, 204, 255]];
+    let expected: [(usize, usize, [f32; 6]); 8] = [
+        (3, 2, [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]), // 1 normal
+        (3, 2, [0.4, 0.2, 0.0, 1.0, 0.8, 0.6]), // 2 flip horizontal
+        (3, 2, [1.0, 0.8, 0.6, 0.4, 0.2, 0.0]), // 3 rotate 180
+        (3, 2, [0.6, 0.8, 1.0, 0.0, 0.2, 0.4]), // 4 flip vertical
+        (2, 3, [0.0, 0.6, 0.2, 0.8, 0.4, 1.0]), // 5 transpose
+        (2, 3, [0.6, 0.0, 0.8, 0.2, 1.0, 0.4]), // 6 rotate 90 CW
+        (2, 3, [1.0, 0.4, 0.8, 0.2, 0.6, 0.0]), // 7 transverse
+        (2, 3, [0.4, 1.0, 0.2, 0.8, 0.0, 0.6]), // 8 rotate 90 CCW
+    ];
+    for orientation in 1..=8u16 {
+        for little in [true, false] {
+            let mut s = spec(3, 2, 8, 0, rows.clone());
+            s.extra_chunks = vec![exif_chunk(orientation, little)];
+            let img = parse_png(&encode_png(&s)).unwrap();
+            let (w, h, pixels) = &expected[orientation as usize - 1];
+            assert_eq!(
+                (img.width, img.height),
+                (*w, *h),
+                "orientation {orientation} little={little}"
+            );
+            close(&img.pixels, pixels);
+        }
+    }
+    // Malformed / out-of-range eXIf is ignored, image as stored.
+    for extra in [
+        exif_chunk(0, true),
+        exif_chunk(9, false),
+        chunk(b"eXIf", b"not a tiff at all"),
+        chunk(b"eXIf", b""),
+    ] {
+        let mut s = spec(3, 2, 8, 0, rows.clone());
+        s.extra_chunks = vec![extra];
+        let img = parse_png(&encode_png(&s)).unwrap();
+        assert_eq!((img.width, img.height), (3, 2));
+        close(&img.pixels, &[0.0, 0.2, 0.4, 0.6, 0.8, 1.0]);
+    }
+}
+
 #[test]
 fn corrupt_and_unsupported_pngs_are_clear_errors() {
     let good = encode_png(&spec(2, 1, 8, 0, vec![vec![0, 255]]));

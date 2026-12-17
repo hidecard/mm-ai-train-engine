@@ -1,0 +1,142 @@
+# Changelog
+
+All notable changes to Mm AI Train Engine. Engine versions are the CLI /
+Rust library (`mm-ai-train`); the Flutter app has its own version number,
+noted where it changed.
+
+## v1.0.0
+
+Stability and documentation release. Engine 1.0.0, app 1.7.0.
+
+- Full documentation in English and Myanmar under `docs/` (getting
+  started, tabular, text GPT, image CNN, model formats, bots, Flutter
+  app, Rust API + FFI); README slimmed to overview + quickstart with
+  links into the guide.
+- This changelog, covering v0.1.0 → v1.0.0.
+- Flutter app: model library (saved models on device storage with
+  rename/delete/Use in Bot), theme settings (system/light/dark) and
+  About/version.
+- CLI: shell completions (`completions bash|zsh|fish`) and optional
+  config file for the training commands (`--config file` or
+  `MM_AI_TRAIN_CONFIG`; CLI flags override config).
+- Stability audit: malformed-input fuzzing of every parser (CSV, JSONL,
+  SQLite, PDF, PNG, JPEG, GGUF, ONNX, checkpoints, BPE) — allocation,
+  recursion, overflow and infinite-loop bugs fixed with regression
+  tests; corrupt files now fail with clear errors instead of panics,
+  hangs or huge allocations. Formats and flags from v0.9 carry over.
+
+## v0.9.0
+
+- App: text Q&A training on the Train page through the Rust FFI engine
+  (`mmte_train_text_json`, isolate-based, data ≤ 256 KB, epochs ≤ 200),
+  with GGUF save and Use-in-Bot; clear Myanmar + English fallback when
+  the native library is absent — no fake Dart GPT.
+- CLI `doctor` (version, features, 5 real self-checks with PASS/FAIL)
+  and `bench [--quick|--full]` (measured train/predict/generate/export
+  rates).
+- Training quality: LR schedules (`--schedule constant|cosine|
+  warmup-cosine|step`, `--warmup`, `--min-lr-ratio`, `--step-size`,
+  `--gamma`), gradient clipping (`--clip`), early stopping on a
+  validation split (`--patience`, `--min-delta`, `--val-split`) with
+  best-epoch weight restore, and MLP checkpoint `--resume` (weights +
+  AdamW + schedule + RNG restored from `.bin`/`.json` checkpoints).
+  `train-text` accepts schedule/clip flags too.
+- ONNX export for MLP models (`export --out model.onnx`,
+  `--softmax true` for probabilities): own protobuf writer, ir 7,
+  opset 13, `Gemm` + activation nodes. Normalization is not in the
+  graph; not yet validated with onnxruntime in CI.
+
+## v0.8.0
+
+- KV cache for GPT generation (sliding past the context re-prefills).
+- Q&A loss masking: `train-text --mask-prompt` (default true for Q&A
+  JSONL) trains loss on answer tokens only.
+- Progressive JPEG decoding (SOF2 spectral selection + successive
+  approximation) and EXIF orientation (JPEG APP1 / PNG eXIf, all 8
+  values) applied on load.
+- GGUF Q4_0 quantization (`--quantize q4_0`): smaller than Q8_0,
+  lossier.
+- App: text Q&A chat in the Bot page via FFI — pick a `.gguf` text
+  model and chat when the Rust library is bundled, clear fallback
+  otherwise.
+
+## v0.7.0
+
+- `serve`: web chat server (own HTTP/1.1, localhost by default) with a
+  self-contained Myanmar + English chat page, `GET /api/info`,
+  `POST /api/chat`, `POST /api/predict`.
+- `telegram`: Telegram bot via long-polling (token from `--token` or
+  `TELEGRAM_BOT_TOKEN`, HTTPS through system `curl`); `/start`/`/help`,
+  text models answer, MLP models predict from comma-separated values.
+- JPEG decoder (own, baseline DCT/Huffman, grayscale + YCbCr,
+  4:4:4/4:2:2/4:2:0/4:1:1 sampling, restart markers).
+- GGUF Q8_0 quantization (`--quantize q8_0`): real Q8_0 blocks,
+  ~3.8× smaller weights, read back transparently.
+- App: Save GGUF file from the Train page via the Rust FFI engine,
+  with JSON fallback.
+
+## v0.6.0
+
+- GGUF v3 model files: own writer/reader, save any model as `.gguf` or
+  convert with `export`; typed metadata, tokenizer merges,
+  standardization stats. Custom `mmte-mlp`/`mmte-gpt`/`mmte-cnn`
+  architectures — llama.cpp will not run them (container is real
+  GGUF v3; no compatibility claim).
+- Rust core FFI inside the Flutter app: Bot page predicts through the
+  Rust engine via `dart:ffi` when the native library is bundled
+  (Rust engine chip), automatic pure-Dart fallback otherwise.
+  `scripts/build-ffi.sh` builds the library for Android/desktop.
+
+## v0.5.0
+
+- PNG decoding (own std-only parser): grayscale/RGB/RGBA/palette/
+  gray+alpha, 1–16 bit, all scanline filters, Adam7 interlace, CRC
+  verified, alpha composited onto white. PNG joins PGM/PPM in image
+  datasets; formats may be mixed.
+- App: Save model JSON file to device storage from the Train page
+  (copy-to-clipboard export kept).
+
+## v0.4.0
+
+- SQLite direct reader (own std-only parser: b-tree pages, records,
+  overflow pages): `tables` lists tables/columns, `train --data
+  data.db --table samples --label label` trains straight from a `.db`
+  file. Main file only (no WAL), UTF-8 only, no WITHOUT ROWID.
+- PDF text extraction (own parser + DEFLATE decoder): `extract-pdf`,
+  and `train-text --data notes.pdf`. No OCR, no ToUnicode CMap/custom
+  font encodings, no decryption.
+- App: file picker — pick CSV/model JSON files from device storage.
+
+## v0.3.0
+
+- Image training: small CNN (conv3x3 → relu → maxpool ×2 + linear head)
+  on folder-per-class grayscale images (PGM/PPM), stratified held-out
+  validation accuracy. `train-image`, `predict-image`, and
+  `demo-image` (synthetic circle/square/triangle shapes, no dataset
+  needed). Conv2d/maxpool gradients gradient-checked.
+
+## v0.2.0
+
+- Text training: tiny GPT (decoder-only Transformer, causal multi-head
+  attention, pre-LN, GELU MLP) with a byte-level BPE tokenizer trained
+  on your data — any UTF-8, including Myanmar, no unknown tokens.
+- `train-text` (raw `.txt`, `{"text": ...}` or
+  `{"question": ..., "answer": ...}` JSONL), `chat`, `generate`
+  (temperature/top-k). Tokenizer stored inside the model file;
+  `inspect`/`export` work for text models.
+
+## v0.1.0
+
+- First release: from-scratch pure-Rust engine (std only, zero external
+  crates) — tensor core, reverse-mode autodiff, MLP, AdamW, dataloader,
+  deterministic RNG, gradient checks.
+- CLI `mm-ai-train`: `train` / `predict` / `inspect` / `export` /
+  `bot` / `demo` from CSV and numeric JSONL, with custom class names
+  (`--classes`), regression output names (`--output-name`), any save
+  path/format by extension (`.bin`/`.json`), prediction output formats
+  (`--format`, `--predict-out`).
+- Flutter app (Android / Windows / macOS / Linux) with Train and Bot
+  pages: on-device CSV training (pure Dart MLP + Adam), model JSON
+  export/import shared with the CLI both ways.
+- CI on Windows/macOS/Linux plus Flutter analyze/test and Android APK;
+  tagged releases publish CLI archives + APK + `SHA256SUMS`.

@@ -9,6 +9,7 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -16,6 +17,32 @@ import 'model.dart';
 import 'pick_file.dart';
 import 'rust_engine.dart';
 import 'trainer.dart';
+
+/// Saves raw bytes to a file the user chooses, suggesting [fileName]
+/// (GGUF export). Returns the saved path (or a platform URI string
+/// on Android), or null when the user cancels. Throws on a real
+/// failure so the caller can show the message. Injectable so widget
+/// tests can fake saving without a platform channel. (Uint8List
+/// comes from flutter/services.dart.)
+typedef BytesFileSaver = Future<String?> Function(
+    {required String fileName, required Uint8List bytes});
+
+/// Default [BytesFileSaver] backed by file_picker's save dialog,
+/// the byte twin of `saveTextFileWithFilePicker` in pick_file.dart:
+/// bytes are always passed because Android/iOS require them (the
+/// platform writes through the Storage Access Framework).
+Future<String?> saveBytesFileWithFilePicker({
+  required String fileName,
+  required Uint8List bytes,
+}) {
+  return FilePicker.platform.saveFile(
+    dialogTitle: 'Save model GGUF',
+    fileName: fileName,
+    type: FileType.custom,
+    allowedExtensions: const ['gguf'],
+    bytes: bytes,
+  );
+}
 
 void main() {
   // Never exit silently on a startup/build error: show it on screen so
@@ -46,12 +73,16 @@ class MmApp extends StatelessWidget {
     super.key,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
+    this.saveBytesFile = saveBytesFileWithFilePicker,
+    this.exportGguf = exportGgufWithRustEngine,
   });
 
   /// Injectable so widget tests can fake picking/saving (no platform
-  /// channel).
+  /// channel) and GGUF export (no native library).
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
+  final BytesFileSaver saveBytesFile;
+  final GgufExporter exportGguf;
 
   @override
   Widget build(BuildContext context) {
@@ -67,7 +98,12 @@ class MmApp extends StatelessWidget {
         useMaterial3: true,
       ),
       themeMode: ThemeMode.system,
-      home: HomePage(pickTextFile: pickTextFile, saveTextFile: saveTextFile),
+      home: HomePage(
+        pickTextFile: pickTextFile,
+        saveTextFile: saveTextFile,
+        saveBytesFile: saveBytesFile,
+        exportGguf: exportGguf,
+      ),
     );
   }
 }
@@ -77,10 +113,14 @@ class HomePage extends StatefulWidget {
     super.key,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
+    this.saveBytesFile = saveBytesFileWithFilePicker,
+    this.exportGguf = exportGgufWithRustEngine,
   });
 
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
+  final BytesFileSaver saveBytesFile;
+  final GgufExporter exportGguf;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -126,6 +166,8 @@ class _HomePageState extends State<HomePage> {
         onUseInBot: _useInBot,
         pickTextFile: widget.pickTextFile,
         saveTextFile: widget.saveTextFile,
+        saveBytesFile: widget.saveBytesFile,
+        exportGguf: widget.exportGguf,
       ),
       BotPage(
         model: _activeModel,
@@ -184,10 +226,18 @@ class TrainPage extends StatefulWidget {
     required this.onUseInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
+    this.saveBytesFile = saveBytesFileWithFilePicker,
+    this.exportGguf = exportGgufWithRustEngine,
   });
   final void Function(MmModel model, String name) onUseInBot;
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
+  final BytesFileSaver saveBytesFile;
+
+  /// GGUF bytes for a model JSON, or null when the Rust engine
+  /// build is unavailable (the button then explains and points at
+  /// JSON save instead of failing silently).
+  final GgufExporter exportGguf;
 
   @override
   State<TrainPage> createState() => _TrainPageState();
@@ -363,15 +413,19 @@ class _TrainPageState extends State<TrainPage> {
     );
   }
 
-  Future<void> _saveJson() async {
-    final model = _trainedModel;
-    if (model == null) return;
-    // Suggested file name from the model name, made file-safe.
+  /// Suggested file name base from the model name, made file-safe.
+  String _suggestedBaseName() {
     final base = _modelNameController.text
         .trim()
         .replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-')
         .replaceAll(RegExp(r'^-+|-+$'), '');
-    final fileName = '${base.isEmpty ? 'model' : base}.json';
+    return base.isEmpty ? 'model' : base;
+  }
+
+  Future<void> _saveJson() async {
+    final model = _trainedModel;
+    if (model == null) return;
+    final fileName = '${_suggestedBaseName()}.json';
     final String? savedPath;
     try {
       savedPath = await widget.saveTextFile(
@@ -388,6 +442,46 @@ class _TrainPageState extends State<TrainPage> {
     if (savedPath == null || !mounted) return; // cancelled: change nothing
     ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Saved model JSON to $savedPath')));
+  }
+
+  Future<void> _saveGguf() async {
+    final model = _trainedModel;
+    if (model == null) return;
+    Uint8List? bytes;
+    try {
+      bytes = widget.exportGguf(model.toJsonString());
+    } catch (_) {
+      bytes = null; // exporter failure = unavailable path below
+    }
+    if (!mounted) return;
+    if (bytes == null || bytes.isEmpty) {
+      // No Rust engine build in this install (or export failed):
+      // say so plainly and point at JSON save, which always works.
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        duration: Duration(seconds: 6),
+        content: Text(
+          'GGUF သိမ်းရန် Rust engine build လိုပါတယ်။ '
+          'GGUF save needs the Rust engine build — '
+          'JSON save still works (Save model JSON file).',
+        ),
+      ));
+      return;
+    }
+    final fileName = '${_suggestedBaseName()}.gguf';
+    final String? savedPath;
+    try {
+      savedPath =
+          await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved model GGUF to $savedPath')));
   }
 
   @override
@@ -578,6 +672,11 @@ class _TrainPageState extends State<TrainPage> {
                         onPressed: _saveJson,
                         icon: const Icon(Icons.save_alt),
                         label: const Text('Save model JSON file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
                       ),
                     ],
                   ),

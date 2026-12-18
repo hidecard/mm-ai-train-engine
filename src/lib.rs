@@ -9,14 +9,18 @@
 //!
 //! - [`tape`] — dense f32 tensors on an arena tape + backpropagation.
 //!   Ops: add/sub (with bias-row broadcasting), mul, matmul, transpose,
-//!   relu/tanh/sigmoid/gelu, sum/mean, scale, MSE, softmax cross-entropy,
-//!   embedding lookup, layer norm, row softmax, column slice/concat.
+//!   relu/tanh/sigmoid/gelu/silu, sum/mean, scale, MSE, softmax cross-entropy,
+//!   embedding lookup, layer norm, RMS norm, RoPE, row softmax,
+//!   column slice/concat.
 //! - [`nn`] — [`nn::Param`], [`nn::Linear`] (`y = x@W + b`), [`nn::Mlp`]
 //!   builder with He/Xavier init.
 //! - [`tokenizer`] — byte-level BPE tokenizer trained on your own text
 //!   (any UTF-8, incl. Myanmar; no unknown tokens).
 //! - [`gpt`] — tiny decoder-only Transformer (causal multi-head attention,
 //!   pre-LN, GELU MLP) for text / Q&A training and generation.
+//! - [`llama`] — tiny llama-shaped Transformer (RMSNorm, RoPE, SwiGLU,
+//!   GQA, no biases, tied-embedding option) trained natively in the
+//!   llama.cpp GGUF architecture, with GGUF-named weight tensors.
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
 //!   for grayscale image classification.
 //! - [`image`] — PNG/JPEG/PGM/PPM loading, folder-per-class datasets,
@@ -30,6 +34,9 @@
 //! - [`inflate`] — DEFLATE/zlib decoder (own implementation).
 //! - [`pdf`] — PDF text extraction (FlateDecode streams, Tj/TJ operators).
 //! - [`gguf`] — GGUF v3 container read/write (custom mmte-* architectures).
+//! - [`gguf_llama`] — llama-architecture GGUF export/import for a
+//!   natively llama-shaped model (metadata, tensor names, byte-BPE
+//!   tokenizer mapping).
 //! - [`jpeg`] — baseline JPEG decoder (Huffman/DCT, 4:2:0 etc).
 //! - [`serve`] — web chat server (own HTTP/1.1, localhost default).
 //! - [`telegram`] — Telegram bot via system curl transport.
@@ -81,10 +88,12 @@ pub mod error;
 pub mod ffi;
 pub mod formats;
 pub mod gguf;
+pub mod gguf_llama;
 pub mod gpt;
 pub mod image;
 pub mod inflate;
 pub mod jpeg;
+pub mod llama;
 pub mod nn;
 pub mod onnx;
 pub mod optim;

@@ -37,10 +37,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::checkpoint::{AnyModelFile, ImageModelFile, ModelFile, TextModelFile};
+use crate::checkpoint::{AnyModelFile, ImageModelFile, LlamaModelFile, ModelFile, TextModelFile};
 use crate::error::Result;
 use crate::formats::{self, Json};
 use crate::gpt::Gpt;
+use crate::llama::Llama;
 use crate::nn::Mlp;
 use crate::rng::Rng;
 use crate::tokenizer::Tokenizer;
@@ -215,13 +216,41 @@ pub(crate) enum ModelRuntime {
         mlp: Mlp,
     },
     Text {
-        file: TextModelFile,
-        gpt: Gpt,
+        engine: TextEngine,
         tokenizer: Tokenizer,
     },
     Image {
         file: ImageModelFile,
     },
+}
+
+/// The two text architectures behind [`ModelRuntime::Text`]: the
+/// default mmte tiny GPT and the llama-architecture model. Both
+/// generate with the same signature, so chat/telegram/FFI share one
+/// path and only `info_json` names the architecture.
+pub(crate) enum TextEngine {
+    Gpt { file: TextModelFile, gpt: Gpt },
+    Llama { file: LlamaModelFile, llama: Llama },
+}
+
+impl TextEngine {
+    fn generate(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        match self {
+            TextEngine::Gpt { gpt, .. } => {
+                gpt.generate(prompt, max_tokens, temperature, top_k, rng)
+            }
+            TextEngine::Llama { llama, .. } => {
+                llama.generate(prompt, max_tokens, temperature, top_k, rng)
+            }
+        }
+    }
 }
 
 /// One MLP prediction, already in display units.
@@ -252,8 +281,15 @@ impl ModelRuntime {
                 let tokenizer = file.tokenizer()?;
                 let gpt = file.to_gpt()?;
                 ModelRuntime::Text {
-                    file,
-                    gpt,
+                    engine: TextEngine::Gpt { file, gpt },
+                    tokenizer,
+                }
+            }
+            AnyModelFile::Llama(file) => {
+                let tokenizer = file.tokenizer()?;
+                let llama = file.to_llama()?;
+                ModelRuntime::Text {
+                    engine: TextEngine::Llama { file, llama },
                     tokenizer,
                 }
             }
@@ -326,20 +362,41 @@ impl ModelRuntime {
                     file.final_accuracy.map_or("null".into(), json_f64),
                 )
             }
-            ModelRuntime::Text { file, .. } => format!(
-                "{{\"kind\":\"text\",\"name\":\"tiny GPT text model\",\
-                 \"task\":\"text-generation\",\"vocab_size\":{},\"context\":{},\
-                 \"d_model\":{},\"n_layer\":{},\"n_head\":{},\"params\":{},\
-                 \"final_loss\":{},\"train_tokens\":{}}}",
-                file.config.vocab_size,
-                file.config.context,
-                file.config.d_model,
-                file.config.n_layer,
-                file.config.n_head,
-                file.param_count(),
-                json_f64(file.final_loss),
-                file.train_tokens,
-            ),
+            ModelRuntime::Text { engine, .. } => match engine {
+                TextEngine::Gpt { file, .. } => format!(
+                    "{{\"kind\":\"text\",\"name\":\"tiny GPT text model\",\
+                     \"architecture\":\"mmte-gpt\",\
+                     \"task\":\"text-generation\",\"vocab_size\":{},\"context\":{},\
+                     \"d_model\":{},\"n_layer\":{},\"n_head\":{},\"params\":{},\
+                     \"final_loss\":{},\"train_tokens\":{}}}",
+                    file.config.vocab_size,
+                    file.config.context,
+                    file.config.d_model,
+                    file.config.n_layer,
+                    file.config.n_head,
+                    file.param_count(),
+                    json_f64(file.final_loss),
+                    file.train_tokens,
+                ),
+                TextEngine::Llama { file, .. } => format!(
+                    "{{\"kind\":\"text\",\"name\":\"tiny llama text model\",\
+                     \"architecture\":\"llama\",\
+                     \"task\":\"text-generation\",\"vocab_size\":{},\"context\":{},\
+                     \"d_model\":{},\"n_layer\":{},\"n_head\":{},\"n_kv_head\":{},\
+                     \"ffn_dim\":{},\"params\":{},\
+                     \"final_loss\":{},\"train_tokens\":{}}}",
+                    file.config.vocab_size,
+                    file.config.context,
+                    file.config.d_model,
+                    file.config.n_layer,
+                    file.config.n_head,
+                    file.config.n_kv_head,
+                    file.config.ffn_dim,
+                    file.param_count(),
+                    file.final_loss.map_or("null".into(), json_f64),
+                    file.train_tokens.map_or("null".into(), |n| n.to_string()),
+                ),
+            },
             ModelRuntime::Image { file } => format!(
                 "{{\"kind\":\"image\",\"name\":\"CNN image model\",\
                  \"task\":\"image-classification\",\"classes\":{},\
@@ -368,8 +425,8 @@ impl ModelRuntime {
         top_k: usize,
         seed: u64,
     ) -> std::result::Result<String, ReplyError> {
-        let (gpt, tokenizer) = match self {
-            ModelRuntime::Text { gpt, tokenizer, .. } => (gpt, tokenizer),
+        let (engine, tokenizer) = match self {
+            ModelRuntime::Text { engine, tokenizer } => (engine, tokenizer),
             ModelRuntime::Mlp { .. } => {
                 return Err((
                     400,
@@ -392,7 +449,7 @@ impl ModelRuntime {
             return Err((400, "\"message\" must be a non-empty string".into()));
         }
         let prompt_tokens = tokenizer.encode(&formats::qa_prompt(question));
-        let generated = gpt
+        let generated = engine
             .generate(
                 &prompt_tokens,
                 max_tokens,
@@ -421,7 +478,7 @@ impl ModelRuntime {
             ModelRuntime::Text { .. } => {
                 return Err((
                     400,
-                    "this is a text (tiny GPT) model; use POST /api/chat with \
+                    "this is a text (mmte-gpt/llama) model; use POST /api/chat with \
                      {\"message\":\"...\"} instead of predict"
                         .into(),
                 ))

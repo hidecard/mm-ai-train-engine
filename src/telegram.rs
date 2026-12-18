@@ -10,8 +10,8 @@
 //! Behaviour, by model kind (same inference paths as the CLI
 //! `chat`/`bot` commands and the web server in [`crate::serve`]):
 //! - `/start`, `/help` — welcome + how to use this bot.
-//! - text (tiny GPT) model — any message is a question, answered with
-//!   the Q&A prompt the model was trained on.
+//! - text (tiny GPT / tiny llama) model — any message is a question,
+//!   answered with the Q&A prompt the model was trained on.
 //! - MLP model — comma/space separated feature values in feature order
 //!   get a prediction reply; anything else gets guidance naming the
 //!   expected features.

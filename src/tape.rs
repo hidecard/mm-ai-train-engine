@@ -17,6 +17,8 @@
 //! (matrices and row vectors), which covers MLP-style models and, with
 //! embedding / layer-norm / row-softmax / slice+concat head ops, the
 //! tiny GPT in [`crate::gpt`] (a sequence is a `[tokens, d_model]` matrix).
+//! The llama-shaped model in [`crate::llama`] adds RMS norm, SiLU and
+//! RoPE (rotary position embedding) ops on the same core.
 //! Image models use 4D NCHW tensors with conv2d / max-pool / reshape ops
 //! (see [`crate::cnn`]). Every op returns [`Result`] — shape errors are
 //! values, not panics.
@@ -64,6 +66,25 @@ enum Op {
     SoftmaxRows(TensorId),
     /// GELU (tanh approximation).
     Gelu(TensorId),
+    /// SiLU / swish: `x * sigmoid(x)` (the SwiGLU gate activation).
+    Silu(TensorId),
+    /// Per-row RMS normalization with gain `weight [dim]` and no bias
+    /// and no mean subtraction (the llama norm).
+    RmsNorm {
+        x: TensorId,
+        weight: TensorId,
+        eps: f32,
+    },
+    /// Rotary position embedding (RoPE), adjacent-pair ("NORM")
+    /// convention: within each `head_dim` chunk of a row, dimension
+    /// pair `(2i, 2i + 1)` is rotated by `position * theta^(-2i/head_dim)`,
+    /// where row `r` is at position `start_position + r`.
+    Rope {
+        x: TensorId,
+        head_dim: usize,
+        theta: f32,
+        start_position: usize,
+    },
     /// Column slice `[rows, start..end]` of a 2D tensor.
     SliceCols {
         x: TensorId,
@@ -349,6 +370,12 @@ impl Tape {
         self.unary(a, gelu_forward, Op::Gelu)
     }
 
+    /// SiLU (swish) activation: `x * sigmoid(x)`. The gate activation
+    /// of SwiGLU (`silu(gate) * up`) in [`crate::llama`].
+    pub fn silu(&mut self, a: TensorId) -> Result<TensorId> {
+        self.unary(a, silu_forward, Op::Silu)
+    }
+
     /// Embedding lookup: `table` is `[vocab, dim]`, `indices` are token ids,
     /// result is `[indices.len(), dim]`. Backward scatter-adds each output
     /// row's gradient into the table row it came from (repeated indices
@@ -435,6 +462,95 @@ impl Tape {
                 weight,
                 bias,
                 eps,
+            },
+        ))
+    }
+
+    /// RMS normalization over the last dimension of a 2D tensor
+    /// `x [rows, dim]`, with per-feature gain `weight [dim]` and **no
+    /// bias and no mean subtraction** (the llama norm):
+    /// `y = x / sqrt(mean(x^2) + eps) * weight`.
+    pub fn rms_norm(&mut self, x: TensorId, weight: TensorId, eps: f32) -> Result<TensorId> {
+        let x_node = self.node(x)?;
+        if x_node.shape.len() != 2 {
+            return shape_err(format!(
+                "rms_norm needs x [rows, dim], got {:?}",
+                x_node.shape
+            ));
+        }
+        if !eps.is_finite() || eps < 0.0 {
+            return shape_err(format!("rms_norm eps must be finite and >= 0, got {eps}"));
+        }
+        let (rows, dim) = (x_node.shape[0], x_node.shape[1]);
+        let w_node = self.node(weight)?;
+        if w_node.shape != [dim] {
+            return shape_err(format!(
+                "rms_norm weight must be [{dim}], got {:?}",
+                w_node.shape
+            ));
+        }
+        let x_data = x_node.data.clone();
+        let w_data = w_node.data.clone();
+        let mut data = vec![0.0f32; rows * dim];
+        for i in 0..rows {
+            let row = &x_data[i * dim..(i + 1) * dim];
+            let inv_rms = row_inv_rms(row, eps);
+            for j in 0..dim {
+                data[i * dim + j] = row[j] * inv_rms * w_data[j];
+            }
+        }
+        Ok(self.push(data, vec![rows, dim], Op::RmsNorm { x, weight, eps }))
+    }
+
+    /// Rotary position embedding (RoPE) on a 2D tensor
+    /// `x [rows, heads * head_dim]`: each row is `heads` chunks of
+    /// `head_dim` (inferred from the column count), and within a chunk
+    /// the adjacent dimension pair `(2i, 2i + 1)` is rotated by the
+    /// angle `position * theta^(-2i / head_dim)`, where row `r` sits
+    /// at position `start_position + r`. This is the ggml "NORM"
+    /// adjacent-pair convention llama.cpp's `llama` graph uses (not
+    /// the Hugging Face rotate-half pairing), so weights trained with
+    /// it need no Q/K permutation at GGUF export.
+    ///
+    /// RoPE is a per-position orthogonal rotation: it preserves each
+    /// pair's norm, position 0 is the identity, and the dot product
+    /// `rope(q, m) . rope(k, n)` depends only on `m - n`.
+    pub fn rope(
+        &mut self,
+        x: TensorId,
+        head_dim: usize,
+        theta: f32,
+        start_position: usize,
+    ) -> Result<TensorId> {
+        let node = self.node(x)?;
+        if node.shape.len() != 2 {
+            return shape_err(format!(
+                "rope needs x [rows, heads * head_dim], got {:?}",
+                node.shape
+            ));
+        }
+        let (rows, cols) = (node.shape[0], node.shape[1]);
+        if head_dim < 2 || head_dim % 2 != 0 || cols % head_dim != 0 {
+            return shape_err(format!(
+                "rope head_dim must be even, >= 2 and divide {cols} columns, got {head_dim}"
+            ));
+        }
+        if !theta.is_finite() || theta <= 0.0 {
+            return shape_err(format!("rope theta must be finite and > 0, got {theta}"));
+        }
+        let mut data = node.data.clone();
+        for r in 0..rows {
+            let row = &mut data[r * cols..(r + 1) * cols];
+            rope_row_inplace(row, head_dim, theta, start_position + r);
+        }
+        Ok(self.push(
+            data,
+            vec![rows, cols],
+            Op::Rope {
+                x,
+                head_dim,
+                theta,
+                start_position,
             },
         ))
     }
@@ -1004,6 +1120,71 @@ impl Tape {
                         self.nodes[a].grad[i] += upstream[i] * gelu_derivative(a_data[i]);
                     }
                 }
+                Op::Silu(a) => {
+                    let a_data = self.nodes[a].data.clone();
+                    for i in 0..upstream.len() {
+                        self.nodes[a].grad[i] += upstream[i] * silu_derivative(a_data[i]);
+                    }
+                }
+                Op::RmsNorm { x, weight, eps } => {
+                    let shape = self.nodes[x].shape.clone();
+                    let (rows, dim) = (shape[0], shape[1]);
+                    let x_data = self.nodes[x].data.clone();
+                    let w_data = self.nodes[weight].data.clone();
+                    let d = dim as f32;
+                    for i in 0..rows {
+                        let row = &x_data[i * dim..(i + 1) * dim];
+                        let inv_rms = row_inv_rms(row, eps);
+                        // x_hat = x * inv_rms; y = x_hat * w
+                        let mut dx_hat = vec![0.0f32; dim];
+                        let mut sum_dx_hat_x_hat = 0.0f32;
+                        for j in 0..dim {
+                            let x_hat = row[j] * inv_rms;
+                            let dy = upstream[i * dim + j];
+                            self.nodes[weight].grad[j] += dy * x_hat;
+                            dx_hat[j] = dy * w_data[j];
+                            sum_dx_hat_x_hat += dx_hat[j] * x_hat;
+                        }
+                        // dx = inv_rms * (dx_hat - x_hat * mean(dx_hat * x_hat))
+                        // (no mean-subtraction term, unlike layer norm).
+                        for j in 0..dim {
+                            let x_hat = row[j] * inv_rms;
+                            self.nodes[x].grad[i * dim + j] +=
+                                inv_rms * (dx_hat[j] - x_hat * sum_dx_hat_x_hat / d);
+                        }
+                    }
+                }
+                Op::Rope {
+                    x,
+                    head_dim,
+                    theta,
+                    start_position,
+                } => {
+                    // The rotation is orthogonal, so its transpose (the
+                    // gradient map) is the inverse rotation: rotating
+                    // the upstream gradient by the negated angle.
+                    let shape = self.nodes[x].shape.clone();
+                    let (rows, cols) = (shape[0], shape[1]);
+                    for r in 0..rows {
+                        let mut grad_row = vec![0.0f32; cols];
+                        let position = start_position + r;
+                        for chunk in 0..cols / head_dim {
+                            let base = chunk * head_dim;
+                            for i in 0..head_dim / 2 {
+                                let (cos, sin) = rope_cos_sin(theta, head_dim, i, position);
+                                let (g0, g1) = (
+                                    upstream[r * cols + base + 2 * i],
+                                    upstream[r * cols + base + 2 * i + 1],
+                                );
+                                grad_row[base + 2 * i] = g0 * cos + g1 * sin;
+                                grad_row[base + 2 * i + 1] = -g0 * sin + g1 * cos;
+                            }
+                        }
+                        for j in 0..cols {
+                            self.nodes[x].grad[r * cols + j] += grad_row[j];
+                        }
+                    }
+                }
                 Op::SliceCols { x, start, end } => {
                     let cols = self.nodes[x].shape[1];
                     let width = end - start;
@@ -1179,6 +1360,66 @@ fn row_mean_inv_std(row: &[f32], eps: f32) -> (f32, f32) {
     let mean = row.iter().sum::<f32>() / d;
     let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d;
     (mean, 1.0 / (var + eps).sqrt())
+}
+
+/// `1 / sqrt(mean(x^2) + eps)` for one row (RMS norm, no mean).
+fn row_inv_rms(row: &[f32], eps: f32) -> f32 {
+    let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+    1.0 / (mean_sq + eps).sqrt()
+}
+
+/// Numerically stable logistic sigmoid.
+fn sigmoid_forward(x: f32) -> f32 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn silu_forward(x: f32) -> f32 {
+    x * sigmoid_forward(x)
+}
+
+/// `d/dx [x * sigmoid(x)] = sigmoid(x) * (1 + x * (1 - sigmoid(x)))`.
+fn silu_derivative(x: f32) -> f32 {
+    let s = sigmoid_forward(x);
+    s * (1.0 + x * (1.0 - s))
+}
+
+/// `(cos, sin)` of the RoPE angle for dimension pair `pair` (dims
+/// `2*pair`, `2*pair + 1`) of a head at `position`:
+/// `angle = position * theta^(-2*pair / head_dim)`. Computed in f64
+/// and rounded once to f32, so the tape op and the manual KV-cache
+/// decoder in [`crate::llama`] rotate by identical values.
+pub(crate) fn rope_cos_sin(
+    theta: f32,
+    head_dim: usize,
+    pair: usize,
+    position: usize,
+) -> (f32, f32) {
+    let freq = (theta as f64).powf(-2.0 * pair as f64 / head_dim as f64);
+    let angle = position as f64 * freq;
+    (angle.cos() as f32, angle.sin() as f32)
+}
+
+/// Rotate every adjacent pair of every `head_dim` chunk of `row` in
+/// place by its RoPE angle at `position` (forward direction).
+/// Shared by [`Tape::rope`] and the llama KV-cache decoder.
+pub(crate) fn rope_row_inplace(row: &mut [f32], head_dim: usize, theta: f32, position: usize) {
+    debug_assert!(head_dim >= 2 && head_dim % 2 == 0 && row.len() % head_dim == 0);
+    if position == 0 {
+        return; // angle 0 everywhere: identity
+    }
+    for chunk in row.chunks_exact_mut(head_dim) {
+        for i in 0..head_dim / 2 {
+            let (cos, sin) = rope_cos_sin(theta, head_dim, i, position);
+            let (a, b) = (chunk[2 * i], chunk[2 * i + 1]);
+            chunk[2 * i] = a * cos - b * sin;
+            chunk[2 * i + 1] = a * sin + b * cos;
+        }
+    }
 }
 
 const GELU_C: f32 = 0.797_884_6; // sqrt(2/pi)

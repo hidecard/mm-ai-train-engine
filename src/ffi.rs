@@ -27,17 +27,22 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::checkpoint::{parse_model_json, AnyModelFile, ImageModelFile, TextModelFile};
+use crate::checkpoint::{
+    llama_model_from_gguf, parse_model_json, AnyModelFile, ImageModelFile, LlamaModelFile,
+    TextModelFile,
+};
 use crate::cnn::{Cnn, CnnConfig};
 use crate::formats::{
     object_field, parse_json_document, qa_prompt, text_records_from_jsonl_str, Json, TextDocument,
 };
+use crate::gguf::Quantization;
 use crate::gguf::{
     architecture, image_from_gguf, mlp_from_gguf, parse_gguf_bytes, text_from_gguf,
     write_gguf_bytes, MetaValue,
 };
 use crate::gpt::{Gpt, GptConfig, MaskedSequence};
 use crate::image::{parse_image, ImageDataset};
+use crate::llama::{Llama, LlamaConfig};
 use crate::rng::Rng;
 use crate::serve::{ModelRuntime, CHAT_MAX_TOKENS, CHAT_TEMPERATURE, CHAT_TOP_K};
 use crate::tokenizer::{Tokenizer, BASE_VOCAB, EOS_ID};
@@ -295,9 +300,11 @@ unsafe fn borrow_model_bytes<'a>(
 /// Parse GGUF bytes into a validated model of whichever kind the
 /// `general.architecture` metadata names — the bytes twin of
 /// `checkpoint::load_any_model`, which works from a path. Returns
-/// the model plus its architecture string. Foreign GGUF files
-/// (llama.cpp etc.) are a clear error: this engine's architectures
-/// are custom (`mmte-mlp` / `mmte-gpt` / `mmte-cnn`).
+/// the model plus its architecture string. Foreign GGUF files are
+/// a clear error: the custom architectures (`mmte-mlp` / `mmte-gpt`
+/// / `mmte-cnn`) plus tiny `llama`-architecture models trained by
+/// this engine (capped in `llama_model_from_gguf`; a real Llama
+/// download is refused with a pointer at llama.cpp).
 fn any_model_from_gguf_bytes(bytes: &[u8]) -> Result<(AnyModelFile, String), String> {
     let file = parse_gguf_bytes(bytes).map_err(|e| e.to_string())?;
     let arch = architecture(&file).map(|a| a.to_owned());
@@ -305,10 +312,13 @@ fn any_model_from_gguf_bytes(bytes: &[u8]) -> Result<(AnyModelFile, String), Str
         Some("mmte-mlp") => AnyModelFile::Mlp(mlp_from_gguf(&file).map_err(|e| e.to_string())?),
         Some("mmte-gpt") => AnyModelFile::Text(text_from_gguf(&file).map_err(|e| e.to_string())?),
         Some("mmte-cnn") => AnyModelFile::Image(image_from_gguf(&file).map_err(|e| e.to_string())?),
+        Some("llama") => {
+            AnyModelFile::Llama(llama_model_from_gguf(&file).map_err(|e| e.to_string())?)
+        }
         Some(other) => {
             return Err(format!(
                 "gguf: architecture {other:?} is not an Mm AI Train Engine model \
-                 (expected mmte-mlp/mmte-gpt/mmte-cnn); other GGUF runners' models \
+                 (expected mmte-mlp/mmte-gpt/mmte-cnn/llama); other GGUF runners' models \
                  cannot be loaded by this engine"
             ))
         }
@@ -329,10 +339,17 @@ fn model_info_inner(bytes: &[u8]) -> Result<String, String> {
     // this file can chat: architecture + is_text.
     let info = runtime.info_json();
     let body = info.strip_suffix('}').unwrap_or(&info);
-    Ok(format!(
-        "{body},\"architecture\":{},\"is_text\":{is_text}}}",
-        json_escape(&arch)
-    ))
+    // Text info already carries "architecture" (mmte-gpt / llama,
+    // from serve::info_json — one source of truth); only append it
+    // for the kinds whose info body lacks it (mlp / image).
+    if info.contains("\"architecture\"") {
+        Ok(format!("{body},\"is_text\":{is_text}}}"))
+    } else {
+        Ok(format!(
+            "{body},\"architecture\":{},\"is_text\":{is_text}}}",
+            json_escape(&arch)
+        ))
+    }
 }
 
 /// Describe a GGUF model held in memory, so the app can validate a
@@ -389,7 +406,7 @@ fn chat_inner(bytes: &[u8], question: &str) -> Result<String, String> {
     let runtime = ModelRuntime::new(model).map_err(|e| e.to_string())?;
     if runtime.kind() != "text" {
         return Err(format!(
-            "this GGUF is a {} model, not a text (mmte-gpt) model; \
+            "this GGUF is a {} model, not a text (mmte-gpt/llama) model; \
              pick a text model GGUF for chat",
             runtime.kind()
         ));
@@ -411,13 +428,13 @@ fn chat_inner(bytes: &[u8], question: &str) -> Result<String, String> {
     Ok(format!("{{\"answer\": {}}}", json_escape(&answer)))
 }
 
-/// Answer one question with a text (tiny GPT) GGUF model held in
+/// Answer one question with a text (tiny GPT or tiny llama) GGUF model held in
 /// memory — the app Bot page's text Q&A.
 ///
 /// - `model_bytes` / `model_len`: the whole `.gguf` file's bytes
-///   (`general.architecture = "mmte-gpt"`, as `mm-ai-train
-///   train-text` / `export --out model.gguf` writes), borrowed for
-///   the call duration.
+///   (`general.architecture = "mmte-gpt"` or `"llama"`, as
+///   `mm-ai-train train-text` writes), borrowed for the call
+///   duration.
 /// - `question`: NUL-terminated UTF-8 question, borrowed likewise.
 ///
 /// Returns a caller-owned JSON string (free with
@@ -653,6 +670,35 @@ fn train_text_inner(input_json: &str) -> Result<String, String> {
         }
         Some(_) => return Err("train request: \"format\" must be a string".into()),
     };
+    // Architecture: "mmte" (default, tiny GPT) or "llama" (tiny
+    // llama-architecture model saved as a llama GGUF). Absent/null
+    // is mmte, so older app builds keep working; the reply echoes
+    // the arch actually trained so the app can refuse a mismatch.
+    let arch = match object_field(entries, "arch") {
+        None | Some(Json::Null) => "mmte",
+        Some(Json::Str(s)) if s == "mmte" || s == "llama" => {
+            if s == "llama" {
+                "llama"
+            } else {
+                "mmte"
+            }
+        }
+        Some(Json::Str(s)) => {
+            return Err(format!(
+                "train request: \"arch\" must be \"mmte\" or \"llama\", got {s:?}"
+            ))
+        }
+        Some(_) => return Err("train request: \"arch\" must be a string".into()),
+    };
+    if arch == "mmte" {
+        for field in ["ffn_dim", "kv_heads", "rope_theta", "rms_eps"] {
+            if !matches!(object_field(entries, field), None | Some(Json::Null)) {
+                return Err(format!(
+                    "train request: {field:?} only applies with \"arch\": \"llama\""
+                ));
+            }
+        }
+    }
     let epochs = train_int_field(entries, "epochs", 60, 1, MAX_TRAIN_EPOCHS)?;
     let d_model = train_int_field(entries, "d_model", 64, 16, MAX_TRAIN_D_MODEL)?;
     let n_layer = train_int_field(entries, "n_layer", 2, 1, MAX_TRAIN_LAYERS)?;
@@ -673,6 +719,39 @@ fn train_text_inner(input_json: &str) -> Result<String, String> {
         None | Some(Json::Null) => 42u64,
         Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
         Some(_) => return Err("train request: \"seed\" must be a non-negative integer".into()),
+    };
+
+    // Llama-only hyper-parameters (the app does not send them in
+    // v1; defaults mirror the CLI: ffn_dim 8*d/3 rounded up to 8,
+    // kv_heads = n_head, rope_theta 10000, rms_eps 1e-5). Clamped
+    // like the shared fields; kv_heads is reduced until it divides
+    // n_head, and n_head until head_dim is even (RoPE pairs).
+    let mut n_head = n_head;
+    if arch == "llama" {
+        while n_head > 1 && (d_model / n_head) % 2 != 0 {
+            n_head -= 1;
+        }
+    }
+    let ffn_dim = train_int_field(
+        entries,
+        "ffn_dim",
+        LlamaConfig::default_ffn_dim(d_model),
+        8,
+        512,
+    )?;
+    let mut kv_heads = train_int_field(entries, "kv_heads", n_head, 1, n_head)?;
+    while n_head % kv_heads != 0 {
+        kv_heads -= 1;
+    }
+    let rope_theta = match object_field(entries, "rope_theta") {
+        None | Some(Json::Null) => 10_000.0f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(1.0, 1_000_000.0) as f32,
+        Some(_) => return Err("train request: \"rope_theta\" must be a number".into()),
+    };
+    let rms_eps = match object_field(entries, "rms_eps") {
+        None | Some(Json::Null) => 1e-5f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(1e-8, 0.1) as f32,
+        Some(_) => return Err("train request: \"rms_eps\" must be a number".into()),
     };
 
     // Documents, keeping the Q&A boundary so the prompt can be
@@ -725,6 +804,8 @@ fn train_text_inner(input_json: &str) -> Result<String, String> {
     if train_tokens < 2 {
         return Err("not enough text to train on".into());
     }
+    // SwiGLU cost is approximated by the same d_model^2 term; the
+    // llama FFN (3 matrices at 8d/3) costs about the GPT MLP's.
     let work = epochs as f64
         * train_tokens as f64
         * (d_model as f64 / 64.0).powi(2)
@@ -738,64 +819,109 @@ fn train_text_inner(input_json: &str) -> Result<String, String> {
         ));
     }
 
-    let config = GptConfig {
-        vocab_size: tokenizer.vocab_size(),
-        context,
-        d_model,
-        n_layer,
-        n_head,
-    };
-    let mut model = Gpt::new(config, &mut Rng::new(seed)).map_err(|e| e.to_string())?;
+    let vocab_size = tokenizer.vocab_size();
     let mut loss_first = f64::NAN;
-    let loss_last = model
-        .train_on_masked_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
-            if epoch == 1 {
-                loss_first = loss;
-            }
-        })
-        .map_err(|e| e.to_string())?;
+    let (loss_last, gguf) = if arch == "llama" {
+        let config = LlamaConfig {
+            vocab_size,
+            context,
+            d_model,
+            n_layer,
+            n_head,
+            n_kv_head: kv_heads,
+            ffn_dim,
+            rope_theta,
+            rms_eps,
+            tied_embeddings: false,
+        };
+        let mut model = Llama::new(config, &mut Rng::new(seed)).map_err(|e| e.to_string())?;
+        let loss_last = model
+            .train_on_masked_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
+                if epoch == 1 {
+                    loss_first = loss;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let model_file = LlamaModelFile {
+            config,
+            merges: tokenizer.merges().to_vec(),
+            final_loss: Some(loss_last),
+            train_tokens: Some(train_tokens),
+            params: model.params().to_vec(),
+        };
+        let gguf = model_file
+            .gguf_bytes(Quantization::F32)
+            .map_err(|e| e.to_string())?;
+        (loss_last, gguf)
+    } else {
+        let config = GptConfig {
+            vocab_size,
+            context,
+            d_model,
+            n_layer,
+            n_head,
+        };
+        let mut model = Gpt::new(config, &mut Rng::new(seed)).map_err(|e| e.to_string())?;
+        let loss_last = model
+            .train_on_masked_sequences(&sequences, epochs, lr, seed, |epoch, loss| {
+                if epoch == 1 {
+                    loss_first = loss;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let model_file = TextModelFile {
+            config,
+            merges: tokenizer.merges().to_vec(),
+            final_loss: loss_last,
+            train_tokens,
+            params: model.params().to_vec(),
+        };
+        (loss_last, text_gguf_bytes(&model_file)?)
+    };
     if !loss_first.is_finite() || !loss_last.is_finite() {
         return Err(format!(
             "training produced a non-finite loss ({loss_first} -> {loss_last}); \
              try a smaller learning rate"
         ));
     }
-    let model_file = TextModelFile {
-        config,
-        merges: tokenizer.merges().to_vec(),
-        final_loss: loss_last,
-        train_tokens,
-        params: model.params().to_vec(),
-    };
-    let gguf = text_gguf_bytes(&model_file)?;
-    // Round-trip before returning: bytes that do not load back as a
-    // text model must fail here, not when the app tries to chat.
-    let parsed = parse_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
-    text_from_gguf(&parsed).map_err(|e| e.to_string())?;
+    // Round-trip before returning: bytes that do not load back as
+    // the requested architecture must fail here, not when the app
+    // tries to chat.
+    let (_model, parsed_arch) = any_model_from_gguf_bytes(&gguf)?;
+    let expected_arch = if arch == "llama" { "llama" } else { "mmte-gpt" };
+    if parsed_arch != expected_arch {
+        return Err(format!(
+            "trained GGUF architecture is {parsed_arch:?}, expected {expected_arch:?}"
+        ));
+    }
     Ok(format!(
-        "{{\"ok\":true,\"loss_first\":{loss_first:?},\"loss_last\":{loss_last:?},\
+        "{{\"ok\":true,\"arch\":{},\"loss_first\":{loss_first:?},\"loss_last\":{loss_last:?},\
          \"epochs\":{epochs},\"pairs\":{pairs},\"documents\":{documents},\
-         \"train_tokens\":{train_tokens},\"vocab_size\":{},\
+         \"train_tokens\":{train_tokens},\"vocab_size\":{vocab_size},\
          \"gguf_base64\":\"{}\"}}",
-        config.vocab_size,
+        json_escape(arch),
         base64_encode(&gguf)
     ))
 }
 
-/// Train a tiny GPT on Q&A / plain text, on-device — the app Train
-/// page's Text Q&A mode. This is the FFI twin of the CLI
-/// `mm-ai-train train-text` (same tokenizer, same Q&A prompt
-/// masking, same GGUF output); it runs synchronously on the
-/// calling thread, so the app calls it from a background isolate.
+/// Train a tiny GPT (or tiny llama) on Q&A / plain text,
+/// on-device — the app Train page's Text Q&A mode. This is the FFI
+/// twin of the CLI `mm-ai-train train-text` (same tokenizer, same
+/// Q&A prompt masking, same GGUF output); it runs synchronously on
+/// the calling thread, so the app calls it from a background
+/// isolate.
 ///
 /// - `input_json`: `{"data": "...", "format": "qa"|"text",
-///   "epochs": N, "lr": f, "d_model": N, "n_layer": N, "n_head": N,
-///   "context": N, "merges": N, "seed": N}`. Only `data` is
-///   required. `format` absent is inferred (`{` first = `"qa"`,
-///   else `"text"`). `"qa"` data is JSONL, one
-///   `{"question": "...", "answer": "..."}` (or `{"text": "..."}`)
-///   per line; `"text"` data is one plain-text document. Unknown
-///   fields are ignored.
+///   "arch": "mmte"|"llama", "epochs": N, "lr": f, "d_model": N,
+///   "n_layer": N, "n_head": N, "context": N, "merges": N,
+///   "seed": N}` plus llama-only `"ffn_dim"`, `"kv_heads"`,
+///   `"rope_theta"`, `"rms_eps"`. Only `data` is required.
+///   `format` absent is inferred (`{` first = `"qa"`, else
+///   `"text"`); `arch` absent is `"mmte"`. `"qa"` data is JSONL,
+///   one `{"question": "...", "answer": "..."}` (or
+///   `{"text": "..."}`) per line; `"text"` data is one plain-text
+///   document. Unknown fields are ignored; llama-only fields with
+///   `"arch": "mmte"` are an error, never silently ignored.
 ///
 /// Defaults (small, phone-sized): epochs 60, lr 0.005, d_model 64,
 /// n_layer 2, n_head 4, context 64, merges 256, seed 42.
@@ -809,12 +935,15 @@ fn train_text_inner(input_json: &str) -> Result<String, String> {
 /// CLI.
 ///
 /// Returns a caller-owned JSON string (free with
-/// [`mmte_free_string`]): success `{"ok": true, "loss_first": f,
-/// "loss_last": f, "epochs": N, "pairs": N, "documents": N,
-/// "train_tokens": N, "vocab_size": N, "gguf_base64": "..."}`
-/// where the base64 decodes to a text GGUF (`mmte-gpt`, the file
+/// [`mmte_free_string`]): success `{"ok": true, "arch":
+/// "mmte"|"llama", "loss_first": f, "loss_last": f, "epochs": N,
+/// "pairs": N, "documents": N, "train_tokens": N, "vocab_size": N,
+/// "gguf_base64": "..."}` where the base64 decodes to a text GGUF
+/// (`mmte-gpt`, or `llama` for `"arch": "llama"` — the files
 /// `train-text --out model.gguf` writes) that
-/// [`mmte_chat_json`] / [`mmte_model_info_json`] accept directly;
+/// [`mmte_chat_json`] / [`mmte_model_info_json`] accept directly.
+/// The reply echoes the architecture actually trained, so an app
+/// talking to an older native build can detect a mismatch;
 /// failure `{"ok": false, "error": "..."}` (also in
 /// [`mmte_last_error`]). `pairs` counts Q&A records (0 for plain
 /// text); `epochs` echoes the clamped value actually run. Never
@@ -1470,9 +1599,9 @@ fn predict_image_inner(bytes: &[u8], image_base64: &str) -> Result<String, Strin
     let (model, arch) = any_model_from_gguf_bytes(bytes)?;
     let file = match model {
         AnyModelFile::Image(file) => file,
-        AnyModelFile::Text(_) => {
-            return Err("this GGUF is a text (mmte-gpt) model, not an image \
-                 (mmte-cnn) model; pick an image model GGUF for \
+        AnyModelFile::Text(_) | AnyModelFile::Llama(_) => {
+            return Err("this GGUF is a text (mmte-gpt/llama) model, not an \
+                 image (mmte-cnn) model; pick an image model GGUF for \
                  image prediction"
                 .into())
         }

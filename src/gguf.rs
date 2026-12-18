@@ -5,10 +5,13 @@
 //! data. This module writes/reads that container so Mm AI Train Engine
 //! models can be saved as `.gguf` files like other local models.
 //!
-//! Honest limit: our architectures are custom (`mmte-mlp`, `mmte-gpt`,
-//! `mmte-cnn` in `general.architecture`), so llama.cpp and other GGUF
-//! runners will NOT run these files yet — only this engine reads them
-//! back. The container is real GGUF v3; the architecture is ours.
+//! Honest limit: the architectures written by this module are custom
+//! (`mmte-mlp`, `mmte-gpt`, `mmte-cnn` in `general.architecture`), so
+//! llama.cpp and other GGUF runners will NOT run these files — only
+//! this engine reads them back. The container is real GGUF v3; the
+//! architecture is ours. A natively llama-shaped model is exported
+//! with `general.architecture = "llama"` by [`crate::gguf_llama`]
+//! instead; that module documents its tokenizer mapping and limits.
 //!
 //! Why the text model cannot simply be relabelled
 //! `general.architecture = "llama"`: our GPT uses learned position
@@ -523,11 +526,25 @@ pub fn write_gguf_bytes_quantized(
     tensors: &[Param],
     quant: Quantization,
 ) -> Result<Vec<u8>> {
+    write_gguf_bytes_quantized_where(metadata, tensors, quant, |_| true)
+}
+
+/// Like [`write_gguf_bytes_quantized`], but only tensors for which
+/// `select` returns true are eligible for quantization (the rest stay
+/// F32 even if their element count is a multiple of 32). The
+/// llama-architecture writer uses this to keep 1-D norm weights F32,
+/// matching ggml/llama.cpp quantization practice.
+pub(crate) fn write_gguf_bytes_quantized_where(
+    metadata: &[(String, MetaValue)],
+    tensors: &[Param],
+    quant: Quantization,
+    select: impl Fn(&Param) -> bool,
+) -> Result<Vec<u8>> {
     // Encode each tensor first: (ggml type id, stored bytes).
     let mut encoded: Vec<(u32, Vec<u8>)> = Vec::with_capacity(tensors.len());
     let mut any_quantized = false;
     for tensor in tensors {
-        if quant != Quantization::F32 && quantizable(tensor.data.len()) {
+        if quant != Quantization::F32 && select(tensor) && quantizable(tensor.data.len()) {
             any_quantized = true;
             encoded.push(match quant {
                 Quantization::Q8_0 => (TYPE_Q8_0, quantize_q8_0(&tensor.data)),
@@ -1220,6 +1237,9 @@ pub struct LlamaCompatReport {
     pub exact_copies: Vec<String>,
     /// Every architectural blocker found, in computation order.
     pub blockers: Vec<LlamaBlocker>,
+    /// Caveats that do not block conversion (e.g. tokenizer
+    /// pre-tokenizer differences, unverified-against-llama.cpp notes).
+    pub notes: Vec<String>,
 }
 
 impl LlamaCompatReport {
@@ -1247,6 +1267,12 @@ impl LlamaCompatReport {
                     "  - {}: ours {}; llama {}; {}\n",
                     blocker.component, blocker.ours, blocker.llama, blocker.why
                 ));
+            }
+        }
+        if !self.notes.is_empty() {
+            out.push_str("notes:\n");
+            for note in &self.notes {
+                out.push_str(&format!("  - {note}\n"));
             }
         }
         out.push_str("see docs/en/09-llama-gguf.md for the mapping and roadmap");
@@ -1367,6 +1393,7 @@ pub fn llama_compat_report(model: &TextModelFile) -> LlamaCompatReport {
         convertible: false,
         exact_copies,
         blockers,
+        notes: Vec::new(),
     }
 }
 

@@ -1982,6 +1982,230 @@ pub fn load_text_model_any(path: impl AsRef<Path>) -> Result<TextModelFile> {
     load_text_model(path)
 }
 
+// ------------------------------------------------------ llama model file
+//
+// A llama-architecture text model has no private binary/JSON twin:
+// the checkpoint *is* the `general.architecture = "llama"` GGUF file
+// (see `crate::gguf_llama`). This struct is the in-memory form of
+// that file: config + byte-BPE merges + params, plus the optional
+// `mmte.final_loss` / `mmte.train_tokens` training metadata (absent
+// when another tool wrote or requantized the file).
+
+use crate::gguf::Quantization;
+use crate::gguf_llama::{
+    llama_from_gguf, llama_gguf_bytes, save_llama_gguf, LlamaExportOptions, LlamaGgufConfig,
+};
+use crate::llama::{Llama, LlamaConfig};
+
+/// Tiny-model caps for loading `llama`-architecture GGUFs (decision
+/// D4 of the llama mode): this engine only runs llama models shaped
+/// like the ones it trains. A real Llama download (SentencePiece /
+/// llama-bpe tokenizer, vocab >= 32000) is refused with a pointer at
+/// llama.cpp instead of an OOM or a silent tokenizer misread.
+pub const LLAMA_MAX_VOCAB: usize = 8192;
+pub const LLAMA_MAX_CONTEXT: usize = 4096;
+pub const LLAMA_MAX_D_MODEL: usize = 1024;
+pub const LLAMA_MAX_LAYERS: usize = 32;
+
+/// A trained tiny llama-architecture model plus its tokenizer and
+/// optional training metadata. Saved/loaded only as GGUF.
+#[derive(Debug, Clone)]
+pub struct LlamaModelFile {
+    pub config: LlamaConfig,
+    /// Byte-BPE merges in rank order (the whole tokenizer).
+    pub merges: Vec<(usize, usize)>,
+    pub final_loss: Option<f64>,
+    /// Number of training tokens, when the file recorded it.
+    pub train_tokens: Option<usize>,
+    pub params: Vec<Param>,
+}
+
+impl LlamaModelFile {
+    pub fn param_count(&self) -> usize {
+        self.params.iter().map(|p| p.numel()).sum()
+    }
+
+    pub fn tokenizer(&self) -> Result<Tokenizer> {
+        let tok = Tokenizer::from_merges(self.merges.clone())?;
+        if tok.vocab_size() != self.config.vocab_size {
+            return Err(Error::Checkpoint(format!(
+                "tokenizer vocab {} does not match model vocab {}",
+                tok.vocab_size(),
+                self.config.vocab_size
+            )));
+        }
+        Ok(tok)
+    }
+
+    pub fn to_llama(&self) -> Result<Llama> {
+        Llama::from_params(self.config, self.params.clone())
+    }
+
+    /// The GGUF-layer view of this model's config.
+    pub fn gguf_config(&self) -> LlamaGgufConfig {
+        LlamaGgufConfig {
+            vocab_size: self.config.vocab_size,
+            d_model: self.config.d_model,
+            n_layer: self.config.n_layer,
+            n_head: self.config.n_head,
+            n_kv_head: self.config.n_kv_head,
+            context_length: self.config.context,
+            ffn_dim: self.config.ffn_dim,
+            rope_theta: self.config.rope_theta,
+            rms_eps: self.config.rms_eps,
+        }
+    }
+
+    fn export_options(&self, quantization: Quantization) -> LlamaExportOptions {
+        LlamaExportOptions {
+            quantization,
+            final_loss: self.final_loss,
+            train_tokens: self.train_tokens,
+            ..Default::default()
+        }
+    }
+
+    /// Serialize as llama-architecture GGUF bytes (the FFI transport).
+    pub fn gguf_bytes(&self, quantization: Quantization) -> Result<Vec<u8>> {
+        llama_gguf_bytes(
+            &self.gguf_config(),
+            &self.params,
+            &self.tokenizer()?,
+            &self.export_options(quantization),
+        )
+    }
+
+    /// Save as a llama-architecture GGUF file. There is deliberately
+    /// no `.bin`/`.json` form; callers check the extension first so
+    /// the error can name the fix.
+    pub fn save_gguf(&self, path: impl AsRef<Path>, quantization: Quantization) -> Result<()> {
+        save_llama_gguf(
+            path,
+            &self.gguf_config(),
+            &self.params,
+            &self.tokenizer()?,
+            &self.export_options(quantization),
+        )
+    }
+}
+
+fn foreign_llama(detail: String) -> Error {
+    Error::Checkpoint(format!(
+        "gguf: {detail}; only tiny llama models trained by this engine          load here (byte-BPE tokenizer, vocab <= {LLAMA_MAX_VOCAB},          context <= {LLAMA_MAX_CONTEXT}, d_model <= {LLAMA_MAX_D_MODEL},          layers <= {LLAMA_MAX_LAYERS}) — use llama.cpp for other GGUFs"
+    ))
+}
+
+/// Parse a `llama`-architecture GGUF into a [`LlamaModelFile`],
+/// enforcing the tiny-model caps ([`LLAMA_MAX_VOCAB`] etc.) and the
+/// byte-BPE tokenizer layout. This is the single load seam used by
+/// [`load_any_model`] and the FFI bytes path, so foreign llama files
+/// are refused identically everywhere.
+pub fn llama_model_from_gguf(file: &crate::gguf::GgufFile) -> Result<LlamaModelFile> {
+    // Cheap metadata checks first, so a foreign file is refused with
+    // the llama.cpp pointer even if its tensors would also fail the
+    // detailed validation below.
+    let meta_u32 = |key: &str| {
+        file.metadata
+            .get(key)
+            .and_then(|v| v.as_u32())
+            .map(|v| v as usize)
+    };
+    match file
+        .metadata
+        .get("tokenizer.ggml.model")
+        .and_then(|v| v.as_str())
+    {
+        Some("gpt2") => {}
+        Some(other) => {
+            return Err(foreign_llama(format!(
+                "tokenizer.ggml.model is {other:?}, not \"gpt2\" byte-level BPE"
+            )))
+        }
+        None => {
+            return Err(foreign_llama(
+                "missing tokenizer.ggml.model metadata".into(),
+            ))
+        }
+    }
+    if !file.metadata.contains_key("tokenizer.ggml.merges") {
+        return Err(foreign_llama(
+            "missing tokenizer.ggml.merges metadata".into(),
+        ));
+    }
+    for (key, cap) in [
+        ("llama.embedding_length", LLAMA_MAX_D_MODEL),
+        ("llama.block_count", LLAMA_MAX_LAYERS),
+        ("llama.context_length", LLAMA_MAX_CONTEXT),
+        ("llama.vocab_size", LLAMA_MAX_VOCAB),
+    ] {
+        if let Some(value) = meta_u32(key) {
+            if value > cap {
+                return Err(foreign_llama(format!(
+                    "{key} is {value}, over the {cap} cap"
+                )));
+            }
+        }
+    }
+    if let Some(tokens) = file
+        .metadata
+        .get("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_str_array())
+    {
+        if tokens.len() > LLAMA_MAX_VOCAB {
+            return Err(foreign_llama(format!(
+                "tokenizer vocab is {}, over the {LLAMA_MAX_VOCAB} cap",
+                tokens.len()
+            )));
+        }
+    }
+
+    let parsed = llama_from_gguf(file)?;
+    let cfg = parsed.config;
+    // Post-parse caps (vocab comes from the embedding table, so this
+    // also covers files without llama.vocab_size / token metadata
+    // agreeing with it — llama_from_gguf cross-checks those).
+    for (name, value, cap) in [
+        ("vocab_size", cfg.vocab_size, LLAMA_MAX_VOCAB),
+        ("context_length", cfg.context_length, LLAMA_MAX_CONTEXT),
+        ("d_model", cfg.d_model, LLAMA_MAX_D_MODEL),
+        ("n_layer", cfg.n_layer, LLAMA_MAX_LAYERS),
+    ] {
+        if value > cap {
+            return Err(foreign_llama(format!(
+                "{name} is {value}, over the {cap} cap"
+            )));
+        }
+    }
+    // Exactly our byte-BPE layout, or a clear error: silently
+    // reinterpreting a foreign vocab would tokenize differently
+    // from what the weights were trained with.
+    let tokenizer = parsed
+        .tokenizer
+        .to_tokenizer()
+        .map_err(|e| foreign_llama(e.to_string()))?;
+    let model = LlamaModelFile {
+        config: LlamaConfig {
+            vocab_size: cfg.vocab_size,
+            context: cfg.context_length,
+            d_model: cfg.d_model,
+            n_layer: cfg.n_layer,
+            n_head: cfg.n_head,
+            n_kv_head: cfg.n_kv_head,
+            ffn_dim: cfg.ffn_dim,
+            rope_theta: cfg.rope_theta,
+            rms_eps: cfg.rms_eps,
+            tied_embeddings: parsed.tied_output,
+        },
+        merges: tokenizer.merges().to_vec(),
+        final_loss: parsed.final_loss,
+        train_tokens: parsed.train_tokens,
+        params: parsed.tensors,
+    };
+    model.tokenizer()?;
+    model.to_llama()?;
+    Ok(model)
+}
+
 /// Either kind of model file this engine saves.
 #[derive(Debug, Clone)]
 pub enum AnyModelFile {
@@ -1991,6 +2215,8 @@ pub enum AnyModelFile {
     Text(TextModelFile),
     /// Small CNN image-classification model.
     Image(ImageModelFile),
+    /// Tiny llama-architecture text model (GGUF-native).
+    Llama(LlamaModelFile),
 }
 
 /// Load a model file of either kind, sniffing magic bytes / JSON format.
@@ -2003,8 +2229,9 @@ pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
             Some("mmte-mlp") => Ok(AnyModelFile::Mlp(crate::gguf::mlp_from_gguf(&file)?)),
             Some("mmte-gpt") => Ok(AnyModelFile::Text(crate::gguf::text_from_gguf(&file)?)),
             Some("mmte-cnn") => Ok(AnyModelFile::Image(crate::gguf::image_from_gguf(&file)?)),
+            Some("llama") => Ok(AnyModelFile::Llama(llama_model_from_gguf(&file)?)),
             Some(other) => Err(Error::Checkpoint(format!(
-                "gguf: architecture {other:?} is not an Mm AI Train Engine model                  (expected mmte-mlp/mmte-gpt/mmte-cnn); other GGUF runners' models                  cannot be loaded by this engine"
+                "gguf: architecture {other:?} is not an Mm AI Train Engine model                  (expected mmte-mlp/mmte-gpt/mmte-cnn/llama); other GGUF runners' models                  cannot be loaded by this engine"
             ))),
             None => Err(Error::Checkpoint(
                 "gguf: missing general.architecture metadata".into(),

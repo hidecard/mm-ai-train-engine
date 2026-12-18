@@ -198,10 +198,14 @@ USAGE:
 OPTIONS:
     --model <path>   Model file from train / train-text / train-image [required]
                      (.bin, .json and .gguf are all accepted)
+    --llama-compat <bool>  Text models only: also print why this model
+                     cannot be converted to a llama.cpp `llama` GGUF
+                     (measured blockers; see docs/en/09-llama-gguf.md)
 
 EXAMPLE:
     mm-ai-train inspect --model model.bin
     mm-ai-train inspect --model qa-model.gguf
+    mm-ai-train inspect --model qa-model.gguf --llama-compat true
 ";
 
 const DEMO_HELP: &str = "\
@@ -233,7 +237,9 @@ OPTIONS:
     --softmax <bool>    ONNX only: true appends Softmax so the graph outputs
                         classification probabilities [default: false]
     --format <kind>     Force the output format: onnx (instead of picking
-                        it from the --out extension)
+                        it from the --out extension), or gguf-llama to check
+                        llama.cpp conversion (currently always refused with
+                        the measured blockers — see docs/en/09-llama-gguf.md)
 
 The exported file is self-contained: weights + architecture + feature
 names + normalization + output spec (classes / output names). predict,
@@ -255,7 +261,9 @@ GPT/CNN models cannot export to ONNX yet.
 
 GGUF note: .gguf is the real GGUF v3 container, but the architecture
 is custom (mmte-mlp/mmte-gpt/mmte-cnn), so llama.cpp/other GGUF
-runners will not run it yet — this engine reads/writes it.
+runners will not run it yet — this engine reads/writes it. Why a
+llama-architecture conversion is not possible for current GPT models:
+docs/en/09-llama-gguf.md (inspect --llama-compat true).
 ";
 
 const BOT_HELP: &str = "mm-ai-train bot — interactive prediction bot from a trained model
@@ -2019,7 +2027,16 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
 // ----------------------------------------------------------------- inspect
 
 fn cmd_inspect(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["model"]).map_err(to_engine_error)?;
+    let options = parse_options(args, &["model", "llama-compat"]).map_err(to_engine_error)?;
+    let llama_compat = match options.get("llama-compat").map(|v| v.as_str()) {
+        None | Some("false") | Some("no") | Some("0") => false,
+        Some("true") | Some("yes") | Some("1") => true,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "--llama-compat takes true or false, got {other:?}"
+            )))
+        }
+    };
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let model = match load_any_model(model_path)? {
         AnyModelFile::Mlp(model) => model,
@@ -2041,6 +2058,12 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             println!("parameters: {}", model.param_count());
             println!("trained on: {} tokens", model.train_tokens);
             println!("final train loss: {:.6}", model.final_loss);
+            if llama_compat {
+                println!(
+                    "{}",
+                    mm_ai_train_engine::gguf::llama_compat_report(&model).summary()
+                );
+            }
             return Ok(());
         }
         AnyModelFile::Image(model) => {
@@ -2135,9 +2158,22 @@ fn cmd_export(args: &[String]) -> Result<()> {
     let want_onnx = out_path.to_lowercase().ends_with(".onnx")
         || matches!(options.get("format").map(|v| v.as_str()), Some("onnx"));
     if let Some(fmt) = options.get("format") {
+        if fmt == "gguf-llama" {
+            // Honest guard: a llama-labelled file for the current GPT
+            // would load in llama.cpp and compute garbage, so refuse
+            // before writing anything and explain the blockers.
+            return match load_any_model(model_path)? {
+                AnyModelFile::Text(model) => {
+                    mm_ai_train_engine::gguf::check_llama_exportable(&model)
+                }
+                _ => Err(to_engine_error(
+                    "--format gguf-llama applies to text (GPT) models only".into(),
+                )),
+            };
+        }
         if fmt != "onnx" {
             return Err(to_engine_error(format!(
-                "unknown --format {fmt:?} for export (use onnx, or pick the format by --out extension)"
+                "unknown --format {fmt:?} for export (use onnx, gguf-llama, or pick the format by --out extension)"
             )));
         }
     }

@@ -35,6 +35,24 @@ jobs:
           "$BIN" export --model smoke-model.bin --out smoke-model.gguf
           "$BIN" inspect --model smoke-model.gguf
           "$BIN" predict --model smoke-model.gguf --input "-2,-2" --format json
+          "$BIN" export --model smoke-model.bin --out smoke-model-q8.gguf --quantize q8_0
+          "$BIN" predict --model smoke-model-q8.gguf --input "-2,-2" --format json
+          "$BIN" export --model smoke-model.bin --out smoke-model-q4.gguf --quantize q4_0
+          "$BIN" predict --model smoke-model-q4.gguf --input "-2,-2" --format json
+          "$BIN" doctor
+          "$BIN" bench --quick
+          "$BIN" train --data examples/sample.csv --label label --epochs 20 --schedule warmup-cosine --warmup 10 --clip 1.0 --patience 5 --out smoke-sched.bin
+          "$BIN" train --data examples/sample.csv --label label --epochs 5 --resume smoke-sched.bin --out smoke-sched2.bin
+          "$BIN" export --model smoke-sched2.bin --out smoke-model.onnx --softmax true
+          "$BIN" train-text --data examples/qa.jsonl --epochs 5 --schedule cosine --out smoke-qa.gguf
+          "$BIN" --version
+          "$BIN" completions bash > /dev/null
+          "$BIN" completions zsh > /dev/null
+          "$BIN" completions fish > /dev/null
+          printf "epochs = 2\n" > smoke.conf
+          "$BIN" train --data examples/sample.csv --label label --config smoke.conf --out smoke-cfg.bin
+          "$BIN" serve --help
+          "$BIN" telegram --help
 
   flutter:
     name: Flutter app (analyze + test)
@@ -80,10 +98,10 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
           echo "NDK: $ANDROID_NDK_HOME"
-          bash scripts/build-ffi.sh android
+          ./scripts/build-ffi.sh android
       - name: Verify FFI libraries (exist, no libc++_shared)
         working-directory: .
-        run: bash scripts/build-ffi.sh verify
+        run: ./scripts/build-ffi.sh verify
       - run: flutter pub get
       - run: flutter build apk --debug
       - name: Verify APK contains Rust FFI libraries
@@ -102,3 +120,57 @@ jobs:
         with:
           name: mm-ai-train-android-apk
           path: app/build/app/outputs/flutter-apk/app-debug.apk
+
+  desktop:
+    name: Desktop app (${{ matrix.platform }}, Rust engine bundled)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            lib: mm_ai_train_engine.dll
+            bundle: app/build/windows/x64/runner/Release/mm_ai_train_engine.dll
+          - os: macos-latest
+            platform: macos
+            lib: libmm_ai_train_engine.dylib
+            bundle: app/build/macos/Build/Products/Release/*.app/Contents/Frameworks/libmm_ai_train_engine.dylib
+          - os: ubuntu-latest
+            platform: linux
+            lib: libmm_ai_train_engine.so
+            bundle: app/build/linux/x64/release/bundle/lib/libmm_ai_train_engine.so
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux desktop build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - name: Build Rust engine library
+        working-directory: .
+        run: cargo build --release --lib
+      - name: Stage Rust engine library for bundling
+        working-directory: .
+        shell: bash
+        run: |
+          mkdir -p "app/native/${{ matrix.platform }}"
+          cp "target/release/${{ matrix.lib }}" "app/native/${{ matrix.platform }}/"
+          ls -la "app/native/${{ matrix.platform }}/"
+      - run: flutter pub get
+      - name: Build desktop app
+        run: flutter build ${{ matrix.platform }} --release
+      - name: Verify Rust engine is bundled
+        working-directory: .
+        shell: bash
+        run: |
+          ls -la ${{ matrix.bundle }}
+          echo "Rust engine bundled for ${{ matrix.platform }}"

@@ -81,10 +81,10 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
           echo "NDK: $ANDROID_NDK_HOME"
-          bash scripts/build-ffi.sh android
+          ./scripts/build-ffi.sh android
       - name: Verify FFI libraries (exist, no libc++_shared)
         working-directory: .
-        run: bash scripts/build-ffi.sh verify
+        run: ./scripts/build-ffi.sh verify
       - run: flutter pub get
       - run: flutter build apk --release
       - name: Verify APK contains Rust FFI libraries
@@ -106,9 +106,93 @@ jobs:
           name: mm-ai-train-android
           path: mm-ai-train-android.apk
 
+
+  desktop-app:
+    name: Build app (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            lib: mm_ai_train_engine.dll
+            bundle: app/build/windows/x64/runner/Release/mm_ai_train_engine.dll
+            artifact: mm-ai-train-app-windows-x64
+            archive: mm-ai-train-app-windows-x64.zip
+          - os: macos-latest
+            platform: macos
+            lib: libmm_ai_train_engine.dylib
+            bundle: app/build/macos/Build/Products/Release/*.app/Contents/Frameworks/libmm_ai_train_engine.dylib
+            artifact: mm-ai-train-app-macos-arm64
+            archive: mm-ai-train-app-macos-arm64.zip
+          - os: ubuntu-latest
+            platform: linux
+            lib: libmm_ai_train_engine.so
+            bundle: app/build/linux/x64/release/bundle/lib/libmm_ai_train_engine.so
+            artifact: mm-ai-train-app-linux-x64
+            archive: mm-ai-train-app-linux-x64.tar.gz
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux desktop build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - name: Build Rust engine library
+        working-directory: .
+        run: cargo build --release --lib
+      - name: Stage Rust engine library for bundling
+        working-directory: .
+        shell: bash
+        run: |
+          mkdir -p "app/native/${{ matrix.platform }}"
+          cp "target/release/${{ matrix.lib }}" "app/native/${{ matrix.platform }}/"
+          ls -la "app/native/${{ matrix.platform }}/"
+      - run: flutter pub get
+      - name: Build desktop app
+        run: flutter build ${{ matrix.platform }} --release
+      - name: Verify Rust engine is bundled
+        working-directory: .
+        shell: bash
+        run: |
+          ls -la ${{ matrix.bundle }}
+          echo "Rust engine bundled for ${{ matrix.platform }}"
+      - name: Package desktop app
+        working-directory: .
+        shell: bash
+        run: |
+          case "${{ matrix.platform }}" in
+            windows)
+              cd app/build/windows/x64/runner/Release
+              python -m zipfile -c "$GITHUB_WORKSPACE/${{ matrix.archive }}" .
+              ;;
+            macos)
+              APP=$(ls -d app/build/macos/Build/Products/Release/*.app | head -1)
+              echo "App bundle: $APP"
+              ditto -c -k --keepParent "$APP" "${{ matrix.archive }}"
+              ;;
+            linux)
+              tar -czf "${{ matrix.archive }}" -C app/build/linux/x64/release/bundle .
+              ;;
+          esac
+          ls -la "${{ matrix.archive }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.archive }}
+
   release:
     name: Publish release
-    needs: [build, android]
+    needs: [build, android, desktop-app]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

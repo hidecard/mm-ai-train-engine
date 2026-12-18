@@ -106,3 +106,33 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# === Rust engine (optional) ===
+# Bundle the Rust cdylib (mm_ai_train_engine.dll) next to the
+# executable when it has been staged at app/native/windows/ (CI
+# does this after `cargo build --release --lib`; locally copy
+# target/release/mm_ai_train_engine.dll there, or point the
+# MMTE_NATIVE_LIB environment variable at the library). Windows
+# searches the executable's directory for a bare DLL name, which is
+# how app/lib/rust_engine.dart loads it. When the library is absent
+# the build still succeeds and the app uses its pure-Dart engine
+# fallback.
+set(MMTE_NATIVE_LIB "$ENV{MMTE_NATIVE_LIB}")
+if(NOT MMTE_NATIVE_LIB)
+  set(MMTE_NATIVE_LIB
+    "${CMAKE_CURRENT_SOURCE_DIR}/../native/windows/mm_ai_train_engine.dll")
+endif()
+# Re-run configure when the staged library appears/disappears, so
+# staging it after a first build does not need a manual cache wipe.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${MMTE_NATIVE_LIB}")
+if(EXISTS "${MMTE_NATIVE_LIB}")
+  message(STATUS "Bundling Rust engine: ${MMTE_NATIVE_LIB}")
+  install(FILES "${MMTE_NATIVE_LIB}"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+else()
+  message(STATUS
+    "Rust engine not staged at ${MMTE_NATIVE_LIB}; "
+    "building without it (pure-Dart fallback)")
+endif()

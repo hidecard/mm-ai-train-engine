@@ -209,6 +209,7 @@
 				33CC10EB2044A3C60003C045 /* Resources */,
 				33CC110E2044A8840003C045 /* Bundle Framework */,
 				3399D490228B24CF009A79C7 /* ShellScript */,
+				AA11BB22CC33DD44EE55FF66 /* Embed Rust Engine */,
 			);
 			buildRules = (
 			);
@@ -328,6 +329,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "\"$FLUTTER_ROOT\"/packages/flutter_tools/bin/macos_assemble.sh && touch Flutter/ephemeral/tripwire";
+		};
+		AA11BB22CC33DD44EE55FF66 /* Embed Rust Engine */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed Rust Engine";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# Bundle the Rust cdylib into Contents/Frameworks when staged at\n# app/native/macos/ (CI does this after `cargo build --release --lib`;\n# locally copy target/release/libmm_ai_train_engine.dylib there, or\n# point MMTE_NATIVE_LIB at it). Absent = no-op: the app still builds\n# and uses its pure-Dart engine fallback (app/lib/rust_engine.dart).\nSRC=\"${MMTE_NATIVE_LIB:-$PROJECT_DIR/../native/macos/libmm_ai_train_engine.dylib}\"\nif [ -f \"$SRC\" ]; then\n  DEST_DIR=\"$BUILT_PRODUCTS_DIR/$FRAMEWORKS_FOLDER_PATH\"\n  mkdir -p \"$DEST_DIR\"\n  cp -f \"$SRC\" \"$DEST_DIR/libmm_ai_train_engine.dylib\"\n  echo \"Bundling Rust engine: $SRC\"\n  # Sign the nested library with the app identity before Xcode seals\n  # the bundle; ad-hoc (\"-\") when no identity is configured. A real\n  # Developer ID also gets hardened runtime + timestamp so the app\n  # can be notarized.\n  if [ \"${CODE_SIGNING_ALLOWED:-YES}\" != \"NO\" ]; then\n    IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\"\n    if [ \"$IDENTITY\" = \"-\" ]; then\n      codesign --force --sign - --timestamp=none \"$DEST_DIR/libmm_ai_train_engine.dylib\"\n    else\n      codesign --force --sign \"$IDENTITY\" --options runtime --timestamp \"$DEST_DIR/libmm_ai_train_engine.dylib\"\n    fi\n  fi\nelse\n  echo \"Rust engine not staged at $SRC; building without it (pure-Dart fallback)\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

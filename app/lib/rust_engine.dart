@@ -21,21 +21,27 @@
 ///   char* mmte_model_info_json(const unsigned char* model_bytes,
 ///                              size_t model_len); // caller frees
 ///   char* mmte_train_text_json(const char* input_json); // caller frees
+///   char* mmte_train_image_json(const char* input_json); // caller frees
+///   char* mmte_predict_image_json(const unsigned char* model_bytes,
+///                                 size_t model_len,
+///                                 const char* image_base64); // caller frees
 ///
-/// The GGUF export pair, the chat pair and the text-training entry
-/// point are looked up optionally: an older native library without
-/// them still predicts, GGUF export reports unavailable (null) so
-/// the UI can point at JSON save, and text Q&A / text training
-/// report unavailable so the UI can explain instead of failing
-/// silently. Text chat and text training have no pure-Dart
-/// fallback — the tiny GPT only runs in Rust — so the Bot page
-/// keeps its MLP flow and the Train page keeps its CSV flow, each
-/// showing a clear message when the Rust build is absent.
+/// The GGUF export pair, the chat pair, the text-training entry
+/// point and the image train/predict pair are looked up
+/// optionally: an older native library without them still
+/// predicts, GGUF export reports unavailable (null) so the UI
+/// can point at JSON save, and text Q&A / text training / image
+/// training / image prediction report unavailable so the UI can
+/// explain instead of failing silently. Text chat, text
+/// training and the image CNN have no pure-Dart fallback — they
+/// only run in Rust — so the Bot page keeps its MLP flow and
+/// the Train page keeps its CSV flow, each showing a clear
+/// message when the Rust build is absent.
 library;
 
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io' show Platform;
+import 'dart:io' show File, Platform;
 import 'dart:isolate';
 import 'dart:typed_data';
 
@@ -67,6 +73,19 @@ typedef _ModelInfoNative =
 typedef _ModelInfoDart =
     Pointer<Utf8> Function(Pointer<Uint8> modelBytes, int modelLen);
 typedef _TrainTextNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _TrainImageNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _PredictImageNative =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      Size modelLen,
+      Pointer<Utf8> imageBase64,
+    );
+typedef _PredictImageDart =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      int modelLen,
+      Pointer<Utf8> imageBase64,
+    );
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -141,6 +160,8 @@ class RustModelInfo {
     required this.name,
     required this.architecture,
     required this.isText,
+    this.classes = const [],
+    this.inputSize,
   });
 
   /// "text" | "mlp" | "image".
@@ -154,6 +175,18 @@ class RustModelInfo {
 
   /// True only for text (tiny GPT) models that can chat.
   final bool isText;
+
+  /// Class names for classification models (image CNN / MLP),
+  /// in output order; empty when the reply carries none.
+  final List<String> classes;
+
+  /// Square grayscale input size for image (CNN) models, else
+  /// null.
+  final int? inputSize;
+
+  /// True only for image (tiny CNN) models that can predict
+  /// images.
+  bool get isImage => kind == 'image';
 }
 
 /// Parse the JSON reply from `mmte_model_info_json`. Returns null on
@@ -179,11 +212,20 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
       isText is! bool) {
     return null;
   }
+  final classesRaw = decoded['classes'];
+  final inputSizeRaw = decoded['input_size'];
   return RustModelInfo(
     kind: kind,
     name: name,
     architecture: architecture,
     isText: isText,
+    classes: classesRaw is List
+        ? [
+            for (final c in classesRaw)
+              if (c is String) c,
+          ]
+        : const [],
+    inputSize: inputSizeRaw is num ? inputSizeRaw.toInt() : null,
   );
 }
 
@@ -422,6 +464,373 @@ abstract interface class TextTrainEngine {
   RustTextTrainResult trainText(String inputJson);
 }
 
+/// One labelled class of training images for
+/// `mmte_train_image_json`: a user-chosen [name] and the raw
+/// file bytes of its images (PNG/JPEG/PGM/PPM — the Rust side
+/// sniffs the format from the bytes).
+class ImageClassData {
+  const ImageClassData({required this.name, required this.images});
+
+  final String name;
+  final List<Uint8List> images;
+}
+
+/// One epoch of an image training run, from the reply history.
+class RustImageEpoch {
+  const RustImageEpoch({
+    required this.epoch,
+    required this.loss,
+    required this.accuracy,
+  });
+
+  final int epoch;
+  final double loss;
+
+  /// Train accuracy of that epoch (0..1).
+  final double accuracy;
+}
+
+/// Result of one on-device image training run
+/// (`mmte_train_image_json`): on success the loss went
+/// [lossFirst] -> [lossLast] and train accuracy
+/// [accuracyFirst] -> [accuracyLast] over [epochs] epochs on
+/// [images] images in [classes] ([classCounts] per class), and
+/// [ggufBytes] is the trained image GGUF, ready for Save GGUF /
+/// Use in Bot. [validationAccuracy] is held-out accuracy, or
+/// null when no class had the 5+ images a validation split
+/// needs. On failure [error] says why (bad images, over the
+/// on-device limits, or no Rust engine build in this install).
+class RustImageTrainResult {
+  const RustImageTrainResult({
+    required this.lossFirst,
+    required this.lossLast,
+    required this.accuracyFirst,
+    required this.accuracyLast,
+    required this.validationAccuracy,
+    required this.epochs,
+    required this.images,
+    required this.classes,
+    required this.classCounts,
+    required this.inputSize,
+    required this.history,
+    required this.ggufBytes,
+  }) : error = null;
+
+  const RustImageTrainResult.failure(String message)
+    : lossFirst = 0,
+      lossLast = 0,
+      accuracyFirst = 0,
+      accuracyLast = 0,
+      validationAccuracy = null,
+      epochs = 0,
+      images = 0,
+      classes = const [],
+      classCounts = const [],
+      inputSize = 0,
+      history = const [],
+      ggufBytes = null,
+      error = message;
+
+  final double lossFirst;
+  final double lossLast;
+
+  /// Train accuracy (0..1) of the first / final epoch.
+  final double accuracyFirst;
+  final double accuracyLast;
+
+  /// Held-out validation accuracy (0..1), or null when no
+  /// validation split was possible.
+  final double? validationAccuracy;
+
+  /// Epochs actually run (the native side clamps to its limits).
+  final int epochs;
+
+  /// Total images trained on (train + validation).
+  final int images;
+
+  /// Class names in model output order.
+  final List<String> classes;
+
+  /// Image count per class, same order as [classes].
+  final List<int> classCounts;
+
+  /// Square grayscale input size the CNN was trained at.
+  final int inputSize;
+
+  /// Per-epoch loss/accuracy history.
+  final List<RustImageEpoch> history;
+
+  /// Trained image GGUF bytes (`mmte-cnn`), or null on failure.
+  final Uint8List? ggufBytes;
+
+  final String? error;
+
+  bool get ok => error == null && ggufBytes != null;
+}
+
+/// Encode one `mmte_train_image_json` request. Images cross as
+/// raw base64 file bytes. Hyper-parameters left null use the
+/// native small on-device defaults (epochs 30, image_size 16,
+/// channels 8/16, batch_size 32, lr 0.005, val_split 0.2,
+/// seed 42); the native side clamps everything to its
+/// documented limits and rejects over-limit data with a clear
+/// error. Pure function so the request shape is unit-testable.
+String encodeImageTrainRequest({
+  required List<ImageClassData> classes,
+  int? epochs,
+  int? imageSize,
+  int? channels1,
+  int? channels2,
+  int? batchSize,
+  double? lr,
+  double? valSplit,
+  int? seed,
+}) {
+  return jsonEncode({
+    'classes': [
+      for (final c in classes)
+        {
+          'name': c.name,
+          'images': [for (final image in c.images) base64Encode(image)],
+        },
+    ],
+    'epochs': ?epochs,
+    'image_size': ?imageSize,
+    'channels1': ?channels1,
+    'channels2': ?channels2,
+    'batch_size': ?batchSize,
+    'lr': ?lr,
+    'val_split': ?valSplit,
+    'seed': ?seed,
+  });
+}
+
+/// Parse the JSON reply from `mmte_train_image_json`
+/// (`{"ok":true,"loss_first":...,"classes":[...],
+/// "gguf_base64":"..."}` or `{"ok":false,"error":"..."}`).
+/// Malformed replies, non-finite numbers and a payload that is
+/// not really GGUF become an error result, never a crash.
+/// Pure, unit-testable.
+RustImageTrainResult parseRustImageTrainReply(String jsonText) {
+  const malformed = RustImageTrainResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustImageTrainResult.failure(
+      error is String ? error : 'image training failed in Rust engine',
+    );
+  }
+  double? finiteNum(Object? value) =>
+      (value is num && value.isFinite) ? value.toDouble() : null;
+  final lossFirst = finiteNum(decoded['loss_first']);
+  final lossLast = finiteNum(decoded['loss_last']);
+  final accuracyFirst = finiteNum(decoded['accuracy_first']);
+  final accuracyLast = finiteNum(decoded['accuracy_last']);
+  final validationRaw = decoded['validation_accuracy'];
+  final validationAccuracy = validationRaw == null
+      ? null
+      : finiteNum(validationRaw);
+  final epochs = decoded['epochs'];
+  final images = decoded['images'];
+  final inputSize = decoded['input_size'];
+  final classesRaw = decoded['classes'];
+  final countsRaw = decoded['class_counts'];
+  final historyRaw = decoded['history'];
+  final ggufBase64 = decoded['gguf_base64'];
+  if (lossFirst == null ||
+      lossLast == null ||
+      accuracyFirst == null ||
+      accuracyLast == null ||
+      (validationRaw != null && validationAccuracy == null) ||
+      epochs is! num ||
+      images is! num ||
+      inputSize is! num ||
+      classesRaw is! List ||
+      classesRaw.length < 2 ||
+      classesRaw.any((c) => c is! String) ||
+      countsRaw is! List ||
+      countsRaw.length != classesRaw.length ||
+      countsRaw.any((n) => n is! num) ||
+      historyRaw is! List ||
+      ggufBase64 is! String) {
+    return malformed;
+  }
+  final history = <RustImageEpoch>[];
+  for (final entry in historyRaw) {
+    if (entry is! Map<String, dynamic>) return malformed;
+    final epoch = entry['epoch'];
+    final loss = finiteNum(entry['loss']);
+    final accuracy = finiteNum(entry['accuracy']);
+    if (epoch is! num || loss == null || accuracy == null) {
+      return malformed;
+    }
+    history.add(
+      RustImageEpoch(epoch: epoch.toInt(), loss: loss, accuracy: accuracy),
+    );
+  }
+  final Uint8List ggufBytes;
+  try {
+    ggufBytes = base64Decode(ggufBase64);
+  } on FormatException {
+    return malformed;
+  }
+  if (!isGgufBytes(ggufBytes)) {
+    return const RustImageTrainResult.failure(
+      'Rust engine returned a model that is not GGUF',
+    );
+  }
+  return RustImageTrainResult(
+    lossFirst: lossFirst,
+    lossLast: lossLast,
+    accuracyFirst: accuracyFirst,
+    accuracyLast: accuracyLast,
+    validationAccuracy: validationAccuracy,
+    epochs: epochs.toInt(),
+    images: images.toInt(),
+    classes: [for (final c in classesRaw) c as String],
+    classCounts: [for (final n in countsRaw) (n as num).toInt()],
+    inputSize: inputSize.toInt(),
+    history: history,
+    ggufBytes: ggufBytes,
+  );
+}
+
+/// Runs one image training request and returns its result.
+/// Injectable so widget tests can fake training without a native
+/// library; the default ([trainImageInIsolate]) runs the real
+/// Rust training in a background isolate so the UI never freezes.
+typedef ImageTrainRunner =
+    Future<RustImageTrainResult> Function(String inputJson);
+
+/// Default [ImageTrainRunner]: load the Rust engine *inside* a
+/// background isolate (statics are per-isolate, so the native
+/// library is opened there) and train there. The synchronous
+/// native training can take seconds to minutes on a phone; the
+/// UI isolate stays free to paint progress. No native library /
+/// older build without `mmte_train_image_json` = a failure
+/// result the UI explains — there is no fake Dart CNN fallback.
+Future<RustImageTrainResult> trainImageInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canTrainImage) {
+      return const RustImageTrainResult.failure(
+        'image training is unavailable in this Rust engine build',
+      );
+    }
+    return engine.trainImage(inputJson);
+  });
+}
+
+/// Result of one image prediction (`mmte_predict_image_json`):
+/// on success [predicted] is the winning class and
+/// [probabilities] holds every class's probability in [classes]
+/// order (summing to ~1). On failure [error] says why.
+class RustImagePredictResult {
+  const RustImagePredictResult({
+    required this.classes,
+    required this.probabilities,
+    required this.predicted,
+    required this.predictedIndex,
+  }) : error = null;
+
+  const RustImagePredictResult.failure(String message)
+    : classes = const [],
+      probabilities = const [],
+      predicted = '',
+      predictedIndex = -1,
+      error = message;
+
+  final List<String> classes;
+  final List<double> probabilities;
+  final String predicted;
+  final int predictedIndex;
+  final String? error;
+
+  bool get ok => error == null;
+}
+
+/// Parse the JSON reply from `mmte_predict_image_json`
+/// (`{"ok":true,"classes":[...],"probabilities":[...],
+/// "predicted":"..."}` or `{"ok":false,"error":"..."}`).
+/// Malformed replies become an error result, never a crash.
+/// Pure, unit-testable.
+RustImagePredictResult parseRustImagePredictReply(String jsonText) {
+  const malformed = RustImagePredictResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustImagePredictResult.failure(
+      error is String ? error : 'image prediction failed in Rust engine',
+    );
+  }
+  final classesRaw = decoded['classes'];
+  final probsRaw = decoded['probabilities'];
+  final predicted = decoded['predicted'];
+  final predictedIndex = decoded['predicted_index'];
+  if (classesRaw is! List ||
+      classesRaw.isEmpty ||
+      classesRaw.any((c) => c is! String) ||
+      probsRaw is! List ||
+      probsRaw.length != classesRaw.length ||
+      probsRaw.any((p) => p is! num || !p.isFinite) ||
+      predicted is! String ||
+      predictedIndex is! num) {
+    return malformed;
+  }
+  return RustImagePredictResult(
+    classes: [for (final c in classesRaw) c as String],
+    probabilities: [for (final p in probsRaw) (p as num).toDouble()],
+    predicted: predicted,
+    predictedIndex: predictedIndex.toInt(),
+  );
+}
+
+/// Image prediction engine for the Bot page. [RustEngine] is
+/// the real implementation (native library); widget tests
+/// inject a fake so image mode is testable without the library.
+abstract interface class ImageEngine {
+  /// Chip label naming the engine that will predict.
+  String get label;
+
+  /// True when this engine build can actually predict images
+  /// (the native library carries `mmte_predict_image_json`).
+  bool get canPredictImage;
+
+  /// Validate/describe GGUF [modelBytes], or null when the file
+  /// is not a loadable Mm AI Train Engine model (or info is
+  /// unavailable in this build). See [modelInfoError] for detail.
+  RustModelInfo? modelInfo(Uint8List modelBytes);
+
+  /// Why [modelInfo] rejected [modelBytes], for display, or null
+  /// when there is no detail (valid model / info unavailable).
+  String? modelInfoError(Uint8List modelBytes);
+
+  /// Predict the class of [imageBytes] (raw PNG/JPEG/PGM/PPM
+  /// file bytes) with the image GGUF in [modelBytes]. The model
+  /// bytes are passed on every call (the FFI surface is
+  /// stateless), so the caller keeps owning the file's bytes.
+  RustImagePredictResult predictImage(
+    Uint8List modelBytes,
+    Uint8List imageBytes,
+  );
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -449,7 +858,7 @@ abstract interface class ChatEngine {
   RustChatResult chat(Uint8List modelBytes, String question);
 }
 
-class RustEngine implements ChatEngine, TextTrainEngine {
+class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
   RustEngine._(
     this._predict,
     this._free,
@@ -459,6 +868,8 @@ class RustEngine implements ChatEngine, TextTrainEngine {
     this._chat,
     this._modelInfo,
     this._trainText,
+    this._trainImage,
+    this._predictImage,
   ]);
 
   final _PredictNative _predict;
@@ -481,6 +892,17 @@ class RustEngine implements ChatEngine, TextTrainEngine {
   /// newer build).
   final _TrainTextNative? _trainText;
 
+  /// Image training entry point; null when the loaded library
+  /// predates `mmte_train_image_json` (prediction/chat/text
+  /// training still work then, and the Train page explains
+  /// image training needs a newer build).
+  final _TrainImageNative? _trainImage;
+
+  /// Image prediction entry point; null when the loaded library
+  /// predates `mmte_predict_image_json` (the Bot page then
+  /// explains image prediction needs a newer build).
+  final _PredictImageDart? _predictImage;
+
   /// Native engine version string (e.g. "0.6.0").
   final String version;
 
@@ -488,15 +910,44 @@ class RustEngine implements ChatEngine, TextTrainEngine {
   static bool _triedLoad = false;
 
   /// Candidate library file names per platform, in try order.
+  /// Candidate paths for the bundled Rust cdylib. Desktop bundles
+  /// place it next to / near the executable (Windows: exe dir;
+  /// Linux: bundle `lib/`; macOS: `Contents/Frameworks`), and a
+  /// bare dlopen name does not search those on macOS/Linux, so
+  /// resolve relative to the executable first, then fall back to
+  /// the bare name (Android jniLibs / system paths).
   static List<String> libraryCandidates() {
-    if (Platform.isAndroid || Platform.isLinux) {
+    String? exeDir;
+    try {
+      exeDir = File(Platform.resolvedExecutable).parent.path;
+    } catch (_) {
+      exeDir = null;
+    }
+    if (Platform.isAndroid) {
       return const ['libmm_ai_train_engine.so'];
     }
-    if (Platform.isMacOS || Platform.isIOS) {
+    if (Platform.isLinux) {
+      return [
+        if (exeDir != null) '$exeDir/lib/libmm_ai_train_engine.so',
+        if (exeDir != null) '$exeDir/libmm_ai_train_engine.so',
+        'libmm_ai_train_engine.so',
+      ];
+    }
+    if (Platform.isMacOS) {
+      return [
+        if (exeDir != null) '$exeDir/../Frameworks/libmm_ai_train_engine.dylib',
+        if (exeDir != null) '$exeDir/libmm_ai_train_engine.dylib',
+        'libmm_ai_train_engine.dylib',
+      ];
+    }
+    if (Platform.isIOS) {
       return const ['libmm_ai_train_engine.dylib'];
     }
     if (Platform.isWindows) {
-      return const ['mm_ai_train_engine.dll'];
+      return [
+        if (exeDir != null) '$exeDir\\mm_ai_train_engine.dll',
+        'mm_ai_train_engine.dll',
+      ];
     }
     return const [];
   }
@@ -564,6 +1015,27 @@ class RustEngine implements ChatEngine, TextTrainEngine {
           } catch (_) {
             trainTextFn = null;
           }
+          // Optional pair: an older library without image
+          // train/predict still loads for prediction/chat/text
+          // training; image features report unavailable.
+          _TrainImageNative? trainImageFn;
+          _PredictImageDart? predictImageFn;
+          try {
+            trainImageFn = lib
+                .lookupFunction<_TrainImageNative, _TrainImageNative>(
+                  'mmte_train_image_json',
+                );
+          } catch (_) {
+            trainImageFn = null;
+          }
+          try {
+            predictImageFn = lib
+                .lookupFunction<_PredictImageNative, _PredictImageDart>(
+                  'mmte_predict_image_json',
+                );
+          } catch (_) {
+            predictImageFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -573,6 +1045,8 @@ class RustEngine implements ChatEngine, TextTrainEngine {
             chatFn,
             modelInfoFn,
             trainTextFn,
+            trainImageFn,
+            predictImageFn,
           );
           return _cached;
         } catch (_) {
@@ -774,6 +1248,91 @@ class RustEngine implements ChatEngine, TextTrainEngine {
     } finally {
       if (resultPtr != null && resultPtr != nullptr) _free(resultPtr);
       if (inputPtr != null) calloc.free(inputPtr);
+    }
+  }
+
+  /// True when this library build can train image models.
+  bool get canTrainImage => _trainImage != null;
+
+  /// Train a tiny CNN on labelled images via Rust
+  /// (`mmte_train_image_json`). Synchronous native call that can
+  /// take seconds to minutes — call it from a background isolate
+  /// ([trainImageInIsolate]), never on the UI isolate. Any
+  /// failure is an error result with a message the UI can show.
+  RustImageTrainResult trainImage(String inputJson) {
+    final trainFn = _trainImage;
+    if (trainFn == null) {
+      return const RustImageTrainResult.failure(
+        'image training is unavailable in this Rust engine build',
+      );
+    }
+    Pointer<Utf8>? inputPtr;
+    Pointer<Utf8>? resultPtr;
+    try {
+      inputPtr = inputJson.toNativeUtf8();
+      resultPtr = trainFn(inputPtr);
+      if (resultPtr == nullptr) {
+        return const RustImageTrainResult.failure(
+          'Rust engine image training call failed',
+        );
+      }
+      return parseRustImageTrainReply(resultPtr.toDartString());
+    } catch (_) {
+      return const RustImageTrainResult.failure(
+        'Rust engine image training call failed',
+      );
+    } finally {
+      if (resultPtr != null && resultPtr != nullptr) _free(resultPtr);
+      if (inputPtr != null) calloc.free(inputPtr);
+    }
+  }
+
+  /// True when this library build can predict images.
+  @override
+  bool get canPredictImage => _predictImage != null && _modelInfo != null;
+
+  /// Predict the class of [imageBytes] with the image GGUF in
+  /// [modelBytes] via Rust (`mmte_predict_image_json`).
+  /// Synchronous native call: the model is re-parsed from bytes
+  /// and the image decoded/resized on the calling isolate, so
+  /// the UI shows a busy state before calling. Any failure is
+  /// an error result with a message the UI can show.
+  @override
+  RustImagePredictResult predictImage(
+    Uint8List modelBytes,
+    Uint8List imageBytes,
+  ) {
+    final predictFn = _predictImage;
+    if (predictFn == null) {
+      return const RustImagePredictResult.failure(
+        'image prediction is unavailable in this Rust engine build',
+      );
+    }
+    if (modelBytes.isEmpty) {
+      return const RustImagePredictResult.failure('image model file is empty');
+    }
+    if (imageBytes.isEmpty) {
+      return const RustImagePredictResult.failure('image file is empty');
+    }
+    Pointer<Utf8>? imagePtr;
+    try {
+      imagePtr = base64Encode(imageBytes).toNativeUtf8();
+      final reply = _callWithModelBytes(
+        modelBytes,
+        (bytes, len) => predictFn(bytes, len, imagePtr!),
+      );
+      if (reply == null) {
+        return const RustImagePredictResult.failure(
+          'Rust engine image prediction call failed',
+        );
+      }
+      return parseRustImagePredictReply(reply);
+    } catch (_) {
+      return const RustImagePredictResult.failure(
+        'Rust engine image prediction call failed',
+      );
+    } finally {
+      if (imagePtr != null) calloc.free(imagePtr);
     }
   }
 }

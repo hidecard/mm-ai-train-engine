@@ -114,7 +114,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             platform: windows
             lib: mm_ai_train_engine.dll
             bundle: app/build/windows/x64/runner/Release/mm_ai_train_engine.dll

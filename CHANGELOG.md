@@ -4,6 +4,47 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.2.0
+
+Llama-architecture training mode (experimental). Engine 1.2.0,
+app 1.9.0.
+
+- New `train-text --arch llama`: trains a tiny llama-shaped model
+  from scratch (RMSNorm, adjacent-pair RoPE, SwiGLU, no biases,
+  optional GQA via `--kv-heads`, plus `--ffn-dim` / `--rope-theta`
+  / `--rms-eps`) and saves it directly as a
+  `general.architecture = "llama"` GGUF — the llama.cpp file
+  format, with the byte-BPE tokenizer written as ggml `gpt2` BPE
+  (GPT-2 byte-to-unicode alphabet, `<eos>` = 256, no BOS). Llama
+  models are GGUF-native: `--out` must end in `.gguf`, and export
+  to `.bin`/`.json`/`.onnx` is a clear error. The default
+  `--arch mmte` tiny GPT is unchanged, and an existing mmte-gpt
+  model still cannot be converted (retrain with `--arch llama`).
+- Llama GGUFs load everywhere mmte text models do: `generate`,
+  `chat`, `inspect` (including `--llama-compat true`), `export`
+  (GGUF rewrite with `--quantize q8_0|q4_0`, `--format gguf-llama`
+  succeeds), `serve` (`/api/info` reports
+  `"architecture":"llama"`), the Telegram bot, and the app via FFI
+  (`mmte_train_text_json` gains `"arch"`, echoed in the reply;
+  chat/info accept llama GGUFs). Only tiny llama models shaped
+  like this engine's own load here (byte-BPE tokenizer, vocab
+  <= 8192, context <= 4096, d_model <= 1024, layers <= 32); other
+  llama GGUFs are refused with a pointer at llama.cpp.
+- Flutter app: Train → Text Q&A gains an MMTE GPT / Llama GGUF
+  architecture toggle (MMTE default), with a reply-arch mismatch
+  guard so an older native engine cannot silently train the wrong
+  architecture.
+- Honest limit: **experimental — not yet verified against a real
+  llama.cpp binary** (none was available in the development
+  environment). The layout follows the documented llama GGUF
+  conventions and round-trips through this engine (including
+  quantized export), but greedy-output parity in llama.cpp still
+  needs a real binary; the training pre-tokenizer also differs
+  from llama.cpp's `gpt-2` regex on punctuation/contractions, so
+  some prompts may tokenize differently there. See
+  `docs/en/09-llama-gguf.md` for the mapping and verification
+  procedure.
+
 ## v1.1.0
 
 App image training, desktop engine bundling, signing readiness.

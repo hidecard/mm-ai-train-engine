@@ -10,13 +10,16 @@ Train small models on your own data, on your own machine:
 - **Tabular MLP** from CSV / JSONL / SQLite — classification or regression,
   your own class names (`--classes "cat,dog,bird"`), output names
   (`--output-name price`) and save path (`--out my-model.json`)
-- **Tiny GPT** (Transformer) from text or Q&A pairs, byte-level BPE
-  tokenizer — any UTF-8, including Myanmar
+- **Tiny GPT or tiny llama** (Transformer) from text or Q&A pairs,
+  byte-level BPE tokenizer — any UTF-8, including Myanmar. The
+  `--arch llama` mode trains natively in the llama.cpp `llama` GGUF
+  architecture (RMSNorm, RoPE, SwiGLU; experimental — not yet
+  verified against a real llama.cpp binary)
 - **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class
 - **Flutter app** (Android / Windows / macOS / Linux) with a Train page and
   a Bot page; models move freely between app and CLI
 
-Engine **v1.1.0** · App **1.8.0** · MIT license
+Engine **v1.2.0** · App **1.9.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 

@@ -2,8 +2,8 @@
 //!
 //! Subcommands: `train`, `predict`, `inspect`, `export`, `bot`, `demo`
 //! for tabular MLP models, `train-text`, `generate`, `chat` for the
-//! tiny GPT text model, and `train-image`, `predict-image`, `demo-image`
-//! for the small CNN image model.
+//! tiny GPT / tiny llama text models, and `train-image`,
+//! `predict-image`, `demo-image` for the small CNN image model.
 
 #[path = "cli/completions.rs"]
 mod completions;
@@ -17,8 +17,8 @@ use std::process::ExitCode;
 
 use mm_ai_train_engine::checkpoint::{
     load_any_model, load_model_any_with_resume, save_image_model_any, save_model_any,
-    save_model_any_with_resume, save_text_model_any, AnyModelFile, ImageModelFile, ModelFile,
-    ResumeState, TextModelFile,
+    save_model_any_with_resume, save_text_model_any, AnyModelFile, ImageModelFile, LlamaModelFile,
+    ModelFile, ResumeState, TextModelFile,
 };
 use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
@@ -29,6 +29,7 @@ use mm_ai_train_engine::gguf::Quantization;
 use mm_ai_train_engine::gpt::GptTrainOptions;
 use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
 use mm_ai_train_engine::image::{self, ImageDataset};
+use mm_ai_train_engine::llama::{Llama, LlamaConfig};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::pdf;
@@ -54,7 +55,7 @@ COMMANDS:
     train         Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
     tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
     extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
-    train-text    Train a tiny GPT on text/Q&A data    (text model train လုပ်ရန်)
+    train-text    Train a tiny GPT/llama text model    (text model train လုပ်ရန်)
     generate      Generate text from a text model      (text ဆက်ရေးရန်)
     chat          Chat with a Q&A text model           (chat bot အနေနဲ့ စမ်းရန်)
     train-image   Train a CNN on image folders         (image model train လုပ်ရန်)
@@ -198,9 +199,11 @@ USAGE:
 OPTIONS:
     --model <path>   Model file from train / train-text / train-image [required]
                      (.bin, .json and .gguf are all accepted)
-    --llama-compat <bool>  Text models only: also print why this model
-                     cannot be converted to a llama.cpp `llama` GGUF
-                     (measured blockers; see docs/en/09-llama-gguf.md)
+    --llama-compat <bool>  Text models only: for an mmte-gpt model,
+                     print why it cannot be converted to a llama.cpp
+                     `llama` GGUF (measured blockers); for a llama
+                     model, confirm it already is that architecture
+                     (see docs/en/09-llama-gguf.md)
 
 EXAMPLE:
     mm-ai-train inspect --model model.bin
@@ -237,9 +240,11 @@ OPTIONS:
     --softmax <bool>    ONNX only: true appends Softmax so the graph outputs
                         classification probabilities [default: false]
     --format <kind>     Force the output format: onnx (instead of picking
-                        it from the --out extension), or gguf-llama to check
-                        llama.cpp conversion (currently always refused with
-                        the measured blockers — see docs/en/09-llama-gguf.md)
+                        it from the --out extension), or gguf-llama for a
+                        llama-architecture GGUF (succeeds for llama models
+                        trained with --arch llama, needs a .gguf --out;
+                        refused with the measured blockers for mmte-gpt
+                        models — see docs/en/09-llama-gguf.md)
 
 The exported file is self-contained: weights + architecture + feature
 names + normalization + output spec (classes / output names). predict,
@@ -259,11 +264,16 @@ normalization/names are NOT in the graph, so apply the same
 normalization as training (see inspect) before feeding it.
 GPT/CNN models cannot export to ONNX yet.
 
-GGUF note: .gguf is the real GGUF v3 container, but the architecture
-is custom (mmte-mlp/mmte-gpt/mmte-cnn), so llama.cpp/other GGUF
-runners will not run it yet — this engine reads/writes it. Why a
-llama-architecture conversion is not possible for current GPT models:
-docs/en/09-llama-gguf.md (inspect --llama-compat true).
+GGUF note: .gguf is the real GGUF v3 container. mmte-mlp/mmte-gpt/
+mmte-cnn architectures are custom, so llama.cpp/other GGUF runners
+will not run those files — this engine reads/writes them. A model
+trained with `train-text --arch llama` is instead saved in the
+llama.cpp `llama` architecture (experimental: not yet verified
+against a real llama.cpp binary by this project), and export
+--quantize q8_0/q4_0 makes a smaller llama file. Llama models are
+GGUF-native: exporting one to .bin/.json/.onnx is an error. Why an
+mmte-gpt model cannot be converted: docs/en/09-llama-gguf.md
+(inspect --llama-compat true).
 ";
 
 const BOT_HELP: &str = "mm-ai-train bot — interactive prediction bot from a trained model
@@ -284,8 +294,8 @@ EXAMPLE:
 ";
 
 const TRAIN_TEXT_HELP: &str = "\
-mm-ai-train train-text — train a tiny GPT language model on text
-Text / Q&A data နဲ့ tiny GPT model train ပေးပါတယ်။
+mm-ai-train train-text — train a tiny GPT/llama language model on text
+Text / Q&A data နဲ့ tiny GPT (သို့) tiny llama model train ပေးပါတယ်။
 
 USAGE:
     mm-ai-train train-text --data <file.txt|file.jsonl|file.pdf> --out <model.bin> [options]
@@ -300,7 +310,20 @@ OPTIONS:
     --data <path>     Training file (.txt, .jsonl or .pdf) [required]
     --out <path>      Model file to write [default: text-model.bin]
                       .json writes human-readable JSON, .gguf writes GGUF v3
-                      (custom mmte-gpt architecture; see export --help)
+                      (custom mmte-gpt architecture; see export --help).
+                      With --arch llama the --out must end in .gguf
+                      (llama models are GGUF-native, no .bin/.json twin)
+    --arch <name>     Text architecture: mmte (tiny GPT) | llama
+                      (tiny llama-architecture model: RMSNorm, RoPE,
+                      SwiGLU, no biases, saved as a llama.cpp-format
+                      GGUF; experimental, not yet verified in
+                      llama.cpp) [default: mmte]
+    --ffn-dim <n>     Llama only: SwiGLU hidden width
+                      [default: 8*d-model/3 rounded up to a multiple of 8]
+    --kv-heads <n>    Llama only: key/value heads for grouped-query
+                      attention (must divide --heads) [default: --heads]
+    --rope-theta <f>  Llama only: RoPE base frequency [default: 10000]
+    --rms-eps <f>     Llama only: RMSNorm epsilon [default: 0.00001]
     --epochs <n>      Training epochs [default: 30]
     --layers <n>      Transformer blocks [default: 2]
     --heads <n>       Attention heads [default: 4]
@@ -325,6 +348,8 @@ OPTIONS:
 EXAMPLE:
     mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
     mm-ai-train chat --model qa-model.bin
+    mm-ai-train train-text --arch llama --data examples/qa.jsonl --epochs 60 --out qa-llama.gguf
+    mm-ai-train chat --model qa-llama.gguf
 ";
 
 const GENERATE_HELP: &str = "\
@@ -335,7 +360,8 @@ USAGE:
     mm-ai-train generate --model <model.bin> --prompt \"...\" [options]
 
 OPTIONS:
-    --model <path>       Text model from train-text [required]
+    --model <path>       Text model from train-text (.bin/.json/.gguf;
+                         mmte-gpt and llama .gguf models both load) [required]
     --prompt <text>      Starting text [required]
     --tokens <n>         Max new tokens [default: 80]
     --temperature <t>    0 = greedy, higher = more random [default: 0.8]
@@ -357,7 +383,8 @@ Type a question, the model answers. Type quit / exit (or EOF) to leave.
 Works best with a model trained on {\"question\": .., \"answer\": ..} JSONL.
 
 OPTIONS:
-    --model <path>       Text model from train-text [required]
+    --model <path>       Text model from train-text (.bin/.json/.gguf;
+                         mmte-gpt and llama .gguf models both load) [required]
     --tokens <n>         Max answer tokens [default: 80]
     --temperature <t>    0 = greedy, higher = more random [default: 0.7]
     --top-k <n>          Sample from top-k tokens, 0 = off [default: 40]
@@ -493,7 +520,8 @@ USAGE:
     mm-ai-train serve --model <model.bin|json|gguf> [--host 127.0.0.1] [--port 8080]
 
 OPTIONS:
-    --model <path>   Model file to serve [required]
+    --model <path>   Model file to serve (.bin/.json/.gguf; llama
+                     .gguf text models serve like mmte-gpt ones) [required]
     --host <addr>    Bind address [default: 127.0.0.1]
     --port <n>       Bind port [default: 8080]
 
@@ -513,7 +541,8 @@ USAGE:
     mm-ai-train telegram --model <model.bin|json|gguf> [--token <TOKEN>] [--api-base <URL>]
 
 OPTIONS:
-    --model <path>    Model file for the bot [required]
+    --model <path>    Model file for the bot (.bin/.json/.gguf; llama
+                      .gguf text models work like mmte-gpt ones) [required]
     --token <token>   Bot token from @BotFather (or TELEGRAM_BOT_TOKEN)
     --api-base <url>  Telegram API base URL (for a local Bot API server)
 
@@ -2066,6 +2095,42 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             }
             return Ok(());
         }
+        AnyModelFile::Llama(model) => {
+            println!("model file: {model_path}");
+            println!("task: text-generation (llama)");
+            println!(
+                "architecture: llama layers={} heads={} kv_heads={} d_model={} \
+                 ffn_dim={} context={} rope_theta={} rms_eps={}",
+                model.config.n_layer,
+                model.config.n_head,
+                model.config.n_kv_head,
+                model.config.d_model,
+                model.config.ffn_dim,
+                model.config.context,
+                model.config.rope_theta,
+                model.config.rms_eps
+            );
+            println!(
+                "tokenizer: byte-level BPE, vocab={} ({} merges + 256 bytes + <eos>)",
+                model.config.vocab_size,
+                model.merges.len()
+            );
+            println!("parameters: {}", model.param_count());
+            if let Some(train_tokens) = model.train_tokens {
+                println!("trained on: {train_tokens} tokens");
+            }
+            if let Some(final_loss) = model.final_loss {
+                println!("final train loss: {final_loss:.6}");
+            }
+            if llama_compat {
+                println!(
+                    "llama-compat: already llama architecture — no conversion \
+                     needed; running in llama.cpp is not yet verified by \
+                     this project (experimental; see docs/en/09-llama-gguf.md)"
+                );
+            }
+            return Ok(());
+        }
         AnyModelFile::Image(model) => {
             println!("model file: {model_path}");
             println!("task: image-classification (small CNN)");
@@ -2159,15 +2224,20 @@ fn cmd_export(args: &[String]) -> Result<()> {
         || matches!(options.get("format").map(|v| v.as_str()), Some("onnx"));
     if let Some(fmt) = options.get("format") {
         if fmt == "gguf-llama" {
-            // Honest guard: a llama-labelled file for the current GPT
-            // would load in llama.cpp and compute garbage, so refuse
-            // before writing anything and explain the blockers.
+            // A llama model already is the llama.cpp architecture:
+            // rewrite it (honouring --quantize). An mmte-gpt model
+            // relabelled `llama` would load in llama.cpp and compute
+            // garbage, so refuse before writing anything and explain
+            // the blockers.
             return match load_any_model(model_path)? {
+                AnyModelFile::Llama(model) => {
+                    export_llama_gguf(model_path, out_path, &model, quant)
+                }
                 AnyModelFile::Text(model) => {
                     mm_ai_train_engine::gguf::check_llama_exportable(&model)
                 }
                 _ => Err(to_engine_error(
-                    "--format gguf-llama applies to text (GPT) models only".into(),
+                    "--format gguf-llama applies to text (mmte-gpt/llama) models only".into(),
                 )),
             };
         }
@@ -2239,6 +2309,14 @@ fn cmd_export(args: &[String]) -> Result<()> {
                 model.param_count()
             );
         }
+        AnyModelFile::Llama(model) => {
+            if want_onnx {
+                return Err(to_engine_error(
+                    "ONNX export supports MLP models only (this is a text/llama model)".into(),
+                ));
+            }
+            export_llama_gguf(model_path, out_path, &model, quant)?;
+        }
         AnyModelFile::Image(model) => {
             if want_onnx {
                 return Err(to_engine_error(
@@ -2256,6 +2334,35 @@ fn cmd_export(args: &[String]) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Export a llama model as a llama-architecture GGUF (the only
+/// format it has), honouring `--quantize`. Shared by plain
+/// `export --out x.gguf` and `--format gguf-llama`.
+fn export_llama_gguf(
+    model_path: &str,
+    out_path: &str,
+    model: &LlamaModelFile,
+    quant: Quantization,
+) -> Result<()> {
+    if !out_path.to_lowercase().ends_with(".gguf") {
+        return Err(to_engine_error(
+            "llama models are GGUF-native; export to .gguf \
+             (add --quantize q8_0/q4_0 for a smaller llama.cpp file)"
+                .into(),
+        ));
+    }
+    model.save_gguf(out_path, quant)?;
+    println!(
+        "exported {model_path} -> {out_path} ({} parameters, llama architecture{}, \
+         self-contained: weights + llama config + byte-BPE tokenizer)",
+        model.param_count(),
+        match quant {
+            Quantization::F32 => String::new(),
+            other => format!(", quantized {}", other.name()),
+        }
+    );
     Ok(())
 }
 
@@ -2457,8 +2564,8 @@ fn cmd_demo() -> Result<()> {
 fn load_mlp_model(path: &str) -> Result<ModelFile> {
     match load_any_model(path)? {
         AnyModelFile::Mlp(model) => Ok(model),
-        AnyModelFile::Text(_) => Err(to_engine_error(format!(
-            "{path} is a text (tiny GPT) model; use `generate` or `chat`, not predict/bot"
+        AnyModelFile::Text(_) | AnyModelFile::Llama(_) => Err(to_engine_error(format!(
+            "{path} is a text (mmte-gpt/llama) model; use `generate` or `chat`, not predict/bot"
         ))),
         AnyModelFile::Image(_) => Err(to_engine_error(format!(
             "{path} is an image (CNN) model; use `predict-image`, not predict/bot"
@@ -2474,33 +2581,85 @@ fn load_image_model(path: &str) -> Result<(ImageModelFile, Cnn)> {
                 "{path} is a tabular MLP model; use `predict` or `bot`, not predict-image"
             )))
         }
-        AnyModelFile::Text(_) => {
+        AnyModelFile::Text(_) | AnyModelFile::Llama(_) => {
             return Err(to_engine_error(format!(
-                "{path} is a text (tiny GPT) model; use `generate` or `chat`, not predict-image"
-            )))
+            "{path} is a text (mmte-gpt/llama) model; use `generate` or `chat`, not predict-image"
+        )))
         }
     };
     let model = model_file.to_cnn()?;
     Ok((model_file, model))
 }
 
-fn load_text_model(path: &str) -> Result<(TextModelFile, Gpt, Tokenizer)> {
-    let model_file = match load_any_model(path)? {
-        AnyModelFile::Text(model) => model,
-        AnyModelFile::Mlp(_) => {
-            return Err(to_engine_error(format!(
-                "{path} is a tabular MLP model; use `predict` or `bot`, not generate/chat"
-            )))
+/// A loaded text model of either architecture, ready to generate.
+/// `generate`/`chat` dispatch on the file's architecture, not a flag.
+#[allow(dead_code)] // file kept for inspect-style reporting
+enum TextRuntime {
+    Mmte {
+        file: TextModelFile,
+        model: Gpt,
+        tokenizer: Tokenizer,
+    },
+    Llama {
+        file: LlamaModelFile,
+        model: Llama,
+        tokenizer: Tokenizer,
+    },
+}
+
+impl TextRuntime {
+    fn tokenizer(&self) -> &Tokenizer {
+        match self {
+            TextRuntime::Mmte { tokenizer, .. } | TextRuntime::Llama { tokenizer, .. } => tokenizer,
         }
-        AnyModelFile::Image(_) => {
-            return Err(to_engine_error(format!(
-                "{path} is an image (CNN) model; use `predict-image`, not generate/chat"
-            )))
+    }
+
+    fn generate(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        match self {
+            TextRuntime::Mmte { model, .. } => {
+                model.generate(prompt, max_tokens, temperature, top_k, rng)
+            }
+            TextRuntime::Llama { model, .. } => {
+                model.generate(prompt, max_tokens, temperature, top_k, rng)
+            }
         }
-    };
-    let tokenizer = model_file.tokenizer()?;
-    let model = model_file.to_gpt()?;
-    Ok((model_file, model, tokenizer))
+    }
+}
+
+fn load_text_model(path: &str) -> Result<TextRuntime> {
+    match load_any_model(path)? {
+        AnyModelFile::Text(file) => {
+            let tokenizer = file.tokenizer()?;
+            let model = file.to_gpt()?;
+            Ok(TextRuntime::Mmte {
+                file,
+                model,
+                tokenizer,
+            })
+        }
+        AnyModelFile::Llama(file) => {
+            let tokenizer = file.tokenizer()?;
+            let model = file.to_llama()?;
+            Ok(TextRuntime::Llama {
+                file,
+                model,
+                tokenizer,
+            })
+        }
+        AnyModelFile::Mlp(_) => Err(to_engine_error(format!(
+            "{path} is a tabular MLP model; use `predict` or `bot`, not generate/chat"
+        ))),
+        AnyModelFile::Image(_) => Err(to_engine_error(format!(
+            "{path} is an image (CNN) model; use `predict-image`, not generate/chat"
+        ))),
+    }
 }
 
 fn cmd_train_text(args: &[String]) -> Result<()> {
@@ -2525,6 +2684,11 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             "step-size",
             "gamma",
             "clip",
+            "arch",
+            "ffn-dim",
+            "kv-heads",
+            "rope-theta",
+            "rms-eps",
         ],
     )
     .map_err(to_engine_error)?;
@@ -2554,6 +2718,59 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     };
     if epochs == 0 {
         return Err(to_engine_error("--epochs must be at least 1".into()));
+    }
+    // Architecture, validated before any data loading so a bad
+    // combination fails fast instead of after training.
+    let arch = match options.get("arch").map(|v| v.as_str()) {
+        None | Some("mmte") => "mmte",
+        Some("llama") => "llama",
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "--arch must be mmte or llama, got {other:?}"
+            )))
+        }
+    };
+    if arch == "mmte" {
+        for flag in ["ffn-dim", "kv-heads", "rope-theta", "rms-eps"] {
+            if options.contains_key(flag) {
+                return Err(to_engine_error(format!(
+                    "--{flag} only applies with --arch llama"
+                )));
+            }
+        }
+    }
+    if arch == "llama" && !out_path.to_lowercase().ends_with(".gguf") {
+        return Err(to_engine_error(
+            "llama models are saved as GGUF; use --out <name>.gguf".into(),
+        ));
+    }
+    let ffn_dim: usize = parse_or(&options, "ffn-dim", LlamaConfig::default_ffn_dim(d_model))
+        .map_err(to_engine_error)?;
+    let kv_heads: usize = parse_or(&options, "kv-heads", heads).map_err(to_engine_error)?;
+    let rope_theta: f32 = parse_or(&options, "rope-theta", 10_000.0).map_err(to_engine_error)?;
+    let rms_eps: f32 = parse_or(&options, "rms-eps", 0.00001).map_err(to_engine_error)?;
+    if arch == "llama" {
+        if ffn_dim == 0 {
+            return Err(to_engine_error("--ffn-dim must be at least 1".into()));
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            return Err(to_engine_error(format!(
+                "--kv-heads {kv_heads} must be at least 1 and divide --heads {heads}"
+            )));
+        }
+        if heads == 0 || d_model % heads != 0 || (d_model / heads) % 2 != 0 {
+            return Err(to_engine_error(format!(
+                "head_dim (d_model {d_model} / heads {heads}) must be even for RoPE"
+            )));
+        }
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(to_engine_error(
+                "--rope-theta must be finite and > 0".into(),
+            ));
+        }
+        if !rms_eps.is_finite() || rms_eps <= 0.0 {
+            return Err(to_engine_error("--rms-eps must be finite and > 0".into()));
+        }
     }
 
     let extension = Path::new(&data_path)
@@ -2619,14 +2836,6 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
         return Err(to_engine_error("not enough text to train on".into()));
     }
 
-    let config = GptConfig {
-        vocab_size: tokenizer.vocab_size(),
-        context,
-        d_model,
-        n_layer: layers,
-        n_head: heads,
-    };
-    let mut model = Gpt::new(config, &mut Rng::new(seed))?;
     println!(
         "data: {data_path} ({} document(s), {} characters)",
         documents.len(),
@@ -2638,8 +2847,6 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
         tokenizer.merges().len()
     );
     println!("tokens: {token_count}");
-    println!("model: tiny GPT layers={layers} heads={heads} d_model={d_model} context={context}");
-    println!("parameters: {}", model.param_count());
 
     let print_every = (epochs / 10).max(1);
     // Steps estimate: one optimizer step per sequence per epoch (long
@@ -2658,27 +2865,78 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             return Err(to_engine_error("--clip must be >= 0 (0 disables)".into()));
         }
     }
-    let final_loss = model.train_on_masked_sequences_with_options(
-        &sequences,
-        epochs,
-        &mut gpt_options,
-        seed,
-        |epoch, loss| {
-            if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
-                println!("epoch {epoch}/{epochs}  loss {loss:.6}");
-            }
-        },
-    )?;
-    println!("final train loss: {final_loss:.6}");
-
-    let model_file = TextModelFile {
-        config,
-        merges: tokenizer.merges().to_vec(),
-        final_loss,
-        train_tokens: token_count,
-        params: model.params().to_vec(),
+    // Only model construction + train call + save branch on arch;
+    // data/tokenizer/masking/schedule above are shared verbatim.
+    let on_epoch = |epoch: usize, loss: f64| {
+        if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
+            println!("epoch {epoch}/{epochs}  loss {loss:.6}");
+        }
     };
-    save_text_model_any(&out_path, &model_file)?;
+    if arch == "llama" {
+        let config = LlamaConfig {
+            vocab_size: tokenizer.vocab_size(),
+            context,
+            d_model,
+            n_layer: layers,
+            n_head: heads,
+            n_kv_head: kv_heads,
+            ffn_dim,
+            rope_theta,
+            rms_eps,
+            tied_embeddings: false,
+        };
+        let mut model = Llama::new(config, &mut Rng::new(seed))?;
+        println!(
+            "model: llama layers={layers} heads={heads} kv_heads={kv_heads} \
+             d_model={d_model} ffn_dim={ffn_dim} context={context}"
+        );
+        println!("parameters: {}", model.param_count());
+        let final_loss = model.train_on_masked_sequences_with_options(
+            &sequences,
+            epochs,
+            &mut gpt_options,
+            seed,
+            on_epoch,
+        )?;
+        println!("final train loss: {final_loss:.6}");
+        let model_file = LlamaModelFile {
+            config,
+            merges: tokenizer.merges().to_vec(),
+            final_loss: Some(final_loss),
+            train_tokens: Some(token_count),
+            params: model.params().to_vec(),
+        };
+        model_file.save_gguf(&out_path, Quantization::F32)?;
+    } else {
+        let config = GptConfig {
+            vocab_size: tokenizer.vocab_size(),
+            context,
+            d_model,
+            n_layer: layers,
+            n_head: heads,
+        };
+        let mut model = Gpt::new(config, &mut Rng::new(seed))?;
+        println!(
+            "model: tiny GPT layers={layers} heads={heads} d_model={d_model} context={context}"
+        );
+        println!("parameters: {}", model.param_count());
+        let final_loss = model.train_on_masked_sequences_with_options(
+            &sequences,
+            epochs,
+            &mut gpt_options,
+            seed,
+            on_epoch,
+        )?;
+        println!("final train loss: {final_loss:.6}");
+        let model_file = TextModelFile {
+            config,
+            merges: tokenizer.merges().to_vec(),
+            final_loss,
+            train_tokens: token_count,
+            params: model.params().to_vec(),
+        };
+        save_text_model_any(&out_path, &model_file)?;
+    }
     println!("saved model to {out_path}");
     Ok(())
 }
@@ -2700,12 +2958,13 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     let top_k: usize = parse_or(&options, "top-k", 40).map_err(to_engine_error)?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
 
-    let (_file, model, tokenizer) = load_text_model(model_path)?;
+    let runtime = load_text_model(model_path)?;
+    let tokenizer = runtime.tokenizer();
     let prompt_tokens = tokenizer.encode(&prompt);
     if prompt_tokens.is_empty() {
         return Err(to_engine_error("--prompt must be non-empty".into()));
     }
-    let generated = model.generate(
+    let generated = runtime.generate(
         &prompt_tokens,
         max_tokens,
         temperature,
@@ -2728,7 +2987,8 @@ fn cmd_chat(args: &[String]) -> Result<()> {
     let top_k: usize = parse_or(&options, "top-k", 40).map_err(to_engine_error)?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
 
-    let (_file, model, tokenizer) = load_text_model(model_path)?;
+    let runtime = load_text_model(model_path)?;
+    let tokenizer = runtime.tokenizer();
     println!("Mm AI Train Engine chat");
     println!("မင်္ဂလာပါ! မေးခွန်းမေးပါ၊ model က ဖြေပေးပါမယ်။");
     println!("model: {model_path}");
@@ -2755,7 +3015,8 @@ fn cmd_chat(args: &[String]) -> Result<()> {
         }
         let prompt = formats::qa_prompt(question);
         let prompt_tokens = tokenizer.encode(&prompt);
-        let generated = model.generate(&prompt_tokens, max_tokens, temperature, top_k, &mut rng)?;
+        let generated =
+            runtime.generate(&prompt_tokens, max_tokens, temperature, top_k, &mut rng)?;
         let answer = tokenizer.decode(&generated)?;
         // Cut anything after a hallucinated next question.
         let answer = answer

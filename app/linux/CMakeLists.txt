@@ -126,3 +126,33 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
   install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# === Rust engine (optional) ===
+# Bundle the Rust cdylib (libmm_ai_train_engine.so) into bundle/lib/
+# when it has been staged at app/native/linux/ (CI does this after
+# `cargo build --release --lib`; locally copy
+# target/release/libmm_ai_train_engine.so there, or point the
+# MMTE_NATIVE_LIB environment variable at the library). The bundle
+# RPATH is $ORIGIN/lib (see top of this file), so the loader finds
+# it next to libflutter_linux_gtk.so / libapp.so. When the library
+# is absent the build still succeeds and the app uses its pure-Dart
+# engine fallback (see app/lib/rust_engine.dart).
+set(MMTE_NATIVE_LIB "$ENV{MMTE_NATIVE_LIB}")
+if(NOT MMTE_NATIVE_LIB)
+  set(MMTE_NATIVE_LIB
+    "${CMAKE_CURRENT_SOURCE_DIR}/../native/linux/libmm_ai_train_engine.so")
+endif()
+# Re-run configure when the staged library appears/disappears, so
+# staging it after a first build does not need a manual cache wipe.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${MMTE_NATIVE_LIB}")
+if(EXISTS "${MMTE_NATIVE_LIB}")
+  message(STATUS "Bundling Rust engine: ${MMTE_NATIVE_LIB}")
+  install(FILES "${MMTE_NATIVE_LIB}"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+else()
+  message(STATUS
+    "Rust engine not staged at ${MMTE_NATIVE_LIB}; "
+    "building without it (pure-Dart fallback)")
+endif()

@@ -158,7 +158,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "train-text",
-        help: "Train a tiny GPT on text/Q&A data",
+        help: "Train a tiny GPT/llama text model",
         positional: &[],
         flags: &[
             flag(
@@ -194,6 +194,19 @@ pub const COMMANDS: &[CommandSpec] = &[
                 "Gradient clipping max norm, 0 = off",
                 ValueKind::Free,
             ),
+            flag(
+                "arch",
+                "Text architecture",
+                ValueKind::Choices(&["mmte", "llama"]),
+            ),
+            flag(
+                "ffn-dim",
+                "SwiGLU hidden width (llama arch)",
+                ValueKind::Free,
+            ),
+            flag("kv-heads", "Key/value heads (llama arch)", ValueKind::Free),
+            flag("rope-theta", "RoPE theta (llama arch)", ValueKind::Free),
+            flag("rms-eps", "RMSNorm epsilon (llama arch)", ValueKind::Free),
             CONFIG_FLAG,
         ],
     },

@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v1.0.0 · App 1.7.0**
+**Engine v1.1.0 · App 1.8.0**
 
 ## English
 
@@ -16,6 +16,8 @@ account, no network needed for training or prediction.
 6. [Bots: terminal, web, Telegram](en/06-bots.md) — `bot`, `serve`, `telegram`
 7. [Flutter app](en/07-flutter-app.md) — Train page, Bot page, model library, settings
 8. [Rust API and FFI](en/08-rust-api-ffi.md) — use the engine as a library, C ABI `mmte_*`
+9. [GGUF and llama.cpp compatibility](en/09-llama-gguf.md) — why current GPT models cannot convert to a `llama` GGUF, and the roadmap
+10. [Android release signing](en/10-signing.md) — keystore, `key.properties`, signed APK/AAB, backup, Play + CI notes
 
 ## မြန်မာ
 
@@ -27,10 +29,12 @@ account, no network needed for training or prediction.
 6. [Bot များ — terminal, web, Telegram](my/06-bots.md) — `bot`, `serve`, `telegram`
 7. [Flutter app](my/07-flutter-app.md) — Train page, Bot page, model library, settings
 8. [Rust API နှင့် FFI](my/08-rust-api-ffi.md) — engine ကို library အနေနဲ့ သုံးခြင်း, C ABI `mmte_*`
+9. [GGUF နှင့် llama.cpp ကိုက်ညီမှု](my/09-llama-gguf.md) — လက်ရှိ GPT model များ `llama` GGUF သို့ ဘာကြောင့် ပြောင်း၍မရသနည်း၊ roadmap
+10. [Android release signing](my/10-signing.md) — keystore, `key.properties`, signed APK/AAB, backup, Play + CI မှတ်ချက်
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v1.0.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v1.1.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

@@ -272,3 +272,76 @@ fn train_work_budget_rejects_phone_hanging_combination() {
     assert!(reply.contains("\"ok\":false"), "{reply}");
     assert!(reply.contains("too large for on-device"), "{reply}");
 }
+
+#[test]
+fn train_llama_arch_round_trip_gguf_answers_chat() {
+    let request = format!(
+        "{{\"data\": {}, \"format\": \"qa\", \"arch\": \"llama\", \"epochs\": 80, \
+          \"lr\": 0.005, \"d_model\": 32, \"n_layer\": 2, \"n_head\": 4, \
+          \"context\": 64, \"merges\": 128, \"seed\": 42}}",
+        json_escape(QA_DATA)
+    );
+    let reply = call_train(&request);
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    // The reply echoes the architecture actually trained (the app
+    // refuses a mismatch from an older native build).
+    assert!(reply.contains("\"arch\":\"llama\""), "{reply}");
+    assert!(
+        num_field(&reply, "loss_last") < num_field(&reply, "loss_first") * 0.5,
+        "{reply}"
+    );
+
+    // The base64 payload is a llama-architecture GGUF.
+    let bytes = gguf_bytes(&reply);
+    assert_eq!(&bytes[0..4], b"GGUF");
+    let parsed = mm_ai_train_engine::gguf::parse_gguf_bytes(&bytes).unwrap();
+    assert_eq!(
+        mm_ai_train_engine::gguf::architecture(&parsed),
+        Some("llama")
+    );
+
+    // Info + chat accept it exactly like an mmte-gpt GGUF, with the
+    // architecture named once.
+    let info = call_info(&bytes);
+    assert!(info.contains("\"kind\":\"text\""), "{info}");
+    assert!(info.contains("\"architecture\":\"llama\""), "{info}");
+    assert_eq!(info.matches("\"architecture\"").count(), 1, "{info}");
+    assert!(info.contains("\"is_text\":true"), "{info}");
+
+    let chat = call_chat(&bytes, "What is the capital of Myanmar?");
+    assert!(chat.contains("Naypyidaw"), "chat reply: {chat}");
+    let chat = call_chat(&bytes, "မင်္ဂလာပါ");
+    assert!(chat.contains("\"answer\""), "chat reply: {chat}");
+}
+
+#[test]
+fn train_arch_absent_is_mmte_and_bogus_arch_errors() {
+    // Absent arch: mmte, echoed as such.
+    let request = format!(
+        "{{\"data\": {}, \"format\": \"qa\", \"epochs\": 2, \"d_model\": 16, \
+          \"n_layer\": 1, \"n_head\": 2, \"context\": 32, \"merges\": 32}}",
+        json_escape(QA_DATA)
+    );
+    let reply = call_train(&request);
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    assert!(reply.contains("\"arch\":\"mmte\""), "{reply}");
+    let parsed = mm_ai_train_engine::gguf::parse_gguf_bytes(&gguf_bytes(&reply)).unwrap();
+    assert_eq!(
+        mm_ai_train_engine::gguf::architecture(&parsed),
+        Some("mmte-gpt")
+    );
+
+    for request in [
+        "{\"data\": \"hello world\", \"arch\": \"bogus\"}",
+        "{\"data\": \"hello world\", \"arch\": 42}",
+        // Llama-only fields with mmte arch: never silently ignored.
+        "{\"data\": \"hello world\", \"ffn_dim\": 96}",
+        "{\"data\": \"hello world\", \"arch\": \"mmte\", \"kv_heads\": 2}",
+    ] {
+        let reply = call_train(request);
+        assert!(reply.contains("\"ok\":false"), "{request} -> {reply}");
+        assert!(reply.contains("\"error\""), "{request} -> {reply}");
+    }
+    let reply = call_train("{\"data\": \"hello world\", \"arch\": \"bogus\"}");
+    assert!(reply.contains("mmte") && reply.contains("llama"), "{reply}");
+}

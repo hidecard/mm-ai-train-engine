@@ -7,17 +7,21 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use mm_ai_train_engine::checkpoint::{AnyModelFile, ImageModelFile, ModelFile, TextModelFile};
+use mm_ai_train_engine::checkpoint::{
+    AnyModelFile, ImageModelFile, LlamaModelFile, ModelFile, TextModelFile,
+};
 use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::error::Result;
-use mm_ai_train_engine::gpt::{Gpt, GptConfig};
+use mm_ai_train_engine::formats::qa_prompt;
+use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
+use mm_ai_train_engine::llama::{Llama, LlamaConfig};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::rng::Rng;
 use mm_ai_train_engine::serve::{spawn_server, ServeConfig, ServerHandle};
 use mm_ai_train_engine::telegram::{
     handle_update_json, poll_once, CurlTransport, TelegramBot, TelegramTransport,
 };
-use mm_ai_train_engine::tokenizer::Tokenizer;
+use mm_ai_train_engine::tokenizer::{Tokenizer, EOS_ID};
 
 // ------------------------------------------------------------ model fixtures
 
@@ -79,6 +83,47 @@ fn text_model() -> AnyModelFile {
         final_loss: 1.0,
         train_tokens: 100,
         params: gpt.params().to_vec(),
+    })
+}
+
+fn llama_model() -> AnyModelFile {
+    // Trained tiny llama on two Q&A pairs (masked prompts, like the
+    // CLI), so /api/chat and telegram can assert a real answer.
+    let pairs = [
+        ("What is the capital of Myanmar?", "Naypyidaw."),
+        ("Hello", "Hello! How are you?"),
+    ];
+    let corpus = pairs
+        .iter()
+        .map(|(q, a)| format!("{}\nAnswer: {a}", qa_prompt(q)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokenizer = Tokenizer::train(&corpus, 384).unwrap();
+    let sequences: Vec<MaskedSequence> = pairs
+        .iter()
+        .cycle()
+        .take(8)
+        .map(|(q, a)| {
+            let prompt = tokenizer.encode(&qa_prompt(q));
+            let prompt_len = prompt.len();
+            let mut seq = prompt;
+            seq.extend(tokenizer.encode(&format!(" {a}")));
+            seq.push(EOS_ID);
+            MaskedSequence::with_prompt_len(seq, prompt_len).unwrap()
+        })
+        .collect();
+    let config = LlamaConfig::new(tokenizer.vocab_size(), 64, 32, 2, 4);
+    let mut llama = Llama::new(config, &mut Rng::new(42)).unwrap();
+    let train_tokens: usize = sequences.iter().map(|s| s.tokens.len()).sum();
+    let final_loss = llama
+        .train_on_masked_sequences(&sequences, 80, 0.005, 42, |_, _| {})
+        .unwrap();
+    AnyModelFile::Llama(LlamaModelFile {
+        config,
+        merges: tokenizer.merges().to_vec(),
+        final_loss: Some(final_loss),
+        train_tokens: Some(train_tokens),
+        params: llama.params().to_vec(),
     })
 }
 
@@ -288,6 +333,44 @@ fn text_server_info_chat_and_wrong_kind() {
     let (status, _, body) = post_json(addr, "/api/predict", "{\"features\":[1,2]}");
     assert_eq!(status, 400, "body: {body}");
     assert!(body.contains("text"), "body: {body}");
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn llama_server_info_chat_and_telegram_answer() {
+    let model = llama_model();
+
+    // Telegram inherits the same runtime: a real answer, not guidance.
+    let (chat_id, reply) =
+        handle_update_json(&model, &update(1, 99, "What is the capital of Myanmar?")).unwrap();
+    assert_eq!(chat_id, 99);
+    assert!(reply.contains("Naypyidaw"), "telegram reply: {reply}");
+
+    let server = start(model);
+    let addr = server.addr();
+
+    let (status, _, body) = get(addr, "/api/info");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"kind\":\"text\""), "body: {body}");
+    assert!(body.contains("\"architecture\":\"llama\""), "body: {body}");
+    assert!(
+        body.contains("\"name\":\"tiny llama text model\""),
+        "body: {body}"
+    );
+
+    let (status, _, body) = post_json(
+        addr,
+        "/api/chat",
+        "{\"message\":\"What is the capital of Myanmar?\",\"temperature\":0}",
+    );
+    assert_eq!(status, 200, "body: {body}");
+    assert!(body.contains("Naypyidaw"), "body: {body}");
+
+    // Predict-on-text still a clear 400 naming both architectures.
+    let (status, _, body) = post_json(addr, "/api/predict", "{\"features\":[1,2]}");
+    assert_eq!(status, 400, "body: {body}");
+    assert!(body.contains("mmte-gpt/llama"), "body: {body}");
 
     server.shutdown().unwrap();
 }

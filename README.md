@@ -16,7 +16,7 @@ Train small models on your own data, on your own machine:
 - **Flutter app** (Android / Windows / macOS / Linux) with a Train page and
   a Bot page; models move freely between app and CLI
 
-Engine **v1.0.0** · App **1.7.0** · MIT license
+Engine **v1.1.0** · App **1.8.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -128,6 +128,8 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 6. [Bots: terminal/web/Telegram](docs/en/06-bots.md) · [Bot များ](docs/my/06-bots.md)
 7. [Flutter app](docs/en/07-flutter-app.md) · [Flutter app](docs/my/07-flutter-app.md)
 8. [Rust API + FFI](docs/en/08-rust-api-ffi.md) · [Rust API နှင့် FFI](docs/my/08-rust-api-ffi.md)
+9. [GGUF + llama.cpp](docs/en/09-llama-gguf.md) · [GGUF + llama.cpp](docs/my/09-llama-gguf.md)
+10. [Android release signing](docs/en/10-signing.md) · [Android release signing](docs/my/10-signing.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 
@@ -136,7 +138,8 @@ Release history: [CHANGELOG.md](CHANGELOG.md)
 - **GGUF is a container, our architecture is custom** (`mmte-mlp` /
   `mmte-gpt` / `mmte-cnn`): llama.cpp and other GGUF runners will **not**
   run these files — this engine reads and writes them. We do not claim
-  llama.cpp compatibility.
+  llama.cpp compatibility; why conversion is not possible for current
+  GPT models is documented in `docs/en/09-llama-gguf.md`.
 - **The GPT is tiny** (default ~170k parameters, CPU): it memorizes /
   pattern-matches your data for learning and small personal datasets.
   It is not an LLM.
@@ -145,8 +148,10 @@ Release history: [CHANGELOG.md](CHANGELOG.md)
 - **Image model input is small grayscale** (no color channels, no
   augmentation, fixed two-conv architecture). Arithmetic/12-bit/CMYK
   JPEGs give a clear error.
-- **Android APK is debug-signed**, so Android shows the "install from
-  unknown source" prompt; verify downloads against `SHA256SUMS`.
+- **Android APK is debug-signed** until the owner creates a keystore
+  (signing wiring + guide: `docs/en/10-signing.md`), so Android shows
+  the "install from unknown source" prompt; verify downloads against
+  `SHA256SUMS`.
 - **SQLite**: main file only (no WAL), UTF-8 only, no WITHOUT ROWID.
   **PDF**: no OCR, no ToUnicode CMap/custom font encodings, no decryption.
   **ONNX**: MLP-only export, normalization not in the graph, not yet

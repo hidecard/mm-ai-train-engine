@@ -9,3 +9,13 @@ smoke-model.*
 # Generated Rust FFI native libraries (scripts/build-ffi.sh / CI)
 /app/android/app/src/main/jniLibs/
 *.gguf
+
+# Android release signing secrets — never commit (docs/en/10-signing.md)
+**/key.properties
+*.jks
+*.keystore
+!**/key.properties.example
+
+# Staged desktop Rust FFI libraries (CI / local staging for the
+# Windows/macOS/Linux bundles; built from source, never committed)
+/app/native/

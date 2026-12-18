@@ -4,6 +4,38 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.1.0
+
+App image training, desktop engine bundling, signing readiness.
+Engine 1.1.0, app 1.8.0.
+
+- Flutter app: Image mode on the Train page — name 2+ classes, pick
+  multiple PNG/JPEG/PGM/PPM images per class, train a tiny CNN
+  on-device through the Rust engine (new FFI `mmte_train_image_json`
+  / `mmte_predict_image_json`, hard caps, background isolate), Save
+  GGUF / Save to library / Use in Bot; the Bot page predicts a picked
+  image with per-class probabilities. Model library now has an Image
+  kind. Without the Rust library the app explains instead of faking a
+  Dart CNN.
+- Desktop: Windows/macOS/Linux Flutter builds bundle the Rust cdylib
+  when it is staged (`app/native/<platform>/`), and the app loader
+  resolves it relative to the executable; builds without the library
+  still succeed with the Dart-engine fallback. CI/release workflows
+  build and verify the bundled desktop apps.
+- Android signing readiness: release builds use
+  `app/android/key.properties` when present (incomplete config fails
+  loudly), otherwise fall back to debug signing exactly as before.
+  Guide in `docs/en/10-signing.md` / `docs/my/10-signing.md`; no
+  keystore or secret is committed — creating one is the owner's step.
+- GGUF/llama.cpp: researched and documented
+  (`docs/en/09-llama-gguf.md`) — current GPT models cannot be
+  converted losslessly to a llama.cpp `llama` GGUF (learned
+  positions vs RoPE, LayerNorm vs RMSNorm, GELU MLP vs SwiGLU,
+  biases, tokenizer), so no such export is shipped. New
+  `inspect --llama-compat true` prints the measured per-model
+  blockers and `export --format gguf-llama` refuses with the same
+  report instead of writing a file that would compute garbage.
+
 ## v1.0.0
 
 Stability and documentation release. Engine 1.0.0, app 1.7.0.

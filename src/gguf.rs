@@ -10,6 +10,17 @@
 //! runners will NOT run these files yet — only this engine reads them
 //! back. The container is real GGUF v3; the architecture is ours.
 //!
+//! Why the text model cannot simply be relabelled
+//! `general.architecture = "llama"`: our GPT uses learned position
+//! embeddings, LayerNorm (mean subtraction + bias), a two-matrix GELU
+//! MLP and biases on every projection, while llama.cpp's `llama`
+//! architecture computes RoPE positions, RMSNorm (no mean, no bias),
+//! a three-matrix SwiGLU FFN and no biases. Several tensor *shapes*
+//! coincide, so a relabelled file could load and then compute a
+//! different function — garbage, not compatibility. See
+//! [`llama_compat_report`] for the measured per-model blockers and
+//! `docs/en/09-llama-gguf.md` for the full mapping and roadmap.
+//!
 //! Layout written (all little-endian):
 //! ```text
 //! magic "GGUF", version u32 = 3, tensor_count u64, metadata_kv_count u64
@@ -50,6 +61,7 @@ const Q8_0_BLOCK_VALUES: usize = 32;
 const Q8_0_BLOCK_BYTES: usize = 34;
 
 // GGUF metadata value types.
+const T_INT32: u32 = 5;
 const T_UINT32: u32 = 4;
 const T_FLOAT32: u32 = 6;
 const T_BOOL: u32 = 7;
@@ -69,6 +81,10 @@ pub enum MetaValue {
     Str(String),
     ArrayStr(Vec<String>),
     ArrayU32(Vec<u32>),
+    /// Signed 32-bit array (GGUF element type 5). This is the type
+    /// llama.cpp expects for `tokenizer.ggml.token_type`; writing
+    /// that key as a `uint32` array is not equivalent.
+    ArrayI32(Vec<i32>),
     ArrayF32(Vec<f32>),
 }
 
@@ -108,6 +124,12 @@ impl MetaValue {
     pub fn as_u32_array(&self) -> Option<&[u32]> {
         match self {
             MetaValue::ArrayU32(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_i32_array(&self) -> Option<&[i32]> {
+        match self {
+            MetaValue::ArrayI32(v) => Some(v),
             _ => None,
         }
     }
@@ -223,6 +245,14 @@ fn write_value(buf: &mut Vec<u8>, value: &MetaValue) {
         MetaValue::ArrayU32(items) => {
             buf.extend_from_slice(&T_ARRAY.to_le_bytes());
             buf.extend_from_slice(&T_UINT32.to_le_bytes());
+            buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                buf.extend_from_slice(&item.to_le_bytes());
+            }
+        }
+        MetaValue::ArrayI32(items) => {
+            buf.extend_from_slice(&T_ARRAY.to_le_bytes());
+            buf.extend_from_slice(&T_INT32.to_le_bytes());
             buf.extend_from_slice(&(items.len() as u64).to_le_bytes());
             for item in items {
                 buf.extend_from_slice(&item.to_le_bytes());
@@ -671,7 +701,14 @@ impl Reader<'_> {
                         }
                         MetaValue::ArrayF32(items)
                     }
-                    T_UINT32 | 0 | 1 | 2 | 3 | 5 => {
+                    T_INT32 => {
+                        let mut items = Vec::with_capacity((count as usize).min(1024));
+                        for _ in 0..count {
+                            items.push(self.u32()? as i32);
+                        }
+                        MetaValue::ArrayI32(items)
+                    }
+                    T_UINT32 | 0 | 1 | 2 | 3 => {
                         let mut items = Vec::with_capacity((count as usize).min(1024));
                         for _ in 0..count {
                             match self.value(elem_type, depth + 1)? {
@@ -1140,6 +1177,211 @@ pub fn quantization(file: &GgufFile) -> Option<&str> {
     file.metadata
         .get("mmte.quantization")
         .and_then(|v| v.as_str())
+}
+
+// ------------------------------------------- llama.cpp compatibility spike
+//
+// Result of the v1.1 spike (docs/en/09-llama-gguf.md): a trained
+// `mmte-gpt` model cannot be converted losslessly into a llama.cpp
+// `llama`-architecture GGUF, because the two architectures compute
+// different functions (learned positions vs RoPE, LayerNorm vs
+// RMSNorm, two-matrix GELU MLP vs three-matrix SwiGLU, biases vs
+// none). Relabelling would produce a file that may load but computes
+// garbage, so this engine deliberately does not offer such an export.
+// What it offers instead is a measured report of exactly what blocks
+// conversion for a given model, so a future CLI flag can fail honestly
+// with reasons instead of writing a misleading file. Genuine
+// compatibility requires training a llama-shaped model natively
+// (roadmap in the doc), at which point the exact-copy tensors and
+// metadata listed in the report carry over unchanged.
+
+/// One reason a model cannot be exported as llama-architecture GGUF.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlamaBlocker {
+    /// Component name, e.g. `"positions"`, `"normalization"`, `"ffn"`,
+    /// `"biases"`, `"tokenizer"`.
+    pub component: &'static str,
+    /// What this engine's GPT does, with measured values from the model.
+    pub ours: String,
+    /// What llama.cpp's `llama` architecture computes instead.
+    pub llama: &'static str,
+    /// Why no weight copying can bridge the two.
+    pub why: &'static str,
+}
+
+/// Measured llama.cpp-compatibility report for one text model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlamaCompatReport {
+    /// True only if a lossless llama-architecture export exists.
+    /// Always `false` for the current `mmte-gpt` architecture.
+    pub convertible: bool,
+    /// Tensors/metadata that would copy byte-for-byte into a
+    /// llama-shaped model (`"tok_emb -> token_embd.weight"`, ...).
+    pub exact_copies: Vec<String>,
+    /// Every architectural blocker found, in computation order.
+    pub blockers: Vec<LlamaBlocker>,
+}
+
+impl LlamaCompatReport {
+    /// Human-readable multi-line summary (CLI / error messages).
+    pub fn summary(&self) -> String {
+        let mut out = String::new();
+        if self.convertible {
+            out.push_str("llama.cpp GGUF export: convertible\n");
+        } else {
+            out.push_str(
+                "llama.cpp GGUF export: NOT convertible losslessly \
+                 (mmte-gpt and llama compute different functions)\n",
+            );
+        }
+        if !self.exact_copies.is_empty() {
+            out.push_str("would copy exactly:\n");
+            for copy in &self.exact_copies {
+                out.push_str(&format!("  - {copy}\n"));
+            }
+        }
+        if !self.blockers.is_empty() {
+            out.push_str("blockers:\n");
+            for blocker in &self.blockers {
+                out.push_str(&format!(
+                    "  - {}: ours {}; llama {}; {}\n",
+                    blocker.component, blocker.ours, blocker.llama, blocker.why
+                ));
+            }
+        }
+        out.push_str("see docs/en/09-llama-gguf.md for the mapping and roadmap");
+        out
+    }
+}
+
+fn param_max_abs(model: &TextModelFile, pred: impl Fn(&str) -> bool) -> f32 {
+    model
+        .params
+        .iter()
+        .filter(|p| pred(&p.name))
+        .flat_map(|p| p.data.iter())
+        .filter(|v| v.is_finite())
+        .fold(0.0f32, |acc, v| acc.max(v.abs()))
+}
+
+/// Measure why `model` can or cannot be exported as a llama.cpp
+/// `llama`-architecture GGUF. Never writes anything; see the module
+/// docs and `docs/en/09-llama-gguf.md` for the full analysis.
+pub fn llama_compat_report(model: &TextModelFile) -> LlamaCompatReport {
+    let cfg = model.config;
+    let d = cfg.d_model;
+    let mut exact_copies = vec![
+        "tok_emb -> token_embd.weight".to_string(),
+        "head.weight -> output.weight (untied output is supported)".to_string(),
+        format!(
+            "config -> llama.context_length={}, llama.embedding_length={d}, \
+             llama.block_count={}, llama.attention.head_count={}, \
+             llama.attention.head_count_kv={} (MHA is the kv=heads case of GQA)",
+            cfg.context, cfg.n_layer, cfg.n_head, cfg.n_head
+        ),
+        "Q8_0/Q4_0 tensor block formats are already ggml's".to_string(),
+    ];
+    for layer in 0..cfg.n_layer {
+        for (ours, llama) in [
+            ("attn.q", "attn_q"),
+            ("attn.k", "attn_k"),
+            ("attn.v", "attn_v"),
+            ("attn.proj", "attn_output"),
+        ] {
+            exact_copies.push(format!(
+                "block{layer}.{ours}.weight -> blk.{layer}.{llama}.weight"
+            ));
+        }
+    }
+
+    let ln_bias_max = param_max_abs(model, |name| {
+        name.contains(".ln1.bias") || name.contains(".ln2.bias") || name == "ln_f.bias"
+    });
+    let proj_bias_max = param_max_abs(model, |name| {
+        name.ends_with(".bias") && !name.contains(".ln") && name != "ln_f.bias"
+    });
+    let blockers = vec![
+        LlamaBlocker {
+            component: "positions",
+            ours: format!(
+                "learned pos_emb table [{}, {d}] added to token embeddings",
+                cfg.context
+            ),
+            llama: "RoPE rotation of Q/K per head (llama.rope.freq_base, \
+                    llama.rope.dimension_count); no position tensor exists",
+            why: "dropping pos_emb changes every hidden state; no RoPE \
+                  setting reproduces an arbitrary learned table",
+        },
+        LlamaBlocker {
+            component: "normalization",
+            ours: format!(
+                "pre-LN LayerNorm (mean subtraction, weight + bias, eps 1e-5; \
+                 max |norm bias| = {ln_bias_max:.6})"
+            ),
+            llama: "pre-LN RMSNorm (no mean subtraction, weight only, \
+                    llama.attention.layer_norm_rms_epsilon)",
+            why: "copying the weight into attn_norm/ffn_norm/output_norm \
+                  keeps the shape but changes the function",
+        },
+        LlamaBlocker {
+            component: "ffn",
+            ours: format!(
+                "two-matrix GELU MLP: mlp.fc [{d}, {}] -> GELU -> mlp.proj [{}, {d}]",
+                4 * d,
+                4 * d
+            ),
+            llama: "three-matrix SwiGLU: ffn_gate + ffn_up -> silu(gate)*up \
+                    -> ffn_down (llama.feed_forward_length)",
+            why: "no gate/up/down weights compute GELU(fc(x)) exactly; \
+                  the third matrix has no source",
+        },
+        LlamaBlocker {
+            component: "biases",
+            ours: format!(
+                "bias on every attention/MLP projection and the output head \
+                 (max |bias| = {proj_bias_max:.6})"
+            ),
+            llama: "no bias tensors in the llama architecture",
+            why: "dropping trained biases changes the function; even \
+                  all-zero biases would leave the blockers above",
+        },
+        LlamaBlocker {
+            component: "tokenizer",
+            ours: format!(
+                "byte-level BPE, {} merges over raw byte ids, own \
+                 pre-tokenizer (leading whitespace + non-whitespace chunk, \
+                 32-byte cap), <eos> id 256, no BOS",
+                model.merges.len()
+            ),
+            llama: "tokenizer.ggml.model \"llama\" (SentencePiece unigram) or \
+                    \"gpt2\" (BPE with a fixed pre-tokenizer regex from \
+                    llama.cpp's built-in list), tokens + token_type (i32) \
+                    + bos/eos ids",
+            why: "merge ranks are not unigram scores, and no built-in \
+                  pre-tokenizer matches our chunking, so the same text \
+                  can tokenize to different ids than training used",
+        },
+    ];
+
+    LlamaCompatReport {
+        convertible: false,
+        exact_copies,
+        blockers,
+    }
+}
+
+/// Guard for a future `export --llama`-style CLI flag: succeeds only
+/// if a lossless llama-architecture export exists for `model`, which
+/// it does not for the current `mmte-gpt` architecture. The error
+/// carries the measured blockers instead of writing a file that
+/// loads in llama.cpp but computes garbage.
+pub fn check_llama_exportable(model: &TextModelFile) -> Result<()> {
+    let report = llama_compat_report(model);
+    if report.convertible {
+        Ok(())
+    } else {
+        err(report.summary())
+    }
 }
 
 #[cfg(test)]

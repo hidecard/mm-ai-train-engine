@@ -5,7 +5,8 @@
 //!   this library. Do NOT free them. The `mmte_last_error` pointer is
 //!   valid until the next `mmte_*` call on the same thread.
 //! - [`mmte_predict_json`], [`mmte_chat_json`],
-//!   [`mmte_model_info_json`] and [`mmte_train_text_json`] return
+//!   [`mmte_model_info_json`], [`mmte_train_text_json`],
+//!   [`mmte_train_image_json`] and [`mmte_predict_image_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -26,7 +27,8 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::checkpoint::{parse_model_json, AnyModelFile, TextModelFile};
+use crate::checkpoint::{parse_model_json, AnyModelFile, ImageModelFile, TextModelFile};
+use crate::cnn::{Cnn, CnnConfig};
 use crate::formats::{
     object_field, parse_json_document, qa_prompt, text_records_from_jsonl_str, Json, TextDocument,
 };
@@ -35,6 +37,7 @@ use crate::gguf::{
     write_gguf_bytes, MetaValue,
 };
 use crate::gpt::{Gpt, GptConfig, MaskedSequence};
+use crate::image::{parse_image, ImageDataset};
 use crate::rng::Rng;
 use crate::serve::{ModelRuntime, CHAT_MAX_TOKENS, CHAT_TEMPERATURE, CHAT_TOP_K};
 use crate::tokenizer::{Tokenizer, BASE_VOCAB, EOS_ID};
@@ -76,7 +79,9 @@ pub extern "C" fn mmte_last_error() -> *const c_char {
 }
 
 /// Free a string returned by [`mmte_predict_json`], [`mmte_chat_json`],
-/// [`mmte_model_info_json`] or [`mmte_train_text_json`]. Null is a no-op. Freeing any other
+/// [`mmte_model_info_json`], [`mmte_train_text_json`],
+/// [`mmte_train_image_json`] or [`mmte_predict_image_json`]. Null is a
+/// no-op. Freeing any other
 /// pointer (or freeing twice) is undefined behaviour, as with C `free`.
 #[no_mangle]
 pub extern "C" fn mmte_free_string(ptr: *mut c_char) {
@@ -849,6 +854,724 @@ pub extern "C" fn mmte_train_text_json(input_json: *const c_char) -> *mut c_char
 fn train_error_json(message: &str) -> String {
     set_last_error(message);
     format!("{{\"ok\":false,\"error\":{}}}", json_escape(message))
+}
+
+// ------------------------------------------------------- image train/predict
+
+/// Largest whole input JSON accepted by [`mmte_train_image_json`]:
+/// the base64 images (16 MiB decoded = ~21.3 MiB of base64) plus
+/// JSON overhead. Bounds the parser before any image is decoded.
+const MAX_IMAGE_TRAIN_INPUT_BYTES: usize = 24 * 1024 * 1024;
+/// Largest total decoded image bytes in one training request.
+/// Bigger datasets are a clear error, never silently dropped —
+/// train them with the CLI (`mm-ai-train train-image`) instead.
+/// This is an honest on-device limit: every image is decoded,
+/// resized and held in memory on the phone/desktop CPU.
+const MAX_IMAGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Largest single image (decoded bytes) accepted for training or
+/// prediction. Phone photos are usually well under this; a bigger
+/// file should be resized first or trained with the CLI.
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Class-count and image-count ceilings for on-device training.
+const MAX_IMAGE_CLASSES: usize = 20;
+const MAX_TRAIN_IMAGES: usize = 500;
+/// Decoded-dimension ceilings: a side over 4096 px or over 8
+/// megapixels total is rejected after decoding (the PNG/JPEG/PNM
+/// decoders have their own larger internal caps; these tighter
+/// ones bound the f32 pixel buffer a phone must hold). Images are
+/// resized to the model's small square input either way, so huge
+/// originals buy nothing here.
+const MAX_IMAGE_DIMENSION: usize = 4096;
+const MAX_IMAGE_PIXELS: usize = 8 * 1024 * 1024;
+/// On-device hyper-parameter ceilings for
+/// [`mmte_train_image_json`]. Values outside a range are clamped
+/// into it (the reply echoes the values actually run), mirroring
+/// [`mmte_train_text_json`]; the byte/count/work caps above are
+/// the hard errors, so training data is never silently dropped.
+const MAX_IMAGE_EPOCHS: usize = 100;
+const MAX_IMAGE_SIZE: usize = 32;
+const MAX_IMAGE_CHANNELS1: usize = 16;
+const MAX_IMAGE_CHANNELS2: usize = 32;
+/// Work budget, in "image-epochs" scaled to the default model
+/// (16x16 input, channels 8/16): `epochs * images * (size/16)^2 *
+/// (channels1 + channels1*channels2/4) / 40`, where the channel
+/// term tracks the two convolutions' multiply counts. The
+/// individual ceilings can combine into a very long phone run
+/// (500 images x 100 epochs at 32x32), so a request over this
+/// budget is a clear error asking for fewer epochs / images or a
+/// smaller model, rather than a run that appears hung. The app
+/// defaults (tens of images, 30 epochs, 16x16) use a few percent.
+const MAX_IMAGE_TRAIN_WORK: f64 = 40_000.0;
+
+/// Decode standard base64 (RFC 4648; padding optional, no
+/// whitespace or `data:` prefix — the app sends raw
+/// `base64Encode` output). `what` names the value in errors, and
+/// `max_bytes` is checked from the encoded length *before*
+/// allocating, so an oversized string fails without a big buffer.
+fn base64_decode(text: &str, what: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{what}: empty base64 string"));
+    }
+    // 4 base64 chars encode at most 3 bytes.
+    if text.len() / 4 * 3 > max_bytes {
+        return Err(format!(
+            "{what}: image is over the {max_bytes}-byte limit \
+             ({} base64 characters); resize it smaller or use the \
+             CLI (mm-ai-train train-image)",
+            text.len()
+        ));
+    }
+    fn value(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 {
+        return Err(format!("{what}: invalid base64 (too much padding)"));
+    }
+    let body = &bytes[..bytes.len() - padding];
+    if body.len() % 4 == 1 {
+        return Err(format!("{what}: invalid base64 length"));
+    }
+    let mut out = Vec::with_capacity(body.len() / 4 * 3 + 3);
+    let mut accumulator: u32 = 0;
+    let mut bits = 0u32;
+    for &byte in body {
+        let digit = value(byte)
+            .ok_or_else(|| format!("{what}: invalid base64 character {:?}", byte as char))?;
+        accumulator = (accumulator << 6) | digit;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+        }
+    }
+    if out.len() > max_bytes {
+        return Err(format!(
+            "{what}: image is {} bytes, over the {max_bytes}-byte limit",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Decode one base64 image (PNG/JPEG/PGM/PPM, format sniffed from
+/// the bytes, EXIF orientation applied — the same
+/// [`crate::image::parse_image`] the CLI uses), enforce the
+/// dimension caps, and resize to the model's square grayscale
+/// input. Colour is converted to grayscale and the aspect ratio
+/// is squashed to square, exactly like CLI `train-image`.
+fn decode_image_for_model(
+    base64: &str,
+    what: &str,
+    size: usize,
+) -> Result<(Vec<f32>, usize), String> {
+    let bytes = base64_decode(base64, what, MAX_IMAGE_BYTES)?;
+    let byte_len = bytes.len();
+    let image = parse_image(&bytes).map_err(|e| {
+        format!(
+            "{what}: cannot decode image ({e}); use PNG, JPEG, \
+             PGM (P2/P5) or PPM (P3/P6)"
+        )
+    })?;
+    if image.width > MAX_IMAGE_DIMENSION
+        || image.height > MAX_IMAGE_DIMENSION
+        || image.width * image.height > MAX_IMAGE_PIXELS
+    {
+        return Err(format!(
+            "{what}: image is {}x{}, over the on-device limit of \
+             {MAX_IMAGE_DIMENSION}px per side / {} megapixels; \
+             resize it smaller first",
+            image.width,
+            image.height,
+            MAX_IMAGE_PIXELS / (1024 * 1024)
+        ));
+    }
+    Ok((image.resized_square(size).pixels, byte_len))
+}
+
+/// Stratified train/validation split, mirroring CLI
+/// `train-image`: per class, a seeded shuffle sends `fraction`
+/// to validation; classes with fewer than 5 images stay entirely
+/// in training so validation never starves a class.
+fn split_image_dataset(
+    dataset: &ImageDataset,
+    fraction: f64,
+    seed: u64,
+) -> (ImageDataset, Option<ImageDataset>) {
+    if fraction <= 0.0 {
+        return (dataset.clone(), None);
+    }
+    let mut rng = Rng::new(seed);
+    let mut train = ImageDataset {
+        size: dataset.size,
+        class_names: dataset.class_names.clone(),
+        images: Vec::new(),
+        labels: Vec::new(),
+    };
+    let mut val = train.clone();
+    for class in 0..dataset.num_classes() {
+        let mut indices: Vec<usize> = dataset
+            .labels
+            .iter()
+            .enumerate()
+            .filter(|(_, &label)| label == class)
+            .map(|(i, _)| i)
+            .collect();
+        rng.shuffle(&mut indices);
+        let val_count = if indices.len() >= 5 {
+            ((indices.len() as f64 * fraction).round() as usize).clamp(1, indices.len() - 1)
+        } else {
+            0
+        };
+        for (position, &index) in indices.iter().enumerate() {
+            let target = if position < val_count {
+                &mut val
+            } else {
+                &mut train
+            };
+            target.images.push(dataset.images[index].clone());
+            target.labels.push(dataset.labels[index]);
+        }
+    }
+    if val.is_empty() {
+        (train, None)
+    } else {
+        (train, Some(val))
+    }
+}
+
+/// GGUF bytes for a trained image model: the same metadata
+/// `gguf::save_image_gguf` writes for a path, built here from the
+/// public gguf API so the bytes can cross the FFI boundary
+/// without a temporary file. Keep the keys in sync with
+/// `gguf::image_from_gguf`, which reads them back —
+/// `train_image_inner` round-trips through it before returning,
+/// so a drift fails loudly here, not in the app.
+fn image_gguf_bytes(model: &ImageModelFile) -> Result<Vec<u8>, String> {
+    let metadata = vec![
+        (
+            "general.architecture".into(),
+            MetaValue::Str("mmte-cnn".into()),
+        ),
+        (
+            "general.name".into(),
+            MetaValue::Str("mm-ai-train-engine image model".into()),
+        ),
+        (
+            "mmte.input_size".into(),
+            MetaValue::U32(model.config.input_size as u32),
+        ),
+        (
+            "mmte.channels1".into(),
+            MetaValue::U32(model.config.channels1 as u32),
+        ),
+        (
+            "mmte.channels2".into(),
+            MetaValue::U32(model.config.channels2 as u32),
+        ),
+        (
+            "mmte.num_classes".into(),
+            MetaValue::U32(model.config.num_classes as u32),
+        ),
+        (
+            "mmte.class_names".into(),
+            MetaValue::ArrayStr(model.class_names.clone()),
+        ),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        (
+            "mmte.has_final_accuracy".into(),
+            MetaValue::Bool(model.final_accuracy.is_some()),
+        ),
+        (
+            "mmte.final_accuracy".into(),
+            MetaValue::F64(model.final_accuracy.unwrap_or(0.0)),
+        ),
+        (
+            "mmte.train_images".into(),
+            MetaValue::U32(model.train_images as u32),
+        ),
+    ];
+    write_gguf_bytes(&metadata, &model.params).map_err(|e| e.to_string())
+}
+
+fn train_image_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_IMAGE_TRAIN_INPUT_BYTES {
+        return Err(format!(
+            "train request is {} bytes, over the \
+             {MAX_IMAGE_TRAIN_INPUT_BYTES}-byte limit; use fewer or \
+             smaller images, or train with the CLI \
+             (mm-ai-train train-image)",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json).map_err(|e| format!("train request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("train request: expected a JSON object".into()),
+    };
+    let class_items = match object_field(entries, "classes") {
+        Some(Json::Arr(items)) => items,
+        Some(_) => {
+            return Err("train request: \"classes\" must be an array of \
+                 {\"name\": \"...\", \"images\": [\"<base64>\", ...]}"
+                .into())
+        }
+        None => return Err("train request: \"classes\" is required".into()),
+    };
+    if class_items.len() < 2 {
+        return Err(format!(
+            "train request: need at least 2 classes, got {}; \
+             name 2 or more classes with images each",
+            class_items.len()
+        ));
+    }
+    if class_items.len() > MAX_IMAGE_CLASSES {
+        return Err(format!(
+            "train request: {} classes, over the on-device limit \
+             of {MAX_IMAGE_CLASSES} classes",
+            class_items.len()
+        ));
+    }
+    // Class names + image lists first (counts checked before any
+    // decoding, so an oversized request fails fast).
+    let mut class_names: Vec<String> = Vec::with_capacity(class_items.len());
+    let mut class_images: Vec<&Vec<Json>> = Vec::with_capacity(class_items.len());
+    let mut total_images = 0usize;
+    for (index, item) in class_items.iter().enumerate() {
+        let class_entries = match item {
+            Json::Obj(entries) => entries,
+            _ => {
+                return Err(format!(
+                    "train request: classes[{index}] must be an object \
+                     {{\"name\": \"...\", \"images\": [...]}}"
+                ))
+            }
+        };
+        let name = match object_field(class_entries, "name") {
+            Some(Json::Str(s)) => s.trim().to_string(),
+            Some(_) => {
+                return Err(format!(
+                    "train request: classes[{index}] \"name\" must be a string"
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "train request: classes[{index}] \"name\" is required"
+                ))
+            }
+        };
+        if name.is_empty() {
+            return Err(format!(
+                "train request: classes[{index}] name is empty — name every class"
+            ));
+        }
+        if name.chars().count() > 64 {
+            return Err(format!(
+                "train request: class name {name:?} is over 64 characters"
+            ));
+        }
+        if class_names
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!(
+                "train request: duplicate class name {name:?}; \
+                 every class needs its own name"
+            ));
+        }
+        let images = match object_field(class_entries, "images") {
+            Some(Json::Arr(items)) => items,
+            Some(_) => {
+                return Err(format!(
+                    "train request: class {name:?} \"images\" must be an \
+                     array of base64 strings"
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "train request: class {name:?} \"images\" is required"
+                ))
+            }
+        };
+        if images.is_empty() {
+            return Err(format!(
+                "train request: class {name:?} has no images; \
+                 add at least 1 image per class (10 or more is better)"
+            ));
+        }
+        total_images += images.len();
+        class_names.push(name);
+        class_images.push(images);
+    }
+    if total_images > MAX_TRAIN_IMAGES {
+        return Err(format!(
+            "train request: {total_images} images, over the \
+             on-device limit of {MAX_TRAIN_IMAGES} images; use \
+             fewer images or train with the CLI \
+             (mm-ai-train train-image)"
+        ));
+    }
+
+    let epochs = train_int_field(entries, "epochs", 30, 1, MAX_IMAGE_EPOCHS)?;
+    // "image_size" is the documented field; "size" is accepted as
+    // the CLI flag's name for the same knob.
+    let size = match object_field(entries, "image_size") {
+        None | Some(Json::Null) => train_int_field(entries, "size", 16, 8, MAX_IMAGE_SIZE)?,
+        _ => train_int_field(entries, "image_size", 16, 8, MAX_IMAGE_SIZE)?,
+    };
+    let channels1 = train_int_field(entries, "channels1", 8, 2, MAX_IMAGE_CHANNELS1)?;
+    let channels2 = train_int_field(entries, "channels2", 16, 2, MAX_IMAGE_CHANNELS2)?;
+    let batch_size = train_int_field(entries, "batch_size", 32, 1, 64)?;
+    let lr = match object_field(entries, "lr") {
+        None | Some(Json::Null) => 0.005f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(0.0001, 0.05) as f32,
+        Some(_) => return Err("train request: \"lr\" must be a number".into()),
+    };
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => return Err("train request: \"seed\" must be a non-negative integer".into()),
+    };
+    let val_split = match object_field(entries, "val_split") {
+        None | Some(Json::Null) => 0.2f64,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(0.0, 0.5),
+        Some(_) => return Err("train request: \"val_split\" must be a number".into()),
+    };
+    let work = epochs as f64
+        * total_images as f64
+        * (size as f64 / 16.0).powi(2)
+        * ((channels1 as f64 + channels1 as f64 * channels2 as f64 / 4.0) / 40.0);
+    if work > MAX_IMAGE_TRAIN_WORK {
+        return Err(format!(
+            "training request is too large for on-device training \
+             ({total_images} images, {epochs} epochs, {size}x{size} \
+             input, channels {channels1}/{channels2}); reduce \
+             epochs, images or model size, or train with the CLI \
+             (mm-ai-train train-image)"
+        ));
+    }
+
+    // Decode + resize every image to the square grayscale input.
+    let mut images: Vec<Vec<f32>> = Vec::with_capacity(total_images);
+    let mut labels: Vec<usize> = Vec::with_capacity(total_images);
+    let mut total_bytes = 0usize;
+    for (label, (name, items)) in class_names.iter().zip(&class_images).enumerate() {
+        for (index, item) in items.iter().enumerate() {
+            let base64 = match item {
+                Json::Str(s) => s.as_str(),
+                _ => {
+                    return Err(format!(
+                        "train request: class {name:?} image {} must be \
+                         a base64 string",
+                        index + 1
+                    ))
+                }
+            };
+            let what = format!("class {name:?} image {}", index + 1);
+            let (pixels, byte_len) = decode_image_for_model(base64, &what, size)?;
+            total_bytes += byte_len;
+            if total_bytes > MAX_IMAGE_TOTAL_BYTES {
+                return Err(format!(
+                    "train request: images total over the on-device \
+                     limit of {MAX_IMAGE_TOTAL_BYTES} bytes (16 MiB); \
+                     use fewer or smaller images, or train with the \
+                     CLI (mm-ai-train train-image)"
+                ));
+            }
+            images.push(pixels);
+            labels.push(label);
+        }
+    }
+    let class_counts: Vec<usize> = class_images.iter().map(|items| items.len()).collect();
+    let dataset = ImageDataset {
+        size,
+        class_names: class_names.clone(),
+        images,
+        labels,
+    };
+    let (train_set, val_set) = split_image_dataset(&dataset, val_split, seed);
+
+    let config = CnnConfig {
+        input_size: size,
+        channels1,
+        channels2,
+        num_classes: class_names.len(),
+    };
+    let mut model = Cnn::new(config, &mut Rng::new(seed)).map_err(|e| e.to_string())?;
+    let mut history: Vec<(usize, f64, f64)> = Vec::with_capacity(epochs);
+    let (loss_last, accuracy_last) = model
+        .train(
+            &train_set,
+            epochs,
+            batch_size,
+            lr,
+            seed,
+            |epoch, loss, acc| {
+                history.push((epoch, loss, acc));
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let (loss_first, accuracy_first) = history
+        .first()
+        .map(|&(_, loss, acc)| (loss, acc))
+        .unwrap_or((loss_last, accuracy_last));
+    if !loss_first.is_finite() || !loss_last.is_finite() {
+        return Err(format!(
+            "training produced a non-finite loss ({loss_first} -> \
+             {loss_last}); try a smaller learning rate"
+        ));
+    }
+    // Held-out accuracy when a validation split was possible
+    // (every class needs 5+ images for its share), else the
+    // final train accuracy — the CLI train-image semantics. The
+    // reply keeps both numbers separate so the app can label
+    // them honestly.
+    let validation_accuracy = match &val_set {
+        Some(val) => Some(model.accuracy(val).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let final_accuracy = validation_accuracy.unwrap_or(accuracy_last);
+    let model_file = ImageModelFile {
+        config,
+        class_names: class_names.clone(),
+        final_loss: loss_last,
+        final_accuracy: Some(final_accuracy),
+        train_images: train_set.len(),
+        params: model.params().to_vec(),
+    };
+    if model_file
+        .params
+        .iter()
+        .any(|p| p.data.iter().any(|v| !v.is_finite()))
+    {
+        return Err("training produced non-finite weights; try a smaller learning rate".into());
+    }
+    let gguf = image_gguf_bytes(&model_file)?;
+    // Round-trip before returning: bytes that do not load back as
+    // an image model must fail here, not when the app predicts.
+    let parsed = parse_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
+    image_from_gguf(&parsed).map_err(|e| e.to_string())?;
+
+    let classes_json: Vec<String> = class_names.iter().map(|c| json_escape(c)).collect();
+    let counts_json: Vec<String> = class_counts.iter().map(|n| n.to_string()).collect();
+    let history_json: Vec<String> = history
+        .iter()
+        .map(|(epoch, loss, acc)| {
+            format!("{{\"epoch\":{epoch},\"loss\":{loss:?},\"accuracy\":{acc:?}}}")
+        })
+        .collect();
+    let validation_json = match validation_accuracy {
+        Some(acc) => format!("{acc:?}"),
+        None => "null".to_string(),
+    };
+    Ok(format!(
+        "{{\"ok\":true,\"loss_first\":{loss_first:?},\"loss_last\":{loss_last:?},\
+         \"accuracy_first\":{accuracy_first:?},\"accuracy_last\":{accuracy_last:?},\
+         \"validation_accuracy\":{validation_json},\"epochs\":{epochs},\
+         \"images\":{total_images},\"train_images\":{},\
+         \"classes\":[{}],\"class_counts\":[{}],\"input_size\":{size},\
+         \"history\":[{}],\"gguf_base64\":\"{}\"}}",
+        train_set.len(),
+        classes_json.join(","),
+        counts_json.join(","),
+        history_json.join(","),
+        base64_encode(&gguf)
+    ))
+}
+
+/// Train a tiny CNN on labelled images, on-device — the app Train
+/// page's Image mode. This is the FFI twin of the CLI
+/// `mm-ai-train train-image` (same CNN, same grayscale square
+/// resize, same stratified validation split, same GGUF output);
+/// it runs synchronously on the calling thread, so the app calls
+/// it from a background isolate.
+///
+/// - `input_json`: `{"classes": [{"name": "cat", "images":
+///   ["<base64 PNG/JPEG/PGM/PPM>", ...]}, ...], "epochs": N,
+///   "image_size": N, "channels1": N, "channels2": N,
+///   "batch_size": N, "lr": f, "val_split": f, "seed": N}`. Only
+///   `classes` is required (2+ classes, 1+ image each; names are
+///   trimmed, must be non-empty, unique ignoring case, and at
+///   most 64 characters). Images are raw base64 file bytes (no
+///   `data:` prefix); the format is sniffed from the bytes and
+///   EXIF orientation is applied. Colour becomes grayscale and
+///   the aspect ratio is squashed to the square input — the
+///   honest limits of this tiny CNN. Unknown fields are ignored.
+///
+/// Defaults (small, phone-sized; the CLI defaults): epochs 30,
+/// image_size 16, channels 8/16, batch_size 32, lr 0.005,
+/// val_split 0.2, seed 42. On-device limits: at most 20 classes
+/// and 500 images, each image at most 4 MiB decoded and 4096px /
+/// 8 megapixels, 16 MiB decoded total (24 MiB input JSON) — over
+/// a limit is a clear error naming the class and image, never
+/// silent truncation. Hyper-parameters are clamped (epochs
+/// 1..=100, image_size 8..=32, channels1 2..=16, channels2
+/// 2..=32, batch_size 1..=64, lr 0.0001..=0.05, val_split
+/// 0..=0.5), and a combined work budget rejects combinations
+/// that would run for a very long time on a phone — the error
+/// says what to reduce. Bigger training belongs to the CLI.
+///
+/// Returns a caller-owned JSON string (free with
+/// [`mmte_free_string`]): success `{"ok": true, "loss_first": f,
+/// "loss_last": f, "accuracy_first": f, "accuracy_last": f,
+/// "validation_accuracy": f|null, "epochs": N, "images": N,
+/// "train_images": N, "classes": [...], "class_counts": [...],
+/// "input_size": N, "history": [{"epoch", "loss", "accuracy"}],
+/// "gguf_base64": "..."}` where the base64 decodes to an image
+/// GGUF (`mmte-cnn`, the file `train-image --out model.gguf`
+/// writes) that [`mmte_predict_image_json`] /
+/// [`mmte_model_info_json`] accept directly; failure
+/// `{"ok": false, "error": "..."}` (also in
+/// [`mmte_last_error`]). `accuracy_last` is the final epoch's
+/// train accuracy; `validation_accuracy` is held-out accuracy,
+/// or null when no class had the 5+ images a validation split
+/// needs. `epochs`/`input_size` echo the clamped values actually
+/// run. Never returns null for bad input; null only if
+/// allocating the result string itself fails.
+#[no_mangle]
+pub extern "C" fn mmte_train_image_json(input_json: *const c_char) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if input_json.is_null() {
+            return train_error_json("mmte_train_image_json: null argument");
+        }
+        // SAFETY: as in mmte_predict_json, a non-null pointer must be
+        // a valid NUL-terminated string for the call duration.
+        let input_text = match unsafe { CStr::from_ptr(input_json) }.to_str() {
+            Ok(text) => text,
+            Err(_) => {
+                return train_error_json("mmte_train_image_json: input_json is not valid UTF-8")
+            }
+        };
+        match train_image_inner(input_text) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => train_error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => train_error_json("mmte_train_image_json: internal panic caught"),
+    };
+    into_c_string(json)
+}
+
+fn predict_image_inner(bytes: &[u8], image_base64: &str) -> Result<String, String> {
+    let (model, arch) = any_model_from_gguf_bytes(bytes)?;
+    let file = match model {
+        AnyModelFile::Image(file) => file,
+        AnyModelFile::Text(_) => {
+            return Err("this GGUF is a text (mmte-gpt) model, not an image \
+                 (mmte-cnn) model; pick an image model GGUF for \
+                 image prediction"
+                .into())
+        }
+        AnyModelFile::Mlp(_) => {
+            return Err("this GGUF is an MLP (mmte-mlp) model, not an image \
+                 (mmte-cnn) model; pick an image model GGUF for \
+                 image prediction"
+                .into())
+        }
+    };
+    let _ = arch;
+    let cnn = file.to_cnn().map_err(|e| e.to_string())?;
+    let (pixels, _byte_len) =
+        decode_image_for_model(image_base64, "image", file.config.input_size)?;
+    let probabilities = cnn.predict_proba(&pixels).map_err(|e| e.to_string())?;
+    if probabilities.len() != file.class_names.len() || probabilities.iter().any(|p| !p.is_finite())
+    {
+        return Err("prediction produced invalid probabilities".into());
+    }
+    let best = probabilities
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let classes: Vec<String> = file.class_names.iter().map(|c| json_escape(c)).collect();
+    let probs: Vec<String> = probabilities.iter().map(|p| format!("{p:?}")).collect();
+    Ok(format!(
+        "{{\"ok\":true,\"classes\":[{}],\"probabilities\":[{}],\
+         \"predicted\":{},\"predicted_index\":{best},\"input_size\":{}}}",
+        classes.join(","),
+        probs.join(","),
+        json_escape(&file.class_names[best]),
+        file.config.input_size
+    ))
+}
+
+/// Predict one image with an image (tiny CNN) GGUF model held in
+/// memory — the app Bot page's image prediction. The FFI twin of
+/// the CLI `mm-ai-train predict-image` (same grayscale square
+/// resize to the model's input size, EXIF orientation applied).
+///
+/// - `model_bytes` / `model_len`: the whole `.gguf` file's bytes
+///   (`general.architecture = "mmte-cnn"`, as `mm-ai-train
+///   train-image --out model.gguf` writes), borrowed for the
+///   call duration. The model is re-parsed from bytes on every
+///   call — the FFI surface stays stateless and the app owns the
+///   bytes; fine for the tiny models this engine trains.
+/// - `image_base64`: raw base64 PNG/JPEG/PGM/PPM file bytes (no
+///   `data:` prefix), at most 4 MiB decoded and 4096px / 8
+///   megapixels — over a limit is a clear error.
+///
+/// Returns a caller-owned JSON string (free with
+/// [`mmte_free_string`]): success `{"ok": true, "classes": [...],
+/// "probabilities": [...], "predicted": "...",
+/// "predicted_index": N, "input_size": N}` (probabilities in
+/// class order, summing to ~1); failure `{"ok": false, "error":
+/// "..."}` (also in [`mmte_last_error`]) on any bad input:
+/// null/empty/oversized buffers, non-UTF-8 or invalid base64, an
+/// undecodable or oversized image, not GGUF, or a non-image
+/// (MLP/text/foreign) model. Never returns null for bad input;
+/// null only if allocating the result string itself fails.
+#[no_mangle]
+pub extern "C" fn mmte_predict_image_json(
+    model_bytes: *const u8,
+    model_len: usize,
+    image_base64: *const c_char,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if image_base64.is_null() {
+            return train_error_json("mmte_predict_image_json: image_base64 is null");
+        }
+        // SAFETY: as in mmte_predict_json, non-null pointers must be
+        // valid for the call duration (documented contract).
+        let bytes = match unsafe {
+            borrow_model_bytes(model_bytes, model_len, "mmte_predict_image_json")
+        } {
+            Ok(bytes) => bytes,
+            Err(message) => return train_error_json(&message),
+        };
+        let image_text = match unsafe { CStr::from_ptr(image_base64) }.to_str() {
+            Ok(text) => text,
+            Err(_) => {
+                return train_error_json("mmte_predict_image_json: image_base64 is not valid UTF-8")
+            }
+        };
+        match predict_image_inner(bytes, image_text) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => train_error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => train_error_json("mmte_predict_image_json: internal panic caught"),
+    };
+    into_c_string(json)
 }
 
 fn export_gguf_inner(model_json: &str) -> Result<Vec<u8>, String> {

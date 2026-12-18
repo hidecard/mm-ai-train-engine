@@ -1,13 +1,119 @@
-# llama.cpp GGUF compatibility: spike verdict and roadmap
+# llama.cpp GGUF: llama-architecture training mode and conversion limits
 
 [Docs index](../README.md) · [မြန်မာ](../my/09-llama-gguf.md) ·
 [Model formats](05-model-formats.md)
 
-## Verdict (read this first)
+## New: train a llama-architecture model (`--arch llama`)
 
-**A model trained by this engine cannot be converted losslessly into a
-llama.cpp `llama`-architecture GGUF today, and we do not ship an export
-that pretends otherwise.**
+`train-text` can now train a second text architecture that is
+llama-shaped from the first training step — RMSNorm (weight only, no
+bias), RoPE position rotation on Q/K, SwiGLU feed-forward, no biases
+anywhere, optional grouped-query attention — and save it directly as a
+`general.architecture = "llama"` GGUF, the format llama.cpp runs. This
+is the "Option A" roadmap from the spike below, implemented as a
+separate architecture; the default `--arch mmte` tiny GPT is unchanged.
+
+```sh
+# Train (llama models are GGUF-native: --out must end in .gguf)
+mm-ai-train train-text --arch llama --data examples/qa.jsonl \
+    --epochs 60 --out qa-llama.gguf
+
+# Use it with this engine, exactly like an mmte text model
+mm-ai-train generate --model qa-llama.gguf --prompt "Question: Hello? Answer:" --temperature 0
+mm-ai-train chat --model qa-llama.gguf
+mm-ai-train inspect --model qa-llama.gguf
+mm-ai-train serve --model qa-llama.gguf --port 8080
+
+# Optional: a smaller quantized file for llama.cpp
+mm-ai-train export --model qa-llama.gguf --out qa-llama-q8.gguf --quantize q8_0
+
+# Run it in llama.cpp (build llama.cpp first; binary name may be
+# llama-cli or ./build/bin/llama-cli depending on your build)
+llama-cli -m qa-llama.gguf -p "Question: Hello? Answer:" --temp 0 -n 64 --no-warmup
+```
+
+Llama-only options (using them without `--arch llama` is an error, so
+nothing is silently ignored): `--ffn-dim` (SwiGLU hidden width; default
+is `8 × d-model / 3` rounded up to a multiple of 8), `--kv-heads`
+(key/value heads for grouped-query attention; default equals
+`--heads`), `--rope-theta` (default `10000`), `--rms-eps` (default
+`0.00001`). All shared options (`--data`, `--epochs`, `--layers`,
+`--heads`, `--d-model`, `--context`, `--vocab`, `--lr`, `--seed`,
+`--mask-prompt`, schedules, `--config`) work the same for both
+architectures, and `arch = llama` can be set in a `[train-text]`
+config-file section. The Flutter app's Train → Text Q&A page has the
+same choice as an MMTE GPT / Llama GGUF toggle (MMTE is the default).
+
+Model-file rules for the llama architecture:
+
+- The checkpoint **is** the `.gguf` file. There is no `.bin`/`.json`
+  twin: `train-text --arch llama --out model.bin` and
+  `export --model qa-llama.gguf --out model.bin` are clear errors.
+  `export` between `.gguf` files (including `--quantize q8_0|q4_0`)
+  works, and `--format gguf-llama` succeeds for a llama model.
+- This engine loads its own tiny llama GGUFs in
+  `generate`/`chat`/`serve`/`inspect`/`export`, the Telegram bot and
+  the app. It does **not** load other people's llama GGUFs (a real
+  Llama download, for example): those use a different tokenizer and
+  far larger dimensions, and loading one here is a clear error
+  pointing you at llama.cpp instead.
+- A llama model is trained fresh. An existing `mmte-gpt` model still
+  cannot be converted into one (see the verdict below); retraining the
+  same data with `--arch llama` is the way across.
+
+### Tokenizer mapping
+
+Training uses the same byte-level BPE as the mmte architecture (ids
+0–255 are raw bytes, 256 is `<eos>`, 257+ are learned merges; there is
+no BOS token and generation stops on `<eos>`). In the GGUF it is
+written as a GPT-2-style BPE tokenizer, which is what llama.cpp
+expects beside the `llama` architecture:
+
+| GGUF key | Value |
+|---|---|
+| `tokenizer.ggml.model` | `"gpt2"` |
+| `tokenizer.ggml.pre` | `"gpt-2"` |
+| `tokenizer.ggml.tokens` | one string per id, in the GPT-2 byte-to-unicode alphabet (so merge fragments that are not valid UTF-8, e.g. half a Myanmar character, survive) |
+| `tokenizer.ggml.merges` | `"A B"` merge pairs in rank order, same alphabet |
+| `tokenizer.ggml.token_type` | i32 array: `1` normal, `3` control for `<eos>` |
+| `tokenizer.ggml.eos_token_id` / `unknown_token_id` | `256` (byte BPE has no unknown token) |
+| `tokenizer.ggml.bos_token_id` | `256` (no BOS exists; the key points at `<eos>`) |
+| `tokenizer.ggml.add_bos_token` / `add_eos_token` | `false` / `false`, matching how this engine encodes prompts |
+
+One honest mismatch remains: training pre-tokenizes text into
+leading-whitespace + non-whitespace chunks (capped at 32 bytes), while
+llama.cpp's `"gpt-2"` pre-tokenizer splits punctuation and contractions
+by its own regex (for example `hello,world` is one chunk in training
+but three pieces under the GPT-2 regex). For plain words and spaces
+the two agree, but for some inputs llama.cpp may feed the model
+different token ids than training used. Treat punctuation-heavy
+prompts in llama.cpp as approximate until this is measured against a
+real llama.cpp build.
+
+### Honest status: not yet verified in llama.cpp
+
+The llama mode is new and experimental. The GGUF layout follows the
+documented `llama`-architecture conventions in the tables below, and
+this engine round-trips its own llama files (train → generate/chat/
+serve/inspect/export, including quantized export). But **no file from
+this mode has been run through a real llama.cpp binary yet** — that
+verification (greedy continuation matching this engine token for
+token, see "How to verify" below) is still owed, so "llama.cpp runs
+it" is a design goal with the layout to match, not a tested claim. If
+llama.cpp rejects a file or answers differently, that is a bug report
+we want, with the llama.cpp version and the exact command.
+
+Everything below this section is the original spike record: why the
+default `mmte-gpt` architecture cannot be converted, the exact
+metadata/tensor requirements the llama mode was built against, and the
+verification procedure.
+
+## Verdict for `mmte-gpt` models (read this first)
+
+**A model trained with the default `--arch mmte` cannot be converted
+losslessly into a llama.cpp `llama`-architecture GGUF, and we do not
+ship an export that pretends otherwise.** Train with `--arch llama`
+instead (above).
 
 Our `.gguf` files are real GGUF v3 containers (header, typed metadata,
 tensor infos, 32-byte alignment, F32/Q8_0/Q4_0 tensor data — the same
@@ -138,19 +244,22 @@ leading-whitespace + non-whitespace chunks capped at 32 bytes, and
 merges never cross a chunk boundary. There is no BOS token; generation
 stops on `<eos>`.
 
-One layout fact works in our favour: our `[in, out]` row-major weight
-storage is byte-identical to ggml's `ne = [out, in]` layout, so linear
-weights and embeddings copy into ggml tensors with **no transpose**.
-Our Q8_0/Q4_0 block formats are already ggml's. The container was
-never the problem; the architecture is.
+One layout fact to get right: ggml stores a linear weight as
+`ne = [in, out]` with the `in` index contiguous, while our engine
+storage is `[in, out]` row-major with `out` contiguous — so linear
+weights must be **transposed** on export (and transposed back on
+import); the embedding table and 1-D norm weights copy verbatim.
+The `gguf_llama` exporter does exactly this. Our Q8_0/Q4_0 block
+formats are already ggml's. The container was never the problem;
+the architecture is.
 
 ## Mapping: what converts, what does not
 
 | Component | Ours | llama | Verdict |
 |---|---|---|---|
 | Token embedding | `tok_emb [vocab, d]` | `token_embd.weight` | **Exact copy** |
-| Attention weights | `blockN.attn.q/k/v/proj.weight` | `blk.N.attn_q/k/v/output.weight` | **Exact copy** (MHA = GQA with kv = query heads) |
-| Output head weight | `head.weight [d, vocab]` | `output.weight` | **Exact copy** (untied is supported) |
+| Attention weights | `blockN.attn.q/k/v/proj.weight` | `blk.N.attn_q/k/v/output.weight` | **Exact after transpose** (MHA = GQA with kv = query heads) |
+| Output head weight | `head.weight [d, vocab]` | `output.weight` | **Exact after transpose** (untied is supported) |
 | Config dims | context / d_model / n_layer / n_head | `llama.context_length` / `embedding_length` / `block_count` / `attention.head_count` + `head_count_kv` | **Exact** |
 | Quantization | Q8_0 / Q4_0 blocks | same ggml types | **Exact** |
 | Positions | learned `pos_emb [context, d]` | RoPE on Q/K, no tensor | **No equivalent** — dropping `pos_emb` changes every hidden state; no RoPE theta reproduces an arbitrary learned table |
@@ -201,10 +310,13 @@ option (below), not a claim.
 
 ## Roadmap to genuine compatibility
 
-### Option A — train a llama-shaped model natively (recommended)
+### Option A — train a llama-shaped model natively (implemented: `--arch llama`)
 
-Add a second text architecture that *is* llama-shaped from the first
-training step, then export is a pure rename/copy. Engine work:
+This is the mode documented at the top of this page. The original
+roadmap text is kept below as the design record; item 6 (verification
+against a real llama.cpp binary) is the part still owed. Add a second
+text architecture that *is* llama-shaped from the first training step,
+then export is a pure rename/copy. Engine work:
 
 1. **Model**: RMSNorm (weight only), RoPE (adjacent-pair convention,
    applied to Q/K per head, configurable theta), SwiGLU FFN with
@@ -252,33 +364,35 @@ difference (document it, or change our pre-tokenizer to the GPT-2
 regex and retrain). Lower value than A: legacy architecture, still not
 `llama`.
 
-## How to verify (once Option A or C exists)
+## How to verify in llama.cpp (still owed)
 
 ```sh
-# 1. This engine, greedy:
-mm-ai-train generate --model my-model.bin --prompt "The cat" --temperature 0
+# 1. This engine, greedy, on the llama GGUF itself:
+mm-ai-train generate --model qa-llama.gguf --prompt "The cat" --temperature 0
 
 # 2. llama.cpp, greedy, same prompt (build llama.cpp, then):
-llama-cli -m my-model-llama.gguf -p "The cat" --temp 0 -n 64 --no-warmup
+llama-cli -m qa-llama.gguf -p "The cat" --temp 0 -n 64 --no-warmup
 
 # The generated continuations must match token for token (small float
 # differences are fine; different tokens are not). Also inspect the
 # file structure:
-llama-gguf my-model-llama.gguf r        # or gguf-py: gguf_dump.py
+llama-gguf qa-llama.gguf r        # or gguf-py: gguf_dump.py
 ```
 
-And today, for contrast: `llama-cli -m my-model.gguf` on a current
-export fails with an unknown `mmte-gpt` architecture — expected, and
+For contrast, `llama-cli -m qa-model.gguf` on an `mmte-gpt` export
+still fails with an unknown `mmte-gpt` architecture — expected, and
 preferable to a file that loads and answers nonsense.
 
-## Honest limits of this spike
+## Honest limits
 
-- llama.cpp is not installed here; no file was run through it. Metadata
-  keys, tensor names and token-type values above are the documented
-  conventions, to be re-verified against a pinned llama.cpp release
-  during implementation.
-- The compat report measures blockers; it does not approximate,
-  distill, or partially convert anything.
-- Nothing in this spike changes existing `.gguf` files: `mmte-gpt`
-  exports are byte-for-byte what they were, plus the new `ArrayI32`
-  metadata type is available for future writers.
+- llama.cpp is not installed in the development environment; no file
+  — spike or llama-mode — has been run through it yet. Metadata keys,
+  tensor names and token-type values above are the documented
+  conventions, to be re-verified against a pinned llama.cpp release.
+  Until the greedy comparison above passes, llama mode is
+  experimental.
+- The compat report measures blockers for `mmte-gpt` models; it does
+  not approximate, distill, or partially convert anything.
+- Existing `.gguf` files are unchanged: `mmte-gpt` exports are
+  byte-for-byte what they were. `--arch llama` is opt-in; the default
+  architecture, file formats and defaults did not move.

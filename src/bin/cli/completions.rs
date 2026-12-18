@@ -316,7 +316,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "inspect",
         help: "Show a trained model's metadata",
         positional: &[],
-        flags: &[flag("model", "Model file to inspect", ValueKind::File)],
+        flags: &[
+            flag("model", "Model file to inspect", ValueKind::File),
+            flag(
+                "llama-compat",
+                "Text models: print llama.cpp conversion blockers",
+                ValueKind::Choices(&["true", "false"]),
+            ),
+        ],
     },
     CommandSpec {
         name: "export",
@@ -342,7 +349,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             flag(
                 "format",
                 "Force output format",
-                ValueKind::Choices(&["onnx"]),
+                ValueKind::Choices(&["onnx", "gguf-llama"]),
             ),
         ],
     },
@@ -662,13 +669,14 @@ mod tests {
 
     #[test]
     fn bash_choice_completion_is_keyed_by_command() {
-        // --format means text/json/csv for predict but onnx for
-        // export; both must appear, keyed by their command.
+        // --format means text/json/csv for predict but
+        // onnx/gguf-llama for export; both must appear, keyed by
+        // their command.
         let bash = generate("bash").unwrap();
         assert!(bash.contains("predict:--format)"), "{bash}");
         assert!(bash.contains("export:--format)"), "{bash}");
         assert!(bash.contains("\"text json csv\""), "{bash}");
-        assert!(bash.contains("\"onnx\""), "{bash}");
+        assert!(bash.contains("\"onnx gguf-llama\""), "{bash}");
     }
 
     #[test]

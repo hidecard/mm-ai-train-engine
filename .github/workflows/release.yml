@@ -186,7 +186,7 @@ jobs:
               tar -czf "${{ matrix.archive }}" -C app/build/linux/x64/release/bundle .
               ;;
           esac
-          ls -la "${{ matrix.archive }}"
+          ls -la "$GITHUB_WORKSPACE/${{ matrix.archive }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

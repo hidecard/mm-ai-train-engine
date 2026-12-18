@@ -1,14 +1,132 @@
-# llama.cpp GGUF ကိုက်ညီမှု — spike ရလဒ်နှင့် roadmap
+# llama.cpp GGUF — llama architecture training mode နှင့် conversion ကန့်သတ်ချက်များ
 
 [Docs index](../README.md) · [English](../en/09-llama-gguf.md) ·
 [Model format များ](05-model-formats.md)
 
-## ရလဒ် (အရင်ဆုံး ဒါကို ဖတ်ပါ)
+## အသစ် — llama architecture model ကို train ပါ (`--arch llama`)
 
-**ဒီ engine က train ထားတဲ့ model ကို llama.cpp ရဲ့ `llama`
-architecture GGUF အဖြစ် ဆုံးရှုံးမှုမရှိ (lossless) ပြောင်းလို့
-လောလောဆယ် မရသေးပါ။ ရသယောင် ဟန်ဆောင်ထားတဲ့ export ကိုလည်း
-မထုတ်ပေးထားပါ။**
+`train-text` မှာ ဒုတိယ text architecture တစ်ခု train လို့ ရလာပါပြီ။
+ပထမဆုံး training step ကတည်းက llama ပုံစံဖြစ်ပါတယ် — RMSNorm
+(weight သာ၊ bias မရှိ)၊ Q/K ပေါ် RoPE position rotation၊ SwiGLU
+feed-forward၊ ဘယ်နေရာမှာမှ bias မရှိ၊ ရွေးချယ်နိုင်တဲ့
+grouped-query attention ပါဝင်ပြီး `general.architecture = "llama"`
+GGUF အဖြစ် တိုက်ရိုက် သိမ်းပေးပါတယ်။ အဲဒါက llama.cpp run တဲ့
+format ပါ။ ဒါဟာ အောက်က spike roadmap ရဲ့ "Option A" ကို သီးခြား
+architecture အဖြစ် အကောင်အထည်ဖော်ထားတာ ဖြစ်ပြီး default
+`--arch mmte` tiny GPT က မပြောင်းလဲပါ။
+
+```sh
+# Train (llama model က GGUF-native ဖြစ်လို့ --out က .gguf နဲ့ ဆုံးရပါမယ်)
+mm-ai-train train-text --arch llama --data examples/qa.jsonl \
+    --epochs 60 --out qa-llama.gguf
+
+# ဒီ engine နဲ့ mmte text model လိုပဲ သုံးပါ
+mm-ai-train generate --model qa-llama.gguf --prompt "Question: Hello? Answer:" --temperature 0
+mm-ai-train chat --model qa-llama.gguf
+mm-ai-train inspect --model qa-llama.gguf
+mm-ai-train serve --model qa-llama.gguf --port 8080
+
+# ရွေးချယ်နိုင်သည် — llama.cpp အတွက် ပိုသေးတဲ့ quantized file
+mm-ai-train export --model qa-llama.gguf --out qa-llama-q8.gguf --quantize q8_0
+
+# llama.cpp မှာ run ပါ (llama.cpp ကို အရင် build ပါ။ Binary နာမည်က
+# build အပေါ် မူတည်ပြီး llama-cli သို့မဟုတ် ./build/bin/llama-cli ဖြစ်နိုင်ပါတယ်)
+llama-cli -m qa-llama.gguf -p "Question: Hello? Answer:" --temp 0 -n 64 --no-warmup
+```
+
+Llama အတွက်သာ option များ (`--arch llama` မပါဘဲ သုံးရင် error
+ဖြစ်ပါတယ် — ဘာမှ တိတ်တဆိတ် လျစ်လျူရှုမထားပါ) — `--ffn-dim`
+(SwiGLU hidden အကျယ်၊ default က `8 × d-model / 3` ကို 8 ရဲ့
+ဆတိုးကိန်းအထိ အပေါ်ဘက် round လုပ်ထားတာ)၊ `--kv-heads`
+(grouped-query attention အတွက် key/value head များ၊ default က
+`--heads` နဲ့ တူညီ)၊ `--rope-theta` (default `10000`)၊
+`--rms-eps` (default `0.00001`)။ Shared option အားလုံး (`--data`၊
+`--epochs`၊ `--layers`၊ `--heads`၊ `--d-model`၊ `--context`၊
+`--vocab`၊ `--lr`၊ `--seed`၊ `--mask-prompt`၊ schedule များ၊
+`--config`) က architecture နှစ်ခုလုံးအတွက် အတူတူ အလုပ်လုပ်ပြီး
+`arch = llama` ကို `[train-text]` config-file section ထဲမှာလည်း
+သတ်မှတ်နိုင်ပါတယ်။ Flutter app ရဲ့ Train → Text Q&A page မှာလည်း
+MMTE GPT / Llama GGUF toggle အဖြစ် ရွေးချယ်မှုတူတူ ပါပြီး MMTE က
+default ဖြစ်ပါတယ်။
+
+Llama architecture အတွက် model-file စည်းမျဉ်းများ —
+
+- Checkpoint က `.gguf` file ကိုယ်တိုင်ပါ။ `.bin`/`.json` အမွှာ
+  မရှိပါ — `train-text --arch llama --out model.bin` နဲ့
+  `export --model qa-llama.gguf --out model.bin` က ရှင်းလင်းတဲ့
+  error တွေ ဖြစ်ပါတယ်။ `.gguf` file အချင်းချင်း `export`
+  (`--quantize q8_0|q4_0` အပါအဝင်) ရပြီး llama model အတွက်
+  `--format gguf-llama` က အောင်မြင်ပါတယ်။
+- ဒီ engine က ကိုယ်ပိုင် tiny llama GGUF တွေကို
+  `generate`/`chat`/`serve`/`inspect`/`export`၊ Telegram bot နဲ့
+  app ထဲမှာ load လုပ်ပါတယ်။ တခြားသူရဲ့ llama GGUF တွေကို
+  (ဥပမာ တကယ့် Llama download) load **မလုပ်ပါ** — အဲဒါတွေက
+  tokenizer မတူဘဲ dimension အများကြီး ပိုကြီးပါတယ်။ ဒီမှာ load
+  လုပ်ဖို့ ကြိုးစားရင် llama.cpp ကို သုံးဖို့ ညွှန်ပြတဲ့ ရှင်းလင်းတဲ့
+  error ရပါမယ်။
+- Llama model က အသစ် train ရမှာ ဖြစ်ပါတယ်။ ရှိပြီးသား
+  `mmte-gpt` model ကို llama အဖြစ် ပြောင်းလို့ မရသေးပါ (အောက်က
+  ရလဒ်ကို ကြည့်ပါ)။ Data တူတူကို `--arch llama` နဲ့ ပြန် train
+  တာက နည်းလမ်းပါ။
+
+### Tokenizer mapping
+
+Training က mmte architecture နဲ့ byte-level BPE တူတူပဲ သုံးပါတယ်
+(id 0–255 က raw byte များ၊ 256 က `<eos>`၊ 257+ က သင်ယူထားတဲ့
+merge များ။ BOS token မရှိဘဲ generation က `<eos>` မှာ ရပ်ပါတယ်)။
+GGUF ထဲမှာတော့ llama.cpp က `llama` architecture ဘေးမှာ
+မျှော်လင့်တဲ့ GPT-2 ပုံစံ BPE tokenizer အဖြစ် ရေးထားပါတယ် —
+
+| GGUF key | တန်ဖိုး |
+|---|---|
+| `tokenizer.ggml.model` | `"gpt2"` |
+| `tokenizer.ggml.pre` | `"gpt-2"` |
+| `tokenizer.ggml.tokens` | id တစ်ခုချင်းအတွက် string တစ်ခု၊ GPT-2 byte-to-unicode alphabet နဲ့ (မြန်မာအက္ခရာတစ်ဝက်လို valid UTF-8 မဟုတ်တဲ့ merge အပိုင်းအစတွေ မပျောက်အောင်) |
+| `tokenizer.ggml.merges` | rank အစဉ်လိုက် `"A B"` merge pair များ၊ alphabet တူတူ |
+| `tokenizer.ggml.token_type` | i32 array — `1` normal၊ `<eos>` အတွက် `3` control |
+| `tokenizer.ggml.eos_token_id` / `unknown_token_id` | `256` (byte BPE မှာ unknown token မရှိပါ) |
+| `tokenizer.ggml.bos_token_id` | `256` (BOS မရှိပါ။ key က `<eos>` ကို ညွှန်ထားပါတယ်) |
+| `tokenizer.ggml.add_bos_token` / `add_eos_token` | `false` / `false` — ဒီ engine က prompt encode လုပ်ပုံနဲ့ ကိုက်ညီအောင် |
+
+ရိုးသားတဲ့ မကိုက်ညီမှုတစ်ခု ကျန်နေပါတယ် — training က စာသားကို
+ရှေ့ whitespace + whitespace မဟုတ်တဲ့ chunk တွေ (32-byte cap) အဖြစ်
+pre-tokenize လုပ်ပြီး llama.cpp ရဲ့ `"gpt-2"` pre-tokenizer ကတော့
+သူ့ regex နဲ့ punctuation နဲ့ contraction တွေကို ခွဲပါတယ် (ဥပမာ
+`hello,world` က training မှာ chunk တစ်ခုဖြစ်ပေမဲ့ GPT-2 regex
+အောက်မှာတော့ အပိုင်း သုံးခု ဖြစ်ပါတယ်)။ စကားလုံးအလွတ်နဲ့ space
+တွေအတွက်တော့ နှစ်ခု သဘောတူပေမဲ့ input တချို့အတွက် llama.cpp က
+training တုန်းက သုံးခဲ့တာနဲ့ မတူတဲ့ token id တွေ model ကို
+ပေးနိုင်ပါတယ်။ တကယ့် llama.cpp build နဲ့ တိုင်းတာပြီးတဲ့အထိ
+llama.cpp ထဲက punctuation များတဲ့ prompt တွေကို အနီးစပ်ဆုံးလို့
+သတ်မှတ်ပါ။
+
+### ရိုးသားတဲ့ အခြေအနေ — llama.cpp မှာ စစ်ဆေးမထားသေးပါ
+
+Llama mode က အသစ်ဖြစ်ပြီး စမ်းသပ်ဆဲ (experimental) ဖြစ်ပါတယ်။
+GGUF layout က အောက်က ဇယားတွေထဲက မှတ်တမ်းတင်ထားတဲ့ `llama`
+architecture convention တွေကို လိုက်နာပြီး ဒီ engine က ကိုယ်ပိုင်
+llama file တွေကို round-trip လုပ်နိုင်ပါတယ် (train →
+generate/chat/serve/inspect/export၊ quantized export အပါအဝင်)။
+ဒါပေမဲ့ **ဒီ mode က file တစ်ခုမှ တကယ့် llama.cpp binary ထဲ
+ဖြတ်သန်း မrun ရသေးပါ** — အဲဒီ စစ်ဆေးမှု (greedy continuation က
+ဒီ engine နဲ့ token တစ်ခုချင်း ကိုက်ညီမှု၊ အောက်က "စစ်ဆေးနည်း"
+ကို ကြည့်ပါ) က ကျန်နေသေးလို့ "llama.cpp က run နိုင်ပါတယ်" ဆိုတာက
+layout ကိုက်ညီတဲ့ ဒီဇိုင်းရည်မှန်းချက်ဖြစ်ပြီး စမ်းသပ်ပြီးသား
+ကြေညာချက် မဟုတ်ပါ။ llama.cpp က file တစ်ခုကို ငြင်းပယ်ရင်
+ဒါမှမဟုတ် မတူညီစွာ ဖြေရင် llama.cpp version နဲ့ command အတိအကျ
+ပါတဲ့ bug report ကို လိုချင်ပါတယ်။
+
+ဒီ section အောက်က အရာအားလုံးက မူရင်း spike မှတ်တမ်းပါ —
+default `mmte-gpt` architecture ကို ဘာကြောင့် ပြောင်းလို့ မရလဲ၊
+llama mode ကို တည်ဆောက်ခဲ့တဲ့ metadata/tensor လိုအပ်ချက် အတိအကျနဲ့
+စစ်ဆေးမှု လုပ်ထုံးလုပ်နည်း ဖြစ်ပါတယ်။
+
+## `mmte-gpt` model များအတွက် ရလဒ် (အရင်ဆုံး ဒါကို ဖတ်ပါ)
+
+**Default `--arch mmte` နဲ့ train ထားတဲ့ model ကို llama.cpp ရဲ့
+`llama` architecture GGUF အဖြစ် ဆုံးရှုံးမှုမရှိ (lossless) ပြောင်းလို့
+မရပါ။ ရသယောင် ဟန်ဆောင်ထားတဲ့ export ကိုလည်း မထုတ်ပေးထားပါ။**
+အစား `--arch llama` နဲ့ train ပါ (အပေါ်မှာ ကြည့်ပါ)။
 
 ကျွန်တော်တို့ရဲ့ `.gguf` file တွေဟာ GGUF v3 container အစစ်တွေ
 ဖြစ်ပါတယ် (header၊ type ပါတဲ့ metadata၊ tensor info များ၊ 32-byte
@@ -148,13 +266,15 @@ output head။ Tokenizer က သင့်စာသားပေါ် train ထ�
 merge တွေက chunk boundary ကို ဘယ်တော့မှ မကျော်ပါ။ BOS token
 မရှိပါ။ Generation က `<eos>` မှာ ရပ်ပါတယ်။
 
-Layout အချက်တစ်ခုက ကျွန်တော်တို့ဘက်မှာ ရှိပါတယ် — `[in, out]`
-row-major weight သိမ်းဆည်းပုံက ggml ရဲ့ `ne = [out, in]` layout နဲ့
-byte အတိအကျ တူညီပါတယ်။ ဒါကြောင့် linear weight တွေနဲ့ embedding
-တွေက **transpose လုပ်စရာမလိုဘဲ** ggml tensor တွေထဲ ကူးထည့်လို့
-ရပါတယ်။ Q8_0/Q4_0 block format တွေကလည်း ggml ရဲ့ format တွေ
-ဖြစ်ပြီးသားပါ။ Container က ဘယ်တုန်းကမှ ပြဿနာ မဟုတ်ခဲ့ပါ။
-Architecture ကသာ ပြဿနာပါ။
+Layout အချက်တစ်ခုကို မှန်အောင်လုပ်ရပါမယ် — ggml က linear weight ကို
+`ne = [in, out]` အဖြစ် `in` index contiguous နဲ့ သိမ်းပြီး ကျွန်တော်တို့
+engine သိမ်းဆည်းပုံက `[in, out]` row-major (`out` contiguous) ဖြစ်ပါတယ်။
+ဒါကြောင့် linear weight တွေကို export လုပ်ရာမှာ **transpose လုပ်ရပြီး**
+import ပြန်လုပ်ရာမှာလည်း transpose ပြန်လုပ်ရပါတယ်။ Embedding table နဲ့
+1-D norm weight တွေကတော့ အတိအကျ ကူးထည့်လို့ ရပါတယ်။ `gguf_llama`
+exporter က ဒါကို အတိအကျ လုပ်ပေးပါတယ်။ Q8_0/Q4_0 block format တွေက
+ggml ရဲ့ format တွေ ဖြစ်ပြီးသားပါ။ Container က ဘယ်တုန်းကမှ ပြဿနာ
+မဟုတ်ခဲ့ပါ။ Architecture ကသာ ပြဿနာပါ။
 
 ## Mapping — ဘာတွေ ပြောင်းလို့ရပြီး ဘာတွေ မရလဲ
 
@@ -223,9 +343,12 @@ untied head support က မသေချာပါ။ အပေါ်က tokenizer
 
 ## တကယ့် ကိုက်ညီမှုဆီ roadmap
 
-### Option A — llama ပုံစံ model ကို native train လုပ်ပါ (အကြံပြုထား)
+### Option A — llama ပုံစံ model ကို native train လုပ်ပါ (အကောင်အထည်ဖော်ပြီး — `--arch llama`)
 
-ပထမဆုံး training step ကတည်းက llama ပုံစံဖြစ်တဲ့ ဒုတိယ text
+ဒါဟာ ဒီစာမျက်နှာ အပေါ်ဆုံးမှာ မှတ်တမ်းတင်ထားတဲ့ mode ပါ။ မူရင်း
+roadmap စာသားကို ဒီဇိုင်းမှတ်တမ်းအဖြစ် အောက်မှာ ထားထားပါတယ်။
+အချက် 6 (တကယ့် llama.cpp binary နဲ့ စစ်ဆေးမှု) က ကျန်နေတဲ့
+အပိုင်းပါ။ ပထမဆုံး training step ကတည်းက llama ပုံစံဖြစ်တဲ့ ဒုတိယ text
 architecture တစ်ခု ထပ်ထည့်ပါ။ အဲဒါဆိုရင် export က နာမည်ပြောင်း/
 ကူးထည့်ရုံသက်သက် ဖြစ်သွားပါမယ်။ Engine အလုပ်များ —
 
@@ -283,37 +406,39 @@ greedy output ကို token တစ်ခုချင်း နှိုင်�
 ပြောင်းပြီး retrain လုပ်ပါ)။ A ထက် တန်ဖိုး နည်းပါတယ် — legacy
 architecture ဖြစ်ပြီး `llama` လည်း မဟုတ်သေးပါ။
 
-## စစ်ဆေးနည်း (Option A သို့မဟုတ် C ရှိလာတဲ့အခါ)
+## llama.cpp မှာ စစ်ဆေးနည်း (ကျန်နေသေးသည်)
 
 ```sh
-# 1. ဒီ engine၊ greedy:
-mm-ai-train generate --model my-model.bin --prompt "The cat" --temperature 0
+# 1. ဒီ engine၊ greedy၊ llama GGUF ကိုယ်တိုင်ပေါ်မှာ:
+mm-ai-train generate --model qa-llama.gguf --prompt "The cat" --temperature 0
 
 # 2. llama.cpp၊ greedy၊ prompt တူတူ (llama.cpp ကို build လုပ်ပြီးနောက်):
-llama-cli -m my-model-llama.gguf -p "The cat" --temp 0 -n 64 --no-warmup
+llama-cli -m qa-llama.gguf -p "The cat" --temp 0 -n 64 --no-warmup
 
 # ထုတ်ပေးတဲ့ continuation တွေက token တစ်ခုချင်း ကိုက်ညီရပါမယ်
 # (float ကွာခြားမှု အနည်းငယ် ရပါတယ်။ token မတူတာတော့ မရပါ)။
 # File structure ကိုလည်း စစ်ဆေးပါ:
-llama-gguf my-model-llama.gguf r        # သို့မဟုတ် gguf-py: gguf_dump.py
+llama-gguf qa-llama.gguf r        # သို့မဟုတ် gguf-py: gguf_dump.py
 ```
 
-ဒီနေ့အတွက် နှိုင်းယှဉ်စရာအနေနဲ့ — လက်ရှိ export တစ်ခုပေါ်
-`llama-cli -m my-model.gguf` က unknown `mmte-gpt` architecture
+နှိုင်းယှဉ်စရာအနေနဲ့ — `mmte-gpt` export တစ်ခုပေါ်
+`llama-cli -m qa-model.gguf` က unknown `mmte-gpt` architecture
 error နဲ့ fail ဖြစ်ပါတယ်။ မျှော်လင့်ထားတဲ့အတိုင်းဖြစ်ပြီး load
 ဖြစ်ပြီး အဓိပ္ပာယ်မရှိတာတွေ ဖြေတဲ့ file ထက် ပိုကောင်းပါတယ်။
 
-## ဒီ spike ရဲ့ ရိုးသားတဲ့ ကန့်သတ်ချက်များ
+## ရိုးသားတဲ့ ကန့်သတ်ချက်များ
 
-- ဒီမှာ llama.cpp install လုပ်မထားပါ။ File တစ်ခုမှ သူ့ထဲ
-  ဖြတ်သန်း မrun ထားပါ။ အပေါ်က metadata key များ၊ tensor နာမည်
-  များနဲ့ token-type တန်ဖိုးတွေဟာ မှတ်တမ်းတင်ထားတဲ့ convention
-  တွေ ဖြစ်ပြီး အကောင်အထည်ဖော်စဉ်မှာ pin လုပ်ထားတဲ့ llama.cpp
-  release တစ်ခုနဲ့ ပြန်စစ်ဆေးရမှာ ဖြစ်ပါတယ်။
-- Compat report က blocker တွေကို တိုင်းတာတာပါ။ ဘာကိုမှ
+- Development environment မှာ llama.cpp install လုပ်မထားပါ။
+  Spike file ရော llama-mode file ရော တစ်ခုမှ သူ့ထဲ ဖြတ်သန်း
+  မrun ရသေးပါ။ အပေါ်က metadata key များ၊ tensor နာမည်များနဲ့
+  token-type တန်ဖိုးတွေဟာ မှတ်တမ်းတင်ထားတဲ့ convention တွေ
+  ဖြစ်ပြီး pin လုပ်ထားတဲ့ llama.cpp release တစ်ခုနဲ့
+  ပြန်စစ်ဆေးရမှာ ဖြစ်ပါတယ်။ အပေါ်က greedy နှိုင်းယှဉ်မှု
+  မအောင်မြင်သေးသရွေ့ llama mode က စမ်းသပ်ဆဲ ဖြစ်ပါတယ်။
+- Compat report က `mmte-gpt` model တွေအတွက် blocker တွေကို တိုင်းတာတာပါ။ ဘာကိုမှ
   approximate လုပ်တာ၊ distill လုပ်တာ၊ တစ်စိတ်တစ်ပိုင်း
   ပြောင်းတာမျိုး မလုပ်ပါ။
-- ဒီ spike မှာ ဘာမှ ရှိပြီးသား `.gguf` file တွေကို မပြောင်းလဲပါ —
-  `mmte-gpt` export တွေက အရင်အတိုင်း byte အတိအကျ ဖြစ်ပြီး
-  `ArrayI32` metadata type အသစ်က နောင်လာမယ့် writer တွေအတွက်
-  ရရှိနိုင်လာတာသာ ဖြစ်ပါတယ်။
+- ရှိပြီးသား `.gguf` file တွေ မပြောင်းလဲပါ — `mmte-gpt` export
+  တွေက အရင်အတိုင်း byte အတိအကျ ဖြစ်ပါတယ်။ `--arch llama` က
+  ရွေးချယ်မှသာ ဖြစ်ပြီး default architecture၊ file format များနဲ့
+  default တွေ မရွေ့ပါ။

@@ -10,7 +10,7 @@ bottom navigation bar၊ desktop/window ကျယ်ရင် navigation rail �
 
 ## Train page
 
-Mode နှစ်ခု ရှိပါတယ်။
+Mode သုံးခု ရှိပါတယ်။
 
 - **Tabular (CSV)** — device storage ကနေ CSV file ရွေးပါ၊ ပါလာတဲ့ sample
   ကို load လုပ်ပါ၊ ဒါမှမဟုတ် CSV text paste လုပ်ပါ။ Row/column preview
@@ -26,6 +26,13 @@ Mode နှစ်ခု ရှိပါတယ်။
   ဒီ mode က ပါလာတဲ့ Rust library လိုပါတယ်။ Library မရှိရင် page က
   ဟန်မဆောင်ဘဲ မြန်မာ + English fallback ရှင်းရှင်း ပြပေးပါတယ် — အတု Dart
   GPT မရှိပါဘူး။
+- **Image** — class ၂ ခုအထက် နာမည်ပေးပါ၊ class တစ်ခုချင်းစီအတွက်
+  PNG/JPEG/PGM/PPM ပုံအများကြီး ရွေးပြီး tiny CNN ကို Rust FFI engine
+  ကနေ device ပေါ်မှာပဲ train ပါ (isolate ထဲမှာ; ကန့်သတ်ချက် — ပုံ
+  ≤ 500, decoded ≤ 16 MB, input 16/24/32× grayscale လေးထောင့် —
+  အရောင်နဲ့ aspect ratio မသိမ်းပါ)။ ပါလာတဲ့ Rust library လိုပါတယ်။
+  မရှိရင် page က မြန်မာ + English နဲ့ ရှင်းပြပါတယ် — အတု Dart CNN
+  မရှိပါဘူး။
 
 Train ပြီးရင် — **Use in Bot**, **Export model JSON** (clipboard ကို copy),
 **Save model JSON file**, သို့မဟုတ် **Save GGUF file** (Rust FFI engine
@@ -43,6 +50,9 @@ task, class တွေ ပြပေးပါတယ်။
 - Text model ဆိုရင် `.gguf` text model file ရွေးပြီး native library
   ပါတဲ့အခါ Rust engine ကနေ chat လို့ရပါတယ် (မပါရင် fallback ရှင်းရှင်း
   ပြပါတယ်)။
+- Image model ဆိုရင် `.gguf` image model ရွေးပါ (သို့မဟုတ် Train /
+  library ကနေ Use in Bot), ပြီးရင် predict လုပ်မယ့် ပုံကို ရွေးပါ —
+  အဖြေမှာ class တစ်ခုချင်းရဲ့ probability bar တွေ ပြပေးပါတယ်။
 - ကိုယ့် model ကို file ရွေးပြီး သို့မဟုတ် model JSON paste လုပ်ပြီး import
   လို့ရပါတယ်။
 
@@ -87,6 +97,12 @@ Native library ကို `scripts/build-ffi.sh android|desktop` နဲ့ build 
 Library က pure Rust ပါ — `NEEDED` entry တွေက libc/libdl/libm ပဲ ဖြစ်ပြီး
 `libc++_shared.so` ဘယ်တော့မှ မပါပါဘူး။
 
-Release APK တွေက လောလောဆယ် debug-signed ဖြစ်လို့ Android က ထုံးစံအတိုင်း
+Owner က keystore မဖန်တီးရသေးခင် Release APK တွေက debug-signed
+ဖြစ်နေပါမယ် — signing wiring အဆင်သင့်ရှိပြီး
+(`app/android/key.properties`, [10-signing.md](10-signing.md) ကြည့်ပါ)
+မရှိရင် debug signing ကို fallback လုပ်ပါတယ်။ Android က ထုံးစံအတိုင်း
 "install from unknown source" prompt ပြပါလိမ့်မယ်။ Download ကို release
-page က `SHA256SUMS` နဲ့ တိုက်စစ်ပါ။
+page က `SHA256SUMS` နဲ့ တိုက်စစ်ပါ။ Desktop build တွေမှာ Rust
+library ကို `app/native/<platform>/` ထဲ stage လုပ်ထားရင် bundle
+ပါသွားပါတယ် (CI/release က လုပ်ပေးပါတယ်); မပါရင်လည်း app က Dart
+engine နဲ့ ဆက်အလုပ်လုပ်ပါတယ်။

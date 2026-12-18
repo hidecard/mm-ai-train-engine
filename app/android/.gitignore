@@ -12,3 +12,5 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+# ...but the placeholder template is safe and meant to be committed.
+!key.properties.example

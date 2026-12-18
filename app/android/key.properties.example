@@ -1,0 +1,17 @@
+# Template only — placeholder values, no real secrets.
+#
+# Copy this file to key.properties in this same folder
+# (app/android/key.properties), then replace every value with your own.
+# key.properties is gitignored: never commit it, never share it, and
+# never paste its real contents into chat, issues, or CI logs.
+#
+# Full guide: docs/en/10-signing.md (Myanmar: docs/my/10-signing.md)
+#
+# storeFile: path to your keystore (.jks/.keystore). Either an absolute
+# path, or a path relative to app/android/ (this folder). Prefer keeping
+# the keystore OUTSIDE the repository. On Windows use forward slashes,
+# e.g. C:/Users/you/keystores/upload-keystore.jks
+storeFile=/absolute/path/to/upload-keystore.jks
+storePassword=REPLACE_WITH_YOUR_KEYSTORE_PASSWORD
+keyAlias=upload
+keyPassword=REPLACE_WITH_YOUR_KEY_PASSWORD

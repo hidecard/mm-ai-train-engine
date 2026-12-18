@@ -34,20 +34,24 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.7.0+9`); a widget test asserts this string.
-const String appVersion = '1.7.0';
-const String appBuildNumber = '9';
+/// (`version: 1.8.0+10`); a widget test asserts this string.
+const String appVersion = '1.8.0';
+const String appBuildNumber = '10';
 
-enum SavedModelKind { mlp, text }
+enum SavedModelKind { mlp, text, image }
 
 extension SavedModelKindLabel on SavedModelKind {
   String get label => switch (this) {
     SavedModelKind.mlp => 'MLP',
     SavedModelKind.text => 'Text Q&A',
+    SavedModelKind.image => 'Image',
   };
   String get storageName => name;
-  static SavedModelKind fromStorage(String? value) =>
-      value == 'text' ? SavedModelKind.text : SavedModelKind.mlp;
+  static SavedModelKind fromStorage(String? value) => switch (value) {
+    'text' => SavedModelKind.text,
+    'image' => SavedModelKind.image,
+    _ => SavedModelKind.mlp,
+  };
 }
 
 class SavedModel {
@@ -402,6 +406,7 @@ void resetDefaultLibraryStoreForTest() => _cachedDefaultStore = null;
 
 typedef UseMlpModel = void Function(MmModel model, String name);
 typedef UseTextModel = void Function(Uint8List ggufBytes, String name);
+typedef UseImageModel = void Function(Uint8List ggufBytes, String name);
 
 /// Saved-models page, opened from the app bar (Train/Bot stay the
 /// only two bottom-nav pages). Lists real on-disk models only.
@@ -411,11 +416,13 @@ class LibraryPage extends StatefulWidget {
     required this.loadStore,
     required this.onUseInBot,
     required this.onUseTextInBot,
+    this.onUseImageInBot,
   });
 
   final LibraryStoreLoader loadStore;
   final UseMlpModel onUseInBot;
   final UseTextModel onUseTextInBot;
+  final UseImageModel? onUseImageInBot;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -476,7 +483,19 @@ class _LibraryPageState extends State<LibraryPage> {
     final store = _store;
     if (store == null) return;
     try {
-      if (model.kind == SavedModelKind.text) {
+      if (model.kind == SavedModelKind.image) {
+        final useImage = widget.onUseImageInBot;
+        if (useImage == null) {
+          _showMessage(
+            'ဒီ image model ကို Bot မှာ ဖွင့်မရသေးပါ။ '
+            'This image model cannot be opened in the Bot here.',
+          );
+          return;
+        }
+        var name = model.name;
+        if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+        useImage(store.readBytes(model), name);
+      } else if (model.kind == SavedModelKind.text) {
         var name = model.name;
         if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
         widget.onUseTextInBot(store.readBytes(model), name);
@@ -616,11 +635,11 @@ class _LibraryPageState extends State<LibraryPage> {
                 final model = _models[i];
                 return Card(
                   child: ListTile(
-                    leading: Icon(
-                      model.kind == SavedModelKind.text
-                          ? Icons.forum
-                          : Icons.account_tree,
-                    ),
+                    leading: Icon(switch (model.kind) {
+                      SavedModelKind.text => Icons.forum,
+                      SavedModelKind.image => Icons.image,
+                      SavedModelKind.mlp => Icons.account_tree,
+                    }),
                     title: Text(
                       model.name,
                       maxLines: 1,

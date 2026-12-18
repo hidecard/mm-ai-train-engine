@@ -3,15 +3,18 @@
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
 /// (see trainer.dart); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
-/// when the native library is present, and explains clearly when
-/// it is not — there is no fake Dart GPT.
+/// and Image mode trains a tiny CNN on labelled image classes
+/// (`mmte_train_image_json`, also in a background isolate), each
+/// when the native library is present and explaining clearly when
+/// it is not — there is no fake Dart GPT or CNN.
 /// Bot chats with the active model: bundled sample, imported JSON, or the
 /// model just trained on the Train page (MLP feature Q&A, pure Dart with
 /// optional Rust prediction). It can also pick a GGUF text model and do
-/// free-text Q&A through the Rust engine (`mmte_chat_json`) when the
-/// native library is present; without it, that button explains and the
-/// MLP bot keeps working unchanged. Exported JSON is the same format
-/// the Rust CLI (`mm-ai-train`) loads.
+/// free-text Q&A through the Rust engine (`mmte_chat_json`), or a GGUF
+/// image model and predict picked images (`mmte_predict_image_json`),
+/// when the native library is present; without it, those buttons
+/// explain and the MLP bot keeps working unchanged. Exported JSON is
+/// the same format the Rust CLI (`mm-ai-train`) loads.
 library;
 
 import 'dart:async';
@@ -57,6 +60,37 @@ Future<String?> saveBytesFileWithFilePicker({
   );
 }
 
+/// Picks several image files at once for one training class,
+/// returning their names + raw bytes, or null when the user
+/// cancels. Throws on a real failure so the caller can show the
+/// message. Injectable so widget tests can fake picking.
+/// (pick_file.dart only has single-file pickers, so the
+/// multi-pick lives here.)
+typedef ImageFilesPicker = Future<List<PickedBytesFile>?> Function();
+
+/// Default [ImageFilesPicker] backed by file_picker: multiple
+/// PNG/JPEG/PGM/PPM files, bytes read (`withData`) so Android
+/// Storage Access Framework picks work without a real path or
+/// storage permission, exactly like the single-file pickers.
+Future<List<PickedBytesFile>?> pickImageFilesWithFilePicker() async {
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.custom,
+    allowedExtensions: const ['png', 'jpg', 'jpeg', 'pgm', 'ppm'],
+    allowMultiple: true,
+    withData: true,
+  );
+  if (result == null || result.files.isEmpty) return null; // cancelled
+  final files = <PickedBytesFile>[];
+  for (final file in result.files) {
+    final bytes = file.bytes;
+    if (bytes == null) {
+      throw FormatException('Could not read "${file.name}"');
+    }
+    files.add(PickedBytesFile(name: file.name, bytes: bytes));
+  }
+  return files;
+}
+
 void main() {
   // Never exit silently on a startup/build error: show it on screen so
   // it can be reported (the v0.1.0 APK exited immediately on a phone
@@ -91,6 +125,9 @@ class MmApp extends StatefulWidget {
     this.exportGguf = exportGgufWithRustEngine,
     this.chatEngine,
     this.textTrainRunner,
+    this.imageEngine,
+    this.imageTrainRunner,
+    this.pickImagesFile = pickImageFilesWithFilePicker,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -111,6 +148,15 @@ class MmApp extends StatefulWidget {
   final GgufExporter exportGguf;
   final ChatEngine? chatEngine;
   final TextTrainRunner? textTrainRunner;
+
+  /// Injectable image prediction engine / image training runner
+  /// / multi-image picker for tests. Null engines mean: use the
+  /// Rust engine when its native library loaded with image
+  /// support, else image training/prediction is unavailable
+  /// (the pages say so and CSV/MLP keep working).
+  final ImageEngine? imageEngine;
+  final ImageTrainRunner? imageTrainRunner;
+  final ImageFilesPicker pickImagesFile;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -176,6 +222,9 @@ class _MmAppState extends State<MmApp> {
         exportGguf: widget.exportGguf,
         chatEngine: widget.chatEngine,
         textTrainRunner: widget.textTrainRunner,
+        imageEngine: widget.imageEngine,
+        imageTrainRunner: widget.imageTrainRunner,
+        pickImagesFile: widget.pickImagesFile,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -195,6 +244,9 @@ class HomePage extends StatefulWidget {
     this.exportGguf = exportGgufWithRustEngine,
     this.chatEngine,
     this.textTrainRunner,
+    this.imageEngine,
+    this.imageTrainRunner,
+    this.pickImagesFile = pickImageFilesWithFilePicker,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -208,6 +260,9 @@ class HomePage extends StatefulWidget {
   final GgufExporter exportGguf;
   final ChatEngine? chatEngine;
   final TextTrainRunner? textTrainRunner;
+  final ImageEngine? imageEngine;
+  final ImageTrainRunner? imageTrainRunner;
+  final ImageFilesPicker pickImagesFile;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -245,6 +300,7 @@ class _HomePageState extends State<HomePage> {
           loadStore: widget.libraryStoreLoader,
           onUseInBot: _useInBot,
           onUseTextInBot: _useTextInBot,
+          onUseImageInBot: _useImageInBot,
         ),
       ),
     );
@@ -290,6 +346,12 @@ class _HomePageState extends State<HomePage> {
   String? _textModelName;
   int _textModelRevision = 0;
 
+  // Image model trained on the Train page, handed to the Bot
+  // page for image prediction. Same revision pattern as text.
+  Uint8List? _imageModelBytes;
+  String? _imageModelName;
+  int _imageModelRevision = 0;
+
   @override
   void initState() {
     super.initState();
@@ -326,17 +388,29 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _useImageInBot(Uint8List ggufBytes, String name) {
+    setState(() {
+      _imageModelBytes = ggufBytes;
+      _imageModelName = name;
+      _imageModelRevision++;
+      _index = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
       TrainPage(
         onUseInBot: _useInBot,
         onUseTextInBot: _useTextInBot,
+        onUseImageInBot: _useImageInBot,
         pickTextFile: widget.pickTextFile,
         saveTextFile: widget.saveTextFile,
         saveBytesFile: widget.saveBytesFile,
         exportGguf: widget.exportGguf,
         textTrainRunner: widget.textTrainRunner,
+        imageTrainRunner: widget.imageTrainRunner,
+        pickImagesFile: widget.pickImagesFile,
         libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
@@ -346,9 +420,13 @@ class _HomePageState extends State<HomePage> {
         pickTextFile: widget.pickTextFile,
         pickBytesFile: widget.pickBytesFile,
         chatEngine: widget.chatEngine,
+        imageEngine: widget.imageEngine,
         externalTextModelBytes: _textModelBytes,
         externalTextModelName: _textModelName,
         externalTextModelRevision: _textModelRevision,
+        externalImageModelBytes: _imageModelBytes,
+        externalImageModelName: _imageModelName,
+        externalImageModelRevision: _imageModelRevision,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -416,19 +494,35 @@ class _HomePageState extends State<HomePage> {
 
 // ---------------------------------------------------------------- Train page
 
-enum _TrainMode { csv, textQa }
+enum _TrainMode { csv, textQa, image }
+
+/// One image training class being edited: its name field and
+/// the picked image files (names + raw bytes).
+class _ImageClassState {
+  _ImageClassState(String name)
+    : nameController = TextEditingController(text: name);
+
+  final TextEditingController nameController;
+  final List<PickedBytesFile> images = [];
+
+  int get totalBytes => images.fold(0, (sum, f) => sum + f.bytes.length);
+}
 
 class TrainPage extends StatefulWidget {
   const TrainPage({
     super.key,
     required this.onUseInBot,
     this.onUseTextInBot,
+    this.onUseImageInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
     this.exportGguf = exportGgufWithRustEngine,
     this.textTrainRunner,
     this.textTrainAvailable,
+    this.imageTrainRunner,
+    this.imageTrainAvailable,
+    this.pickImagesFile = pickImageFilesWithFilePicker,
     this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
@@ -436,6 +530,10 @@ class TrainPage extends StatefulWidget {
   /// Hand a trained text GGUF to the Bot page's chat mode.
   /// Null hides that button (direct TrainPage use in tests).
   final void Function(Uint8List ggufBytes, String name)? onUseTextInBot;
+
+  /// Hand a trained image GGUF to the Bot page's image
+  /// prediction mode. Null hides that button.
+  final void Function(Uint8List ggufBytes, String name)? onUseImageInBot;
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
@@ -454,6 +552,19 @@ class TrainPage extends StatefulWidget {
   /// loaded with `mmte_train_text_json`. Tests use this to show
   /// the no-Rust-engine fallback deterministically.
   final bool? textTrainAvailable;
+
+  /// Image training runner; null = the Rust engine in a
+  /// background isolate ([trainImageInIsolate]). Injectable
+  /// for widget tests.
+  final ImageTrainRunner? imageTrainRunner;
+
+  /// Override for whether image training is available; null =
+  /// available when a runner is injected or the Rust library
+  /// loaded with `mmte_train_image_json`.
+  final bool? imageTrainAvailable;
+
+  /// Multi-image picker for one class. Injectable for tests.
+  final ImageFilesPicker pickImagesFile;
 
   /// Model library storage: "Save to library" and file saves
   /// (JSON/GGUF) add the trained model here. Injectable for tests.
@@ -494,6 +605,20 @@ class _TrainPageState extends State<TrainPage> {
   RustTextTrainResult? _textTrainResult;
   String? _textTrainError;
 
+  // Image mode state.
+  final List<_ImageClassState> _imageClasses = [
+    _ImageClassState('Class 1'),
+    _ImageClassState('Class 2'),
+  ];
+  final _imageModelNameController = TextEditingController(
+    text: 'My image model',
+  );
+  double _imageEpochs = 30;
+  int _imageSize = 16;
+  bool _imageTraining = false;
+  RustImageTrainResult? _imageTrainResult;
+  String? _imageTrainError;
+
   bool get _textTrainAvailable =>
       widget.textTrainAvailable ??
       (widget.textTrainRunner != null ||
@@ -501,6 +626,14 @@ class _TrainPageState extends State<TrainPage> {
 
   TextTrainRunner get _textTrainRunner =>
       widget.textTrainRunner ?? trainTextInIsolate;
+
+  bool get _imageTrainAvailable =>
+      widget.imageTrainAvailable ??
+      (widget.imageTrainRunner != null ||
+          (RustEngine.tryLoad()?.canTrainImage ?? false));
+
+  ImageTrainRunner get _imageTrainRunner =>
+      widget.imageTrainRunner ?? trainImageInIsolate;
 
   @override
   void dispose() {
@@ -514,8 +647,12 @@ class _TrainPageState extends State<TrainPage> {
       _modelNameController,
       _qaController,
       _qaModelNameController,
+      _imageModelNameController,
     ]) {
       c.dispose();
+    }
+    for (final cls in _imageClasses) {
+      cls.nameController.dispose();
     }
     super.dispose();
   }
@@ -975,8 +1112,498 @@ class _TrainPageState extends State<TrainPage> {
     onUse(bytes, name);
   }
 
+  // ---------------------------------------------------------- Image mode
+
+  Future<void> _pickImagesForClass(_ImageClassState cls) async {
+    final List<PickedBytesFile>? picked;
+    try {
+      picked = await widget.pickImagesFile();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick images: $e')));
+      }
+      return;
+    }
+    if (picked == null || picked.isEmpty || !mounted) return; // cancelled
+    setState(() {
+      cls.images.addAll(picked!);
+      _imageTrainResult = null;
+      _imageTrainError = null;
+    });
+  }
+
+  void _addImageClass() {
+    setState(() {
+      _imageClasses.add(_ImageClassState('Class ${_imageClasses.length + 1}'));
+      _imageTrainResult = null;
+    });
+  }
+
+  void _removeImageClass(_ImageClassState cls) {
+    setState(() {
+      _imageClasses.remove(cls);
+      _imageTrainResult = null;
+    });
+    cls.nameController.dispose();
+  }
+
+  Future<void> _trainImage() async {
+    // Validate here for instant MY+EN messages; the native side
+    // enforces the same caps again (it is the authority).
+    final names = [for (final c in _imageClasses) c.nameController.text.trim()];
+    String? error;
+    if (names.any((n) => n.isEmpty)) {
+      error = 'အမျိုးအစားတိုင်းကို နာမည်ပေးပါ။ Name every class first.';
+    } else if (names.map((n) => n.toLowerCase()).toSet().length !=
+        names.length) {
+      error = 'အမျိုးအစားနာမည်တွေ မထပ်ရပါ။ Class names must be different.';
+    } else if (_imageClasses.any((c) => c.images.isEmpty)) {
+      final empty = names[_imageClasses.indexWhere((c) => c.images.isEmpty)];
+      error =
+          '"$empty" အတွက် ပုံ ထည့်ပါ။ Add images for "$empty" '
+          '(at least 1 per class; 10 or more is better).';
+    }
+    final totalImages = _imageClasses.fold(
+      0,
+      (sum, c) => sum + c.images.length,
+    );
+    final totalBytes = _imageClasses.fold(0, (sum, c) => sum + c.totalBytes);
+    if (error == null && totalImages > 500) {
+      error =
+          'ပုံ $totalImages ပုံက on-device limit 500 ပုံ ထက် များနေပါတယ်။ '
+          '$totalImages images is over the 500-image on-device limit — '
+          'use fewer images, or train with the CLI (mm-ai-train train-image).';
+    }
+    if (error == null && totalBytes > 16 * 1024 * 1024) {
+      error =
+          'ပုံတွေ စုစုပေါင်းက on-device limit 16 MB ထက် ကြီးနေပါတယ်။ '
+          'Images total over the 16 MB on-device limit — use fewer or '
+          'smaller images, or train with the CLI (mm-ai-train train-image).';
+    }
+    if (error != null) {
+      setState(() => _imageTrainError = error);
+      return;
+    }
+    setState(() {
+      _imageTraining = true;
+      _imageTrainResult = null;
+      _imageTrainError = null;
+    });
+    RustImageTrainResult result;
+    try {
+      // Background isolate (default runner): the synchronous
+      // native training never blocks the UI.
+      result = await _imageTrainRunner(
+        encodeImageTrainRequest(
+          classes: [
+            for (var i = 0; i < _imageClasses.length; i++)
+              ImageClassData(
+                name: names[i],
+                images: [for (final f in _imageClasses[i].images) f.bytes],
+              ),
+          ],
+          epochs: _imageEpochs.round(),
+          imageSize: _imageSize,
+        ),
+      );
+    } catch (e) {
+      result = RustImageTrainResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _imageTraining = false;
+      if (result.ok) {
+        _imageTrainResult = result;
+      } else {
+        _imageTrainError =
+            'Train မရပါ။ Could not train: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  Future<void> _saveImageGguf() async {
+    final bytes = _imageTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final fileName = '${_suggestedBaseName(_imageModelNameController)}.gguf';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    final added = await _addToLibrary(
+      name: _imageModelNameController.text,
+      kind: SavedModelKind.image,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
+  }
+
+  Future<void> _saveImageToLibrary() async {
+    final bytes = _imageTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final added = await _addToLibrary(
+      name: _imageModelNameController.text,
+      kind: SavedModelKind.image,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_imageModelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
+        ),
+      ),
+    );
+  }
+
+  void _useTrainedImageInBot() {
+    final bytes = _imageTrainResult?.ggufBytes;
+    final onUse = widget.onUseImageInBot;
+    if (bytes == null || onUse == null) return;
+    var name = _imageModelNameController.text.trim();
+    if (name.isEmpty) name = 'Image model';
+    if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+    onUse(bytes, name);
+  }
+
+  Widget _buildImageTrain(BuildContext context) {
+    final available = _imageTrainAvailable;
+    final result = _imageTrainResult;
+    final totalImages = _imageClasses.fold(
+      0,
+      (sum, c) => sum + c.images.length,
+    );
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'Train an image model',
+          style: Theme.of(context).textTheme.headlineSmall,
+        ),
+        const Text(
+          'အမျိုးအစားတစ်ခုချင်းစီအတွက် ပုံတွေ ရွေးပြီး tiny CNN ကို '
+          'ဒီ device ပေါ်မှာပဲ train ပါ။ '
+          'Trains a tiny CNN on-device — no network, no API key. '
+          'Images become small grayscale squares (colour and aspect '
+          'ratio are not kept), so it suits simple, distinct classes — '
+          'it is not a big vision model.',
+        ),
+        const SizedBox(height: 12),
+        _modeToggle(),
+        const SizedBox(height: 12),
+        if (!available) ...[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.memory),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Image train ရန် Rust engine build လိုပါတယ်။ '
+                      'ဒီ install မှာ Rust engine မပါသေးလို့ image model '
+                      'train မရသေးပါ — CSV train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+                      'Image training needs the Rust engine build, '
+                      'which is not in this install yet. '
+                      'CSV training still works.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        for (var i = 0; i < _imageClasses.length; i++) ...[
+          _imageClassCard(context, i, _imageClasses[i]),
+          const SizedBox(height: 12),
+        ],
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            OutlinedButton.icon(
+              onPressed: (_imageTraining || _imageClasses.length >= 20)
+                  ? null
+                  : _addImageClass,
+              icon: const Icon(Icons.add),
+              label: const Text('Add class'),
+            ),
+            Text(
+              '$totalImages image(s) total · on-device limit '
+              '500 images / 16 MB',
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            const Text('Epochs'),
+            Expanded(
+              child: Slider(
+                value: _imageEpochs,
+                min: 5,
+                max: 100,
+                divisions: 19,
+                label: '${_imageEpochs.round()}',
+                onChanged: _imageTraining
+                    ? null
+                    : (v) => setState(() => _imageEpochs = v),
+              ),
+            ),
+            SizedBox(width: 72, child: Text('${_imageEpochs.round()} epochs')),
+          ],
+        ),
+        const Text('More epochs = learns the classes better, takes longer.'),
+        const SizedBox(height: 12),
+        SegmentedButton<int>(
+          segments: const [
+            ButtonSegment(value: 16, label: Text('16×16')),
+            ButtonSegment(value: 24, label: Text('24×24')),
+            ButtonSegment(value: 32, label: Text('32×32')),
+          ],
+          selected: {_imageSize},
+          onSelectionChanged: _imageTraining
+              ? null
+              : (s) => setState(() => _imageSize = s.first),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Grayscale input size. Bigger = more detail, slower training.',
+        ),
+        const SizedBox(height: 12),
+        _numberField(_imageModelNameController, 'Model name'),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: (!available || _imageTraining) ? null : _trainImage,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(_imageTraining ? 'Training…' : 'Train image model'),
+            ),
+          ],
+        ),
+        if (_imageTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ train နေပါတယ်၊ စောင့်ပါ… '
+            'Training on this device — please wait. '
+            'Loss and accuracy show when training finishes.',
+          ),
+        ],
+        if (_imageTrainError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _imageTrainError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (result != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Trained: ${_imageModelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'loss ${result.lossFirst.toStringAsFixed(4)} → '
+                    '${result.lossLast.toStringAsFixed(4)} · '
+                    'train accuracy '
+                    '${(result.accuracyLast * 100).toStringAsFixed(1)}% · '
+                    '${result.validationAccuracy != null ? 'validation accuracy ${(result.validationAccuracy! * 100).toStringAsFixed(1)}%' : 'no validation split (5+ images/class needed)'} · '
+                    '${result.epochs} epochs · ${result.images} image(s) · '
+                    'input ${result.inputSize}×${result.inputSize} grayscale · '
+                    'GGUF ${((result.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
+                  ),
+                  Text(
+                    'classes: ${[for (var i = 0; i < result.classes.length; i++) '${result.classes[i]} (${result.classCounts[i]})'].join(', ')}',
+                  ),
+                  if (result.history.length >= 2) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 64,
+                      width: double.infinity,
+                      child: CustomPaint(
+                        painter: _LossPainter([
+                          for (final h in result.history) h.loss,
+                        ], Theme.of(context).colorScheme.primary),
+                      ),
+                    ),
+                    const Text('loss by epoch'),
+                  ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (widget.onUseImageInBot != null)
+                        FilledButton.icon(
+                          onPressed: _useTrainedImageInBot,
+                          icon: const Icon(Icons.image),
+                          label: const Text('Use in Bot'),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: _saveImageGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveImageToLibrary,
+                        icon: const Icon(Icons.library_add),
+                        label: const Text('Save to library'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _imageClassCard(
+    BuildContext context,
+    int index,
+    _ImageClassState cls,
+  ) {
+    final count = cls.images.length;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: cls.nameController,
+                    enabled: !_imageTraining,
+                    decoration: InputDecoration(
+                      labelText: 'Class ${index + 1} name',
+                      hintText: 'e.g. cat',
+                      border: const OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                if (_imageClasses.length > 2)
+                  IconButton(
+                    tooltip: 'Remove class',
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: _imageTraining
+                        ? null
+                        : () => _removeImageClass(cls),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _imageTraining
+                      ? null
+                      : () => _pickImagesForClass(cls),
+                  icon: const Icon(Icons.add_photo_alternate),
+                  label: const Text('Add images'),
+                ),
+                Text(
+                  count == 0
+                      ? 'no images yet'
+                      : '$count image(s) · '
+                            '${(cls.totalBytes / 1024).toStringAsFixed(0)} KB',
+                ),
+              ],
+            ),
+            if (count > 0) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final file in cls.images)
+                    SizedBox(
+                      width: 156,
+                      child: Chip(
+                        avatar: ClipOval(
+                          child: Image.memory(
+                            file.bytes,
+                            width: 24,
+                            height: 24,
+                            fit: BoxFit.cover,
+                            // PGM/PPM cannot render in Flutter; the
+                            // Rust engine still trains on them.
+                            errorBuilder: (context, error, stack) =>
+                                const Icon(Icons.image, size: 18),
+                          ),
+                        ),
+                        label: Text(
+                          file.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onDeleted: _imageTraining
+                            ? null
+                            : () => setState(() {
+                                cls.images.remove(file);
+                                _imageTrainResult = null;
+                              }),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+            if (count < 5) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Tip: 5+ images per class enables validation '
+                'accuracy; 10+ is better. PNG/JPEG/PGM/PPM.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _modeToggle() {
-    final busy = _training || _textTraining;
+    final busy = _training || _textTraining || _imageTraining;
     return SegmentedButton<_TrainMode>(
       segments: const [
         ButtonSegment(
@@ -988,6 +1615,11 @@ class _TrainPageState extends State<TrainPage> {
           value: _TrainMode.textQa,
           icon: Icon(Icons.forum),
           label: Text('Text Q&A'),
+        ),
+        ButtonSegment(
+          value: _TrainMode.image,
+          icon: Icon(Icons.image),
+          label: Text('Image'),
         ),
       ],
       selected: {_mode},
@@ -1199,6 +1831,7 @@ class _TrainPageState extends State<TrainPage> {
   @override
   Widget build(BuildContext context) {
     if (_mode == _TrainMode.textQa) return _buildTextTrain(context);
+    if (_mode == _TrainMode.image) return _buildImageTrain(context);
     final last = _history.isEmpty ? null : _history.last;
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -1468,10 +2101,18 @@ class _LossPainter extends CustomPainter {
 // ------------------------------------------------------------------ Bot page
 
 class _Message {
-  _Message(this.text, {required this.fromBot, this.probabilities});
+  _Message(
+    this.text, {
+    required this.fromBot,
+    this.probabilities,
+    this.imageBytes,
+  });
   final String text;
   final bool fromBot;
   final List<(String, double)>? probabilities;
+
+  /// Picked image shown above the text (image prediction).
+  final Uint8List? imageBytes;
 }
 
 class BotPage extends StatefulWidget {
@@ -1486,9 +2127,13 @@ class BotPage extends StatefulWidget {
     this.rustEngine,
     this.tryLoadRustEngine = true,
     this.chatEngine,
+    this.imageEngine,
     this.externalTextModelBytes,
     this.externalTextModelName,
     this.externalTextModelRevision = 0,
+    this.externalImageModelBytes,
+    this.externalImageModelName,
+    this.externalImageModelRevision = 0,
   });
   final MmModel? model;
   final String modelName;
@@ -1518,6 +2163,22 @@ class BotPage extends StatefulWidget {
   final String? externalTextModelName;
   final int externalTextModelRevision;
 
+  /// Injectable image prediction engine for tests. When null,
+  /// the Rust engine above is used if it loaded with image
+  /// support; otherwise image prediction is unavailable and
+  /// picking a GGUF image model shows a clear message while
+  /// the MLP bot keeps working.
+  final ImageEngine? imageEngine;
+
+  /// An image GGUF trained on the Train page ("Use in Bot"):
+  /// when [externalImageModelRevision] changes and the bytes
+  /// are non-null, the bot validates them and enters image
+  /// prediction mode, exactly like a picked GGUF file. Without
+  /// an image-capable engine it explains (MY+EN) instead.
+  final Uint8List? externalImageModelBytes;
+  final String? externalImageModelName;
+  final int externalImageModelRevision;
+
   @override
   State<BotPage> createState() => _BotPageState();
 }
@@ -1540,7 +2201,17 @@ class _BotPageState extends State<BotPage> {
   RustModelInfo? _textModelInfo;
   bool _chatBusy = false;
 
+  // Image prediction mode: same stateless-bytes pattern as
+  // text chat. Null bytes = not in image mode. Text chat and
+  // image mode are mutually exclusive; entering one leaves
+  // the other.
+  Uint8List? _imageModelBytes;
+  String? _imageModelFileName;
+  RustModelInfo? _imageModelInfo;
+  bool _imageBusy = false;
+
   bool get _chatMode => _textModelBytes != null;
+  bool get _imageMode => _imageModelBytes != null;
 
   RustEngine? get _engine {
     if (widget.rustEngine != null) return widget.rustEngine;
@@ -1562,10 +2233,24 @@ class _BotPageState extends State<BotPage> {
     return (engine != null && engine.canChat) ? engine : null;
   }
 
+  /// Engine that can predict images, or null when image
+  /// prediction is unavailable in this install (no native
+  /// library, or a build predating `mmte_predict_image_json`).
+  ImageEngine? get _imageEngine {
+    final injected = widget.imageEngine;
+    if (injected != null) {
+      return injected.canPredictImage ? injected : null;
+    }
+    final engine = _engine;
+    return (engine != null && engine.canPredictImage) ? engine : null;
+  }
+
   @override
   void initState() {
     super.initState();
-    if (widget.externalTextModelBytes != null) {
+    if (widget.externalImageModelBytes != null) {
+      _enterExternalImageModel();
+    } else if (widget.externalTextModelBytes != null) {
       _enterExternalTextModel();
     } else {
       _maybeGreet();
@@ -1575,6 +2260,13 @@ class _BotPageState extends State<BotPage> {
   @override
   void didUpdateWidget(BotPage old) {
     super.didUpdateWidget(old);
+    if (widget.externalImageModelRevision != old.externalImageModelRevision &&
+        widget.externalImageModelBytes != null) {
+      // "Use in Bot" from the Train page: enter image mode
+      // with the just-trained GGUF, whatever mode we were in.
+      _enterExternalImageModel();
+      return;
+    }
     if (widget.externalTextModelRevision != old.externalTextModelRevision &&
         widget.externalTextModelBytes != null) {
       // "Use in Bot" from the Train page: enter chat mode with
@@ -1582,7 +2274,7 @@ class _BotPageState extends State<BotPage> {
       _enterExternalTextModel();
       return;
     }
-    if (_chatMode) {
+    if (_chatMode || _imageMode) {
       // A new MLP model arrived behind text chat mode (e.g. trained
       // on the Train page): keep the chat untouched; leaving chat
       // mode re-greets with the new model.
@@ -1634,7 +2326,7 @@ class _BotPageState extends State<BotPage> {
 
   void _send() {
     final text = _inputController.text.trim();
-    if (text.isEmpty || _chatBusy) return;
+    if (text.isEmpty || _chatBusy || _imageMode) return;
     if (_chatMode) {
       _sendChat(text);
       return;
@@ -1882,6 +2574,10 @@ class _BotPageState extends State<BotPage> {
     }
     final textInfo = info;
     setState(() {
+      _imageModelBytes = null;
+      _imageModelFileName = null;
+      _imageModelInfo = null;
+      _imageBusy = false;
       _textModelBytes = file.bytes;
       _textModelFileName = file.name;
       _textModelInfo = textInfo;
@@ -1949,6 +2645,10 @@ class _BotPageState extends State<BotPage> {
       return;
     }
     final textInfo = info;
+    _imageModelBytes = null;
+    _imageModelFileName = null;
+    _imageModelInfo = null;
+    _imageBusy = false;
     _textModelBytes = bytes;
     _textModelFileName = name;
     _textModelInfo = textInfo;
@@ -1963,6 +2663,268 @@ class _BotPageState extends State<BotPage> {
         fromBot: true,
       ),
     );
+    _scrollToBottom();
+  }
+
+  /// Enter image prediction mode with validated GGUF [bytes],
+  /// leaving text chat mode if it was active. Mutates state
+  /// directly (callers in initState/didUpdateWidget rely on
+  /// that; the picker wraps it in setState).
+  void _enterImageMode(Uint8List bytes, String name, RustModelInfo info) {
+    _textModelBytes = null;
+    _textModelFileName = null;
+    _textModelInfo = null;
+    _chatBusy = false;
+    _imageModelBytes = bytes;
+    _imageModelFileName = name;
+    _imageModelInfo = info;
+    _imageBusy = false;
+    _messages.clear();
+    _answers.clear();
+    _messages.add(
+      _Message(
+        'မင်္ဂလာပါ! Hello, I am the $name image bot.\n'
+        '${info.classes.isEmpty ? '' : 'Classes: ${info.classes.join(', ')}\n'}'
+        'ပုံတစ်ပုံ ရွေးပြီး စစ်ပါ။ '
+        'Pick an image and I will predict its class.',
+        fromBot: true,
+      ),
+    );
+    _scrollToBottom();
+  }
+
+  /// "Pick GGUF image model": with an image-capable engine,
+  /// pick the file, validate it really is an image model, and
+  /// enter image mode. Without one, explain (MY+EN) and leave
+  /// the current bot untouched.
+  Future<void> _pickGgufImageModel() async {
+    final engine = _imageEngine;
+    if (engine == null) {
+      setState(() {
+        _messages.add(
+          _Message(
+            'Image model (GGUF) အတွက် Rust engine build လိုပါတယ်။ '
+            'ဒီ install မှာ Rust engine မပါသေးလို့ image model '
+            'သုံးမရသေးပါ — အောက်က MLP bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+            'Image prediction with a GGUF model needs the Rust '
+            'engine build, which is not in this install yet. '
+            'The MLP bot below still works.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(extensions: const ['gguf']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick GGUF file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    if (!isGgufBytes(file.bytes)) {
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က GGUF file မဟုတ်ပါ။ '
+            '"${file.name}" is not a GGUF file — pick a .gguf image '
+            'model exported by mm-ai-train (train-image / export).',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(file.bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (!mounted) return;
+    if (info == null) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(file.bytes);
+      } catch (_) {
+        detail = null;
+      }
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" ကို ဖွင့်မရပါ။ Could not load "${file.name}"'
+            '${detail != null ? ': $detail' : ''}',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    if (!info.isImage) {
+      final rejected = info;
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က ${rejected.kind} model ဖြစ်လို့ image '
+            'predict မရပါ။ Image (mmte-cnn) GGUF ကို ရွေးပါ။\n'
+            '"${file.name}" is a ${rejected.kind} model '
+            '(${rejected.architecture}), not an image model — '
+            'pick an image (mmte-cnn) GGUF'
+            '${rejected.isText ? ', or use "Pick GGUF text model" for chat' : ''}.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final imageInfo = info;
+    setState(() => _enterImageMode(file.bytes, file.name, imageInfo));
+  }
+
+  /// Enter image mode with the GGUF handed over from the Train
+  /// page, validating it through the image engine first — the
+  /// same checks a picked GGUF file gets. Without an
+  /// image-capable engine (or for bytes that do not validate),
+  /// explain in the message list and leave the current bot
+  /// untouched; never throws.
+  void _enterExternalImageModel() {
+    final bytes = widget.externalImageModelBytes;
+    if (bytes == null) return;
+    final name = widget.externalImageModelName ?? 'Image model.gguf';
+    final engine = _imageEngine;
+    if (engine == null) {
+      _messages.add(
+        _Message(
+          'Image model (GGUF) အတွက် Rust engine build လိုပါတယ်။ '
+          'ဒီ install မှာ Rust engine မပါသေးလို့ train လုပ်ထားတဲ့ '
+          'image model နဲ့ predict မရသေးပါ — GGUF file အဖြစ် '
+          'သိမ်းထားနိုင်ပါတယ်။\n'
+          'Predicting with the trained image model needs the Rust '
+          'engine build, which is not in this install yet. '
+          'You can still save it as a GGUF file from the Train page.',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (info == null || !info.isImage) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(bytes);
+      } catch (_) {
+        detail = null;
+      }
+      _messages.add(
+        _Message(
+          '"$name" ကို ဖွင့်မရပါ။ Could not load the trained model '
+          '"$name"${detail != null ? ': $detail' : ''}',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    _enterImageMode(bytes, name, info);
+  }
+
+  /// Leave image mode and return to the MLP feature bot,
+  /// re-greeting with the current MLP model.
+  void _exitImageMode() {
+    setState(() {
+      _imageModelBytes = null;
+      _imageModelFileName = null;
+      _imageModelInfo = null;
+      _imageBusy = false;
+      _messages.clear();
+      _answers.clear();
+      _greetedModel = null;
+      _maybeGreet();
+    });
+    _scrollToBottom();
+  }
+
+  /// One image prediction round: pick an image, show it with a
+  /// "predicting" bubble while the (synchronous) native decode
+  /// + CNN run, then the prediction bubble with per-class
+  /// probabilities — or a clear MY+EN error bubble.
+  Future<void> _pickImageToPredict() async {
+    final engine = _imageEngine;
+    final bytes = _imageModelBytes;
+    if (engine == null || bytes == null || _imageBusy) return;
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(
+        extensions: const ['png', 'jpg', 'jpeg', 'pgm', 'ppm'],
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick image: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    final thinking = _Message('စစ်နေပါတယ်… Predicting…', fromBot: true);
+    setState(() {
+      _imageBusy = true;
+      _messages.add(
+        _Message(file.name, fromBot: false, imageBytes: file.bytes),
+      );
+      _messages.add(thinking);
+    });
+    _scrollToBottom();
+    // Let the bubbles paint before the synchronous native call
+    // blocks this isolate for decode + prediction.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    RustImagePredictResult result;
+    try {
+      result = engine.predictImage(bytes, file.bytes);
+    } catch (e) {
+      result = RustImagePredictResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _imageBusy = false;
+      _messages.remove(thinking);
+      if (result.error != null) {
+        _messages.add(
+          _Message(
+            'Predict မရပါ။ Could not predict this image: ${result.error}',
+            fromBot: true,
+          ),
+        );
+      } else {
+        _messages.add(
+          _Message(
+            'Prediction: ${result.predicted}',
+            fromBot: true,
+            probabilities: [
+              for (var i = 0; i < result.classes.length; i++)
+                (result.classes[i], result.probabilities[i]),
+            ],
+          ),
+        );
+      }
+    });
     _scrollToBottom();
   }
 
@@ -1983,6 +2945,23 @@ class _BotPageState extends State<BotPage> {
   }
 
   void _restart() {
+    if (_imageMode) {
+      final name = _imageModelFileName ?? 'image model';
+      final info = _imageModelInfo;
+      setState(() {
+        _messages.clear();
+        _messages.add(
+          _Message(
+            'မင်္ဂလာပါ! Hello, I am the $name image bot.\n'
+            '${info == null || info.classes.isEmpty ? '' : 'Classes: ${info.classes.join(', ')}\n'}'
+            'ပုံတစ်ပုံ ရွေးပြီး စစ်ပါ။ '
+            'Pick an image and I will predict its class.',
+            fromBot: true,
+          ),
+        );
+      });
+      return;
+    }
     if (_chatMode) {
       final name = _textModelFileName ?? 'text model';
       setState(() {
@@ -2039,6 +3018,7 @@ class _BotPageState extends State<BotPage> {
       final model = MmModel.fromJsonString(result);
       setState(() => _pickedModelFileName = null);
       if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
+      if (_imageMode) _exitImageMode();
       widget.onImportModel(model, 'Imported model');
     } catch (e) {
       if (mounted) {
@@ -2067,6 +3047,7 @@ class _BotPageState extends State<BotPage> {
       final model = MmModel.fromJsonString(file.text);
       setState(() => _pickedModelFileName = file.name);
       if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
+      if (_imageMode) _exitImageMode();
       widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
@@ -2081,14 +3062,20 @@ class _BotPageState extends State<BotPage> {
   Widget build(BuildContext context) {
     final model = widget.model;
     final chatEngine = _chatEngine;
-    // Engine chip names what will actually answer: the chat engine
-    // in text mode, else the Rust predictor when loaded, else Dart.
-    final engineLabel = (_chatMode && chatEngine != null)
+    final imageEngine = _imageEngine;
+    // Engine chip names what will actually answer: the chat
+    // engine in text mode, the image engine in image mode, else
+    // the Rust predictor when loaded, else Dart.
+    final engineLabel = (_imageMode && imageEngine != null)
+        ? '${imageEngine.label} · image'
+        : (_chatMode && chatEngine != null)
         ? '${chatEngine.label} · text chat'
         : _engine != null
         ? 'Rust engine ${_engine!.version}'
         : chatEngine != null
         ? chatEngine.label
+        : imageEngine != null
+        ? imageEngine.label
         : 'Dart engine';
     return Column(
       children: [
@@ -2109,7 +3096,9 @@ class _BotPageState extends State<BotPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      _chatMode
+                      _imageMode
+                          ? (_imageModelFileName ?? 'Image model')
+                          : _chatMode
                           ? (_textModelFileName ?? 'Text model')
                           : widget.modelName,
                       maxLines: 1,
@@ -2117,7 +3106,11 @@ class _BotPageState extends State<BotPage> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      _chatMode
+                      _imageMode
+                          ? 'Image classification'
+                                '${_imageModelInfo == null || _imageModelInfo!.classes.isEmpty ? '' : ' · classes: ${_imageModelInfo!.classes.join(', ')}'}'
+                                '${_imageModelInfo?.inputSize == null ? '' : ' · ${_imageModelInfo!.inputSize}×${_imageModelInfo!.inputSize} grayscale'}'
+                          : _chatMode
                           ? 'Text Q&A · ${_textModelInfo?.name ?? 'tiny GPT text model'}'
                                 ' (${_textModelInfo?.architecture ?? 'mmte-gpt'})'
                           : model == null
@@ -2133,7 +3126,9 @@ class _BotPageState extends State<BotPage> {
               IconButton(
                 tooltip: 'Restart chat',
                 icon: const Icon(Icons.refresh),
-                onPressed: (_chatMode || model != null) ? _restart : null,
+                onPressed: (_chatMode || _imageMode || model != null)
+                    ? _restart
+                    : null,
               ),
             ],
           ),
@@ -2179,6 +3174,19 @@ class _BotPageState extends State<BotPage> {
                         icon: const Icon(Icons.numbers),
                         label: const Text('Back to MLP bot'),
                       ),
+                    if (_imageMode)
+                      TextButton.icon(
+                        onPressed: _imageBusy ? null : _exitImageMode,
+                        icon: const Icon(Icons.numbers),
+                        label: const Text('Back to MLP bot'),
+                      ),
+                    TextButton.icon(
+                      onPressed: (_chatBusy || _imageBusy)
+                          ? null
+                          : _pickGgufImageModel,
+                      icon: const Icon(Icons.image),
+                      label: const Text('Pick GGUF image model'),
+                    ),
                     TextButton.icon(
                       onPressed: _importJson,
                       icon: const Icon(Icons.content_paste),
@@ -2187,14 +3195,22 @@ class _BotPageState extends State<BotPage> {
                     const SizedBox(width: 8),
                     Chip(
                       avatar: Icon(
-                        (_engine != null || chatEngine != null)
+                        (_engine != null ||
+                                chatEngine != null ||
+                                imageEngine != null)
                             ? Icons.memory
                             : Icons.code,
                         size: 18,
                       ),
                       label: Text(engineLabel),
                     ),
-                    if (_chatMode && _textModelFileName != null) ...[
+                    if (_imageMode && _imageModelFileName != null) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.description, size: 18),
+                        label: Text(_imageModelFileName!),
+                      ),
+                    ] else if (_chatMode && _textModelFileName != null) ...[
                       const SizedBox(width: 8),
                       Chip(
                         avatar: const Icon(Icons.description, size: 18),
@@ -2215,7 +3231,8 @@ class _BotPageState extends State<BotPage> {
         ),
         const Divider(height: 1),
         Expanded(
-          child: (model == null && !_chatMode && _messages.isEmpty)
+          child:
+              (model == null && !_chatMode && !_imageMode && _messages.isEmpty)
               ? Center(
                   child: Text(widget.loadError ?? 'Loading bundled model…'),
                 )
@@ -2226,38 +3243,56 @@ class _BotPageState extends State<BotPage> {
                   itemBuilder: (context, i) => _bubble(context, _messages[i]),
                 ),
         ),
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _inputController,
-                  enabled: !_chatBusy,
-                  keyboardType: _chatMode
-                      ? TextInputType.text
-                      : TextInputType.number,
-                  textInputAction: TextInputAction.send,
-                  decoration: InputDecoration(
-                    hintText: _chatMode
-                        ? 'Ask a question… မေးခွန်းမေးပါ…'
-                        : 'Type a number…',
-                    border: const OutlineInputBorder(),
+        if (_imageMode)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _imageBusy ? null : _pickImageToPredict,
+                    icon: const Icon(Icons.add_photo_alternate),
+                    label: Text(
+                      _imageBusy ? 'Predicting…' : 'Pick image to predict',
+                    ),
                   ),
-                  onSubmitted: (_) => _send(),
                 ),
-              ),
-              const SizedBox(width: 8),
-              FilledButton.icon(
-                onPressed: ((_chatMode || model != null) && !_chatBusy)
-                    ? _send
-                    : null,
-                icon: const Icon(Icons.send),
-                label: const Text('Send'),
-              ),
-            ],
+              ],
+            ),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _inputController,
+                    enabled: !_chatBusy,
+                    keyboardType: _chatMode
+                        ? TextInputType.text
+                        : TextInputType.number,
+                    textInputAction: TextInputAction.send,
+                    decoration: InputDecoration(
+                      hintText: _chatMode
+                          ? 'Ask a question… မေးခွန်းမေးပါ…'
+                          : 'Type a number…',
+                      border: const OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _send(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: ((_chatMode || model != null) && !_chatBusy)
+                      ? _send
+                      : null,
+                  icon: const Icon(Icons.send),
+                  label: const Text('Send'),
+                ),
+              ],
+            ),
           ),
-        ),
       ],
     );
   }
@@ -2284,6 +3319,25 @@ class _BotPageState extends State<BotPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (message.imageBytes != null) ...[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.memory(
+                  message.imageBytes!,
+                  width: 180,
+                  height: 180,
+                  fit: BoxFit.contain,
+                  // PGM/PPM cannot render in Flutter; the Rust
+                  // engine still predicts from them.
+                  errorBuilder: (context, error, stack) => const SizedBox(
+                    width: 180,
+                    height: 80,
+                    child: Icon(Icons.image, size: 40),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             Text(message.text),
             if (message.probabilities != null) ...[
               const SizedBox(height: 8),

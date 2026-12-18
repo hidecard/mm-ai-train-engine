@@ -1,8 +1,47 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// Release signing (see docs/en/10-signing.md / docs/my/10-signing.md).
+//
+// If app/android/key.properties exists, the release build is signed with
+// the keystore it points to. That file and the keystore itself are
+// gitignored and must never be committed or shared; copy
+// app/android/key.properties.example to key.properties and fill in your
+// own values locally.
+//
+// If key.properties does NOT exist (fresh clone, CI without secrets),
+// the release build falls back to the debug signing config, exactly as
+// before, so local and CI builds keep working unchanged. A debug-signed
+// APK is fine for testing but must not be published as a release.
+//
+// If key.properties exists but is incomplete, or its storeFile does not
+// exist, configuration fails with a clear error instead of silently
+// falling back to debug signing.
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasReleaseSigning = keystorePropertiesFile.exists()
+if (hasReleaseSigning) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+    listOf("storeFile", "storePassword", "keyAlias", "keyPassword").forEach { key ->
+        require(!keystoreProperties.getProperty(key).isNullOrBlank()) {
+            "app/android/key.properties is missing '$key'. " +
+                "See app/android/key.properties.example and docs/en/10-signing.md."
+        }
+    }
+    // storeFile may be an absolute path, or relative to app/android/
+    // (the folder key.properties lives in).
+    require(rootProject.file(keystoreProperties.getProperty("storeFile")).exists()) {
+        "Keystore file not found: ${keystoreProperties.getProperty("storeFile")} " +
+            "(storeFile in app/android/key.properties is resolved relative to " +
+            "app/android/ unless it is an absolute path)."
+    }
 }
 
 android {
@@ -49,11 +88,27 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Real release key when app/android/key.properties exists;
+            // debug keys otherwise, so `flutter run --release` and CI
+            // builds without secrets keep working unchanged.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

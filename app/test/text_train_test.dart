@@ -74,6 +74,7 @@ class FakeTextTrainer {
       pairs: pairs,
       documents: decoded['format'] == 'qa' ? pairs : 1,
       ggufBytes: fakeGgufBytes,
+      arch: decoded['arch'] as String? ?? 'mmte',
     );
   }
 }
@@ -170,6 +171,19 @@ void main() {
         'epochs': 60,
       });
     });
+
+    test('arch is sent when set', () {
+      final decoded =
+          jsonDecode(
+                encodeTextTrainRequest(
+                  data: 'hello',
+                  format: 'text',
+                  arch: 'llama',
+                ),
+              )
+              as Map<String, dynamic>;
+      expect(decoded['arch'], 'llama');
+    });
   });
 
   group('parseRustTextTrainReply', () {
@@ -192,6 +206,22 @@ void main() {
       expect(result.epochs, 60);
       expect(result.pairs, 12);
       expect(result.ggufBytes, fakeGgufBytes);
+      // No arch in the reply (older native build) parses as mmte.
+      expect(result.arch, 'mmte');
+    });
+
+    test('arch echo is parsed', () {
+      final reply = jsonEncode({
+        'ok': true,
+        'arch': 'llama',
+        'loss_first': 5.1,
+        'loss_last': 0.42,
+        'epochs': 60,
+        'pairs': 12,
+        'documents': 12,
+        'gguf_base64': base64Encode(fakeGgufBytes),
+      });
+      expect(parseRustTextTrainReply(reply).arch, 'llama');
     });
 
     test('failure and malformed replies become error results', () {
@@ -410,6 +440,62 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Could not train'), findsOneWidget);
     expect(find.textContaining('data is over the limit'), findsOneWidget);
+    expect(find.text('Use in Bot'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('llama arch toggle sends arch and shows it in result', (
+    tester,
+  ) async {
+    final trainer = FakeTextTrainer();
+    await pumpApp(tester, textTrainRunner: trainer.call);
+    await openTextQaMode(tester);
+    await tester.tap(find.text('Load sample Q&A'));
+    await tester.pumpAndSettle();
+    // Default is MMTE GPT; switch to Llama GGUF.
+    await scrollTrainTo(tester, find.text('Llama GGUF'));
+    await tester.tap(find.text('Llama GGUF'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('not yet verified in llama.cpp'),
+      findsOneWidget,
+    );
+    await scrollTrainTo(tester, find.text('Train text model'));
+    await tester.tap(find.text('Train text model'));
+    await tester.pumpAndSettle();
+    final request = jsonDecode(trainer.requests.single) as Map<String, dynamic>;
+    expect(request['arch'], 'llama');
+    await scrollTrainTo(tester, find.textContaining('arch llama'));
+    expect(find.textContaining('arch llama'), findsOneWidget);
+    expect(find.text('Use in Bot'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('old engine ignoring arch is an honest error, not a '
+      'mislabelled model', (tester) async {
+    // Runner that always trains mmte (older native build ignoring
+    // the unknown arch field, replying with no arch echo).
+    await pumpApp(
+      tester,
+      textTrainRunner: (inputJson) async => RustTextTrainResult(
+        lossFirst: 5.0,
+        lossLast: 0.4,
+        epochs: 60,
+        pairs: 1,
+        documents: 1,
+        ggufBytes: fakeGgufBytes,
+      ),
+    );
+    await openTextQaMode(tester);
+    await tester.tap(find.text('Load sample Q&A'));
+    await tester.pumpAndSettle();
+    await scrollTrainTo(tester, find.text('Llama GGUF'));
+    await tester.tap(find.text('Llama GGUF'));
+    await tester.pumpAndSettle();
+    await scrollTrainTo(tester, find.text('Train text model'));
+    await tester.tap(find.text('Train text model'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('does not support the "llama"'), findsOneWidget);
     expect(find.text('Use in Bot'), findsNothing);
     expect(tester.takeException(), isNull);
   });

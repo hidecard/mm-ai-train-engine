@@ -599,6 +599,7 @@ class _TrainPageState extends State<TrainPage> {
   final _qaController = TextEditingController();
   final _qaModelNameController = TextEditingController(text: 'My Q&A model');
   String _qaFormat = 'qa'; // 'qa' (JSONL) | 'text' (plain text)
+  String _qaArch = 'mmte'; // 'mmte' (tiny GPT) | 'llama' (llama GGUF)
   String? _pickedQaName;
   double _qaEpochs = 60;
   bool _textTraining = false;
@@ -1054,9 +1055,21 @@ class _TrainPageState extends State<TrainPage> {
         encodeTextTrainRequest(
           data: data,
           format: _qaFormat,
+          arch: _qaArch,
           epochs: _qaEpochs.round(),
         ),
       );
+      // An older native build ignores the unknown `arch` field and
+      // trains mmte; its reply echoes no arch (parsed as 'mmte').
+      // Never present that model as the requested architecture.
+      if (result.ok && result.arch != _qaArch) {
+        result = RustTextTrainResult.failure(
+          'this Rust engine build does not support the '
+          '"$_qaArch" architecture yet (it trained '
+          '"${result.arch}"); update the app/engine, or train with '
+          'the CLI (mm-ai-train train-text --arch $_qaArch)',
+        );
+      }
     } catch (e) {
       result = RustTextTrainResult.failure('$e');
     }
@@ -1640,8 +1653,8 @@ class _TrainPageState extends State<TrainPage> {
           style: Theme.of(context).textTheme.headlineSmall,
         ),
         const Text(
-          'မေးခွန်း/အဖြေ ထည့်ပြီး tiny GPT ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
-          'Trains a tiny GPT on-device — no network, no API key. '
+          'မေးခွန်း/အဖြေ ထည့်ပြီး tiny text model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
+          'Trains a tiny text model on-device — no network, no API key. '
           'Small data, small model: it learns your Q&A, it is not a big LLM.',
         ),
         const SizedBox(height: 12),
@@ -1706,6 +1719,27 @@ class _TrainPageState extends State<TrainPage> {
           onSelectionChanged: _textTraining
               ? null
               : (s) => setState(() => _qaFormat = s.first),
+        ),
+        const SizedBox(height: 8),
+        SegmentedButton<String>(
+          segments: const [
+            ButtonSegment(value: 'mmte', label: Text('MMTE GPT')),
+            ButtonSegment(value: 'llama', label: Text('Llama GGUF')),
+          ],
+          selected: {_qaArch},
+          onSelectionChanged: _textTraining
+              ? null
+              : (s) => setState(() => _qaArch = s.first),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _qaArch == 'llama'
+              ? 'Llama architecture GGUF — the llama.cpp format '
+                    '(experimental; not yet verified in llama.cpp). '
+                    'Chat/save work the same in this app.'
+              : 'MMTE GPT — this engine\'s own tiny GPT architecture '
+                    '(default).',
+          style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 8),
         TextField(
@@ -1789,6 +1823,7 @@ class _TrainPageState extends State<TrainPage> {
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                   Text(
+                    'arch ${result.arch} · '
                     'loss ${result.lossFirst.toStringAsFixed(4)} → '
                     '${result.lossLast.toStringAsFixed(4)} · '
                     '${result.epochs} epochs · '
@@ -2561,10 +2596,10 @@ class _BotPageState extends State<BotPage> {
         _messages.add(
           _Message(
             '"${file.name}" က ${rejected.kind} model ဖြစ်လို့ text chat မရပါ။ '
-            'Text (mmte-gpt) GGUF ကို ရွေးပါ။\n'
+            'Text (mmte-gpt/llama) GGUF ကို ရွေးပါ။\n'
             '"${file.name}" is ${rejected.kind == 'mlp' ? 'an MLP' : 'an ${rejected.kind}'} '
             'model (${rejected.architecture}), not a text model — '
-            'pick a text (mmte-gpt) GGUF for chat.',
+            'pick a text (mmte-gpt/llama) GGUF for chat.',
             fromBot: true,
           ),
         );

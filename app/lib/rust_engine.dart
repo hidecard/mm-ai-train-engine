@@ -291,6 +291,7 @@ class RustTextTrainResult {
     required this.pairs,
     required this.documents,
     required this.ggufBytes,
+    this.arch = 'mmte',
   }) : error = null;
 
   const RustTextTrainResult.failure(String message)
@@ -300,6 +301,7 @@ class RustTextTrainResult {
       pairs = 0,
       documents = 0,
       ggufBytes = null,
+      arch = 'mmte',
       error = message;
 
   final double lossFirst;
@@ -314,8 +316,18 @@ class RustTextTrainResult {
   /// Documents trained on (Q&A records + plain-text records).
   final int documents;
 
-  /// Trained text GGUF bytes (`mmte-gpt`), or null on failure.
+  /// Trained text GGUF bytes (`mmte-gpt` or `llama` architecture,
+  /// see [arch]), or null on failure.
   final Uint8List? ggufBytes;
+
+  /// Architecture actually trained, echoed by the native reply:
+  /// `'mmte'` (default tiny GPT) or `'llama'` (llama-architecture
+  /// GGUF). Replies from older native builds carry no `arch` field
+  /// and parse as `'mmte'`, which is what those builds train — the
+  /// Train page compares this with the requested arch so a llama
+  /// request on an old engine is an honest error, never a silently
+  /// mislabelled mmte model.
+  final String arch;
 
   final String? error;
 
@@ -324,7 +336,10 @@ class RustTextTrainResult {
 
 /// Encode one `mmte_train_text_json` request. [format] is `'qa'`
 /// (JSONL `{"question","answer"}` lines) or `'text'` (one
-/// plain-text document). Hyper-parameters left null use the
+/// plain-text document). [arch] is `'mmte'` (default tiny GPT) or
+/// `'llama'` (llama-architecture GGUF); left null it is not sent
+/// and the native side defaults to `'mmte'`.
+/// Hyper-parameters left null use the
 /// native small on-device defaults (epochs 60, d_model 64,
 /// 2 layers, context 64, merges 256, lr 0.005, seed 42); the
 /// native side clamps everything to its documented limits.
@@ -332,6 +347,7 @@ class RustTextTrainResult {
 String encodeTextTrainRequest({
   required String data,
   required String format,
+  String? arch,
   int? epochs,
   double? lr,
   int? dModel,
@@ -344,6 +360,7 @@ String encodeTextTrainRequest({
   return jsonEncode({
     'data': data,
     'format': format,
+    'arch': ?arch,
     'epochs': ?epochs,
     'lr': ?lr,
     'd_model': ?dModel,
@@ -410,6 +427,7 @@ RustTextTrainResult parseRustTextTrainReply(String jsonText) {
       'Rust engine returned a model that is not GGUF',
     );
   }
+  final arch = decoded['arch'];
   return RustTextTrainResult(
     lossFirst: lossFirst.toDouble(),
     lossLast: lossLast.toDouble(),
@@ -417,6 +435,8 @@ RustTextTrainResult parseRustTextTrainReply(String jsonText) {
     pairs: pairs.toInt(),
     documents: documents is num ? documents.toInt() : pairs.toInt(),
     ggufBytes: ggufBytes,
+    // Absent (older native build) = mmte, what those builds train.
+    arch: arch is String ? arch : 'mmte',
   );
 }
 

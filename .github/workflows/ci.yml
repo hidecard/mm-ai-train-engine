@@ -98,10 +98,10 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
           echo "NDK: $ANDROID_NDK_HOME"
-          ./scripts/build-ffi.sh android
+          bash scripts/build-ffi.sh android
       - name: Verify FFI libraries (exist, no libc++_shared)
         working-directory: .
-        run: ./scripts/build-ffi.sh verify
+        run: bash scripts/build-ffi.sh verify
       - run: flutter pub get
       - run: flutter build apk --debug
       - name: Verify APK contains Rust FFI libraries
@@ -167,6 +167,8 @@ jobs:
           ls -la "app/native/${{ matrix.platform }}/"
       - run: flutter pub get
       - name: Build desktop app
+        env:
+          CMAKE_GENERATOR: ${{ matrix.platform == 'windows' && 'Visual Studio 17 2022' || '' }}
         run: flutter build ${{ matrix.platform }} --release
       - name: Verify Rust engine is bundled
         working-directory: .

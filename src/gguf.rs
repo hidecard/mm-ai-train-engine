@@ -6,7 +6,8 @@
 //! models can be saved as `.gguf` files like other local models.
 //!
 //! Honest limit: the architectures written by this module are custom
-//! (`mmte-mlp`, `mmte-gpt`, `mmte-cnn` in `general.architecture`), so
+//! (`mmte-mlp`, `mmte-gpt`, `mmte-cnn`, `mmte-audio`, `mmte-forecast`
+//! in `general.architecture`), so
 //! llama.cpp and other GGUF runners will NOT run these files — only
 //! this engine reads them back. The container is real GGUF v3; the
 //! architecture is ours. A natively llama-shaped model is exported
@@ -40,7 +41,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::checkpoint::{create_parent_dirs, ImageModelFile, ModelFile, TextModelFile};
+use crate::checkpoint::{
+    create_parent_dirs, AudioModelFile, ForecastModelFile, ImageModelFile, ModelFile, TextModelFile,
+};
 use crate::cnn::CnnConfig;
 use crate::error::{Error, Result};
 use crate::gpt::GptConfig;
@@ -1178,6 +1181,217 @@ pub fn image_from_gguf(file: &GgufFile) -> Result<ImageModelFile> {
     };
     model.to_cnn()?;
     Ok(model)
+}
+
+/// Save an audio model as GGUF (`general.architecture = "mmte-audio"`).
+pub fn save_audio_gguf(path: impl AsRef<Path>, model: &AudioModelFile) -> Result<()> {
+    save_audio_gguf_quantized(path, model, Quantization::F32)
+}
+
+pub fn save_audio_gguf_quantized(
+    path: impl AsRef<Path>,
+    model: &AudioModelFile,
+    quant: Quantization,
+) -> Result<()> {
+    let bytes = audio_gguf_bytes_quantized(model, quant)?;
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Serialize an audio model as GGUF bytes (FFI/app use).
+pub fn audio_gguf_bytes_quantized(model: &AudioModelFile, quant: Quantization) -> Result<Vec<u8>> {
+    let clf = &model.classifier;
+    let mut sizes = vec![clf.input_dim()];
+    sizes.extend(clf.hidden_sizes());
+    sizes.push(clf.num_classes());
+    let metadata = vec![
+        meta_str("general.architecture", "mmte-audio"),
+        meta_str("general.name", "mm-ai-train-engine audio model"),
+        meta_str("mmte.activation", clf.activation_name()),
+        (
+            "mmte.sizes".into(),
+            MetaValue::ArrayU32(sizes.iter().map(|s| *s as u32).collect()),
+        ),
+        meta_strs("mmte.class_names", clf.classes()),
+        meta_u32("mmte.feature_dim", clf.input_dim()),
+        meta_u32("mmte.mel_bins", crate::audio::MEL_BINS),
+        meta_u32("mmte.sample_rate", clf.sample_rate() as usize),
+        meta_f32s("mmte.feature_mean", clf.feature_mean()),
+        meta_f32s("mmte.feature_std", clf.feature_std()),
+        ("mmte.final_loss".into(), MetaValue::F64(model.final_loss)),
+        (
+            "mmte.has_final_accuracy".into(),
+            MetaValue::Bool(model.final_accuracy.is_some()),
+        ),
+        (
+            "mmte.final_accuracy".into(),
+            MetaValue::F64(model.final_accuracy.unwrap_or(0.0)),
+        ),
+        meta_u32("mmte.train_files", model.train_files),
+    ];
+    let mut params = Vec::new();
+    for (i, (weight, bias)) in clf.layers().iter().enumerate() {
+        let in_dim = weight.len();
+        let out_dim = bias.len();
+        let mut data = Vec::with_capacity(in_dim * out_dim);
+        for row in weight {
+            data.extend_from_slice(row);
+        }
+        params.push(Param::new(
+            format!("layer{i}.weight"),
+            vec![in_dim, out_dim],
+            data,
+        )?);
+        params.push(Param::new(
+            format!("layer{i}.bias"),
+            vec![out_dim],
+            bias.clone(),
+        )?);
+    }
+    write_gguf_bytes_quantized(&metadata, &params, quant)
+}
+
+pub fn audio_from_gguf(file: &GgufFile) -> Result<AudioModelFile> {
+    let classes = require_strs(file, "mmte.class_names")?;
+    let sizes = require(file, "mmte.sizes")?
+        .as_u32_array()
+        .map(|v| v.iter().map(|s| *s as usize).collect::<Vec<_>>())
+        .ok_or_else(|| Error::Checkpoint("gguf: mmte.sizes must be an integer array".into()))?;
+    if sizes.len() < 2 {
+        return err("gguf: mmte.sizes needs at least [input, classes]");
+    }
+    let mut layers = Vec::new();
+    for i in 0..sizes.len() - 1 {
+        let (in_dim, out_dim) = (sizes[i], sizes[i + 1]);
+        let w = file
+            .tensors
+            .iter()
+            .find(|t| t.name == format!("layer{i}.weight"))
+            .ok_or_else(|| Error::Checkpoint(format!("gguf: missing tensor layer{i}.weight")))?;
+        let b = file
+            .tensors
+            .iter()
+            .find(|t| t.name == format!("layer{i}.bias"))
+            .ok_or_else(|| Error::Checkpoint(format!("gguf: missing tensor layer{i}.bias")))?;
+        if w.data.len() != in_dim * out_dim || b.data.len() != out_dim {
+            return err(format!("gguf: layer{i} tensor size mismatch"));
+        }
+        let weight: Vec<Vec<f32>> = (0..in_dim)
+            .map(|r| w.data[r * out_dim..(r + 1) * out_dim].to_vec())
+            .collect();
+        layers.push((weight, b.data.clone()));
+    }
+    let classifier = crate::audio::AudioClassifier::from_parts(
+        classes,
+        layers,
+        require_f32s(file, "mmte.feature_mean")?,
+        require_f32s(file, "mmte.feature_std")?,
+        require_u32(file, "mmte.sample_rate")? as u32,
+    )?;
+    let has_accuracy = require(file, "mmte.has_final_accuracy")?
+        .as_bool()
+        .unwrap_or(false);
+    Ok(AudioModelFile {
+        classifier,
+        final_loss: require(file, "mmte.final_loss")?.as_f64().unwrap_or(0.0),
+        final_accuracy: if has_accuracy {
+            require(file, "mmte.final_accuracy")?.as_f64()
+        } else {
+            None
+        },
+        train_files: require_u32(file, "mmte.train_files")?,
+    })
+}
+
+/// Save a forecast model as GGUF (`general.architecture = "mmte-forecast"`).
+pub fn save_forecast_gguf(path: impl AsRef<Path>, model: &ForecastModelFile) -> Result<()> {
+    save_forecast_gguf_quantized(path, model, Quantization::F32)
+}
+
+pub fn save_forecast_gguf_quantized(
+    path: impl AsRef<Path>,
+    model: &ForecastModelFile,
+    quant: Quantization,
+) -> Result<()> {
+    let bytes = forecast_gguf_bytes_quantized(model, quant)?;
+    create_parent_dirs(path.as_ref())?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Serialize a forecast model as GGUF bytes (FFI/app use).
+pub fn forecast_gguf_bytes_quantized(
+    model: &ForecastModelFile,
+    quant: Quantization,
+) -> Result<Vec<u8>> {
+    let m = &model.model;
+    let metadata = vec![
+        meta_str("general.architecture", "mmte-forecast"),
+        meta_str("general.name", "mm-ai-train-engine forecast model"),
+        meta_str("mmte.activation", m.activation().name()),
+        (
+            "mmte.sizes".into(),
+            MetaValue::ArrayU32(m.sizes().iter().map(|s| *s as u32).collect()),
+        ),
+        meta_u32("mmte.window", m.window()),
+        meta_u32("mmte.horizon", m.horizon()),
+        ("mmte.mean".into(), MetaValue::F64(m.mean() as f64)),
+        ("mmte.std".into(), MetaValue::F64(m.std() as f64)),
+        ("mmte.val_mae".into(), MetaValue::F64(model.val_mae)),
+        ("mmte.val_rmse".into(), MetaValue::F64(model.val_rmse)),
+        (
+            "mmte.naive_val_mae".into(),
+            MetaValue::F64(model.naive_val_mae),
+        ),
+        (
+            "mmte.naive_val_rmse".into(),
+            MetaValue::F64(model.naive_val_rmse),
+        ),
+        meta_u32("mmte.train_points", model.train_points),
+    ];
+    write_gguf_bytes_quantized(&metadata, m.params(), quant)
+}
+
+pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
+    let sizes = require(file, "mmte.sizes")?
+        .as_u32_array()
+        .map(|v| v.iter().map(|s| *s as usize).collect::<Vec<_>>())
+        .ok_or_else(|| Error::Checkpoint("gguf: mmte.sizes must be an integer array".into()))?;
+    let activation_name = require_str(file, "mmte.activation")?;
+    let activation = Activation::from_name(&activation_name).ok_or_else(|| {
+        Error::Checkpoint(format!("gguf: unknown activation {activation_name:?}"))
+    })?;
+    let mut mlp = crate::nn::Mlp::new(&sizes, activation, &mut crate::rng::Rng::new(0))?;
+    if mlp.params().len() != file.tensors.len() {
+        return err("gguf: forecast tensor count does not match mmte.sizes");
+    }
+    for (dst, src) in mlp.params_mut().iter_mut().zip(&file.tensors) {
+        if dst.name != src.name || dst.shape != src.shape || dst.data.len() != src.data.len() {
+            return err(format!(
+                "gguf: forecast tensor {:?} does not match architecture",
+                src.name
+            ));
+        }
+        dst.data.copy_from_slice(&src.data);
+    }
+    let model = crate::forecast::ForecastModel::from_parts(
+        require_u32(file, "mmte.window")?,
+        require_u32(file, "mmte.horizon")?,
+        require(file, "mmte.mean")?.as_f64().unwrap_or(0.0) as f32,
+        require(file, "mmte.std")?.as_f64().unwrap_or(1.0) as f32,
+        mlp,
+    )?;
+    Ok(ForecastModelFile {
+        model,
+        val_mae: require(file, "mmte.val_mae")?.as_f64().unwrap_or(0.0),
+        val_rmse: require(file, "mmte.val_rmse")?.as_f64().unwrap_or(0.0),
+        naive_val_mae: require(file, "mmte.naive_val_mae")?.as_f64().unwrap_or(0.0),
+        naive_val_rmse: require(file, "mmte.naive_val_rmse")?
+            .as_f64()
+            .unwrap_or(0.0),
+        train_points: require_u32(file, "mmte.train_points")?,
+    })
 }
 
 /// Architecture string of a GGUF file, if present.

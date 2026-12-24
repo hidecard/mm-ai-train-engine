@@ -6,7 +6,9 @@
 //!   valid until the next `mmte_*` call on the same thread.
 //! - [`mmte_predict_json`], [`mmte_chat_json`],
 //!   [`mmte_model_info_json`], [`mmte_train_text_json`],
-//!   [`mmte_train_image_json`] and [`mmte_predict_image_json`] return
+//!   [`mmte_train_image_json`], [`mmte_predict_image_json`],
+//!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`] and
+//!   [`mmte_train_forecast_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -315,10 +317,16 @@ fn any_model_from_gguf_bytes(bytes: &[u8]) -> Result<(AnyModelFile, String), Str
         Some("llama") => {
             AnyModelFile::Llama(llama_model_from_gguf(&file).map_err(|e| e.to_string())?)
         }
+        Some("mmte-audio") => {
+            AnyModelFile::Audio(crate::gguf::audio_from_gguf(&file).map_err(|e| e.to_string())?)
+        }
+        Some("mmte-forecast") => AnyModelFile::Forecast(
+            crate::gguf::forecast_from_gguf(&file).map_err(|e| e.to_string())?,
+        ),
         Some(other) => {
             return Err(format!(
                 "gguf: architecture {other:?} is not an Mm AI Train Engine model \
-                 (expected mmte-mlp/mmte-gpt/mmte-cnn/llama); other GGUF runners' models \
+                 (expected mmte-mlp/mmte-gpt/mmte-cnn/mmte-audio/mmte-forecast/llama); other GGUF runners' models \
                  cannot be loaded by this engine"
             ))
         }
@@ -1611,6 +1619,12 @@ fn predict_image_inner(bytes: &[u8], image_base64: &str) -> Result<String, Strin
                  image prediction"
                 .into())
         }
+        AnyModelFile::Audio(_) | AnyModelFile::Forecast(_) => {
+            return Err("this GGUF is an audio/forecast model, not an image \
+                 (mmte-cnn) model; pick an image model GGUF for \
+                 image prediction"
+                .into())
+        }
     };
     let _ = arch;
     let cnn = file.to_cnn().map_err(|e| e.to_string())?;
@@ -1699,6 +1713,380 @@ pub extern "C" fn mmte_predict_image_json(
     let json = match result {
         Ok(json) => json,
         Err(_) => train_error_json("mmte_predict_image_json: internal panic caught"),
+    };
+    into_c_string(json)
+}
+
+// ------------------------------------------------- audio/forecast train/predict
+
+const MAX_AUDIO_TRAIN_INPUT_BYTES: usize = 48 * 1024 * 1024;
+const MAX_AUDIO_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_AUDIO_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AUDIO_CLASSES: usize = 20;
+const MAX_TRAIN_AUDIO_FILES: usize = 500;
+const MAX_AUDIO_EPOCHS: usize = 300;
+const MAX_FORECAST_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn train_audio_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_AUDIO_TRAIN_INPUT_BYTES {
+        return Err(format!(
+            "train request is {} bytes, over the {MAX_AUDIO_TRAIN_INPUT_BYTES}-byte limit; \
+             use fewer or smaller WAV files, or train with the CLI (mm-ai-train train-audio)",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json).map_err(|e| format!("train request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("train request: expected a JSON object".into()),
+    };
+    let class_items = match object_field(entries, "classes") {
+        Some(Json::Arr(items)) => items,
+        _ => {
+            return Err("train request: \"classes\" must be an array of \
+                 {\"name\": \"...\", \"files_b64\": [\"<wav base64>\", ...]}"
+                .into())
+        }
+    };
+    if class_items.len() < 2 || class_items.len() > MAX_AUDIO_CLASSES {
+        return Err(format!(
+            "train request: need 2..={MAX_AUDIO_CLASSES} classes, got {}",
+            class_items.len()
+        ));
+    }
+    let mut class_names: Vec<String> = Vec::new();
+    let mut features: Vec<Vec<f32>> = Vec::new();
+    let mut labels: Vec<usize> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut sample_rate = 0u32;
+    for (label, item) in class_items.iter().enumerate() {
+        let class_entries = match item {
+            Json::Obj(entries) => entries,
+            _ => return Err(format!("train request: classes[{label}] must be an object")),
+        };
+        let name = match object_field(class_entries, "name") {
+            Some(Json::Str(s)) if !s.trim().is_empty() && s.chars().count() <= 64 => {
+                s.trim().to_string()
+            }
+            _ => {
+                return Err(format!(
+                "train request: classes[{label}] \"name\" must be a non-empty string (<=64 chars)"
+            ))
+            }
+        };
+        if class_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            return Err(format!("train request: duplicate class name {name:?}"));
+        }
+        let files = match object_field(class_entries, "files_b64") {
+            Some(Json::Arr(items)) if !items.is_empty() => items,
+            _ => {
+                return Err(format!(
+                    "train request: class {name:?} \"files_b64\" must be a non-empty array"
+                ))
+            }
+        };
+        for (index, file) in files.iter().enumerate() {
+            let base64 = match file {
+                Json::Str(s) => s.as_str(),
+                _ => {
+                    return Err(format!(
+                        "train request: class {name:?} file {} must be a base64 string",
+                        index + 1
+                    ))
+                }
+            };
+            let what = format!("class {name:?} file {}", index + 1);
+            let bytes = base64_decode(base64, &what, MAX_AUDIO_FILE_BYTES)?;
+            total_bytes += bytes.len();
+            if total_bytes > MAX_AUDIO_TOTAL_BYTES {
+                return Err(format!(
+                    "train request: WAV files total over the on-device limit of \
+                     {MAX_AUDIO_TOTAL_BYTES} bytes; use fewer/smaller files or the CLI"
+                ));
+            }
+            let wav = crate::audio::decode_wav(&bytes)
+                .map_err(|e| format!("{what}: cannot decode WAV ({e}); use uncompressed WAV"))?;
+            if sample_rate == 0 {
+                sample_rate = wav.sample_rate;
+            }
+            features.push(crate::audio::extract_features(
+                &wav.samples,
+                wav.sample_rate,
+            ));
+            labels.push(label);
+            if features.len() > MAX_TRAIN_AUDIO_FILES {
+                return Err(format!(
+                    "train request: over the on-device limit of {MAX_TRAIN_AUDIO_FILES} files"
+                ));
+            }
+        }
+        class_names.push(name);
+    }
+    let epochs = train_int_field(entries, "epochs", 60, 1, MAX_AUDIO_EPOCHS)?;
+    let hidden: Vec<usize> = match object_field(entries, "hidden") {
+        None | Some(Json::Null) => vec![32],
+        Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 4 => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Json::Num(n) if n.is_finite() && n.fract() == 0.0 => {
+                        out.push(n.clamp(4.0, 256.0) as usize)
+                    }
+                    _ => {
+                        return Err("train request: \"hidden\" must be an array of integers".into())
+                    }
+                }
+            }
+            out
+        }
+        Some(_) => {
+            return Err("train request: \"hidden\" must be an array of 1..=4 integers".into())
+        }
+    };
+    let lr = match object_field(entries, "lr") {
+        None | Some(Json::Null) => 0.01f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(0.0001, 0.1) as f32,
+        Some(_) => return Err("train request: \"lr\" must be a number".into()),
+    };
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => return Err("train request: \"seed\" must be a non-negative integer".into()),
+    };
+    let train_files = features.len();
+    let (classifier, report) = crate::audio::AudioClassifier::train_at_sample_rate(
+        &features,
+        &labels,
+        class_names.clone(),
+        &hidden,
+        epochs,
+        lr,
+        seed,
+        sample_rate,
+    )
+    .map_err(|e| e.to_string())?;
+    if !report.final_loss.is_finite() {
+        return Err("training produced a non-finite loss; try a smaller learning rate".into());
+    }
+    let model_file = crate::checkpoint::AudioModelFile {
+        classifier,
+        final_loss: report.final_loss,
+        final_accuracy: Some(report.accuracy as f64),
+        train_files,
+    };
+    let gguf = crate::gguf::audio_gguf_bytes_quantized(&model_file, Quantization::F32)
+        .map_err(|e| e.to_string())?;
+    let parsed = parse_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
+    crate::gguf::audio_from_gguf(&parsed).map_err(|e| e.to_string())?;
+    let classes_json: Vec<String> = class_names.iter().map(|c| json_escape(c)).collect();
+    let encoded = base64_encode(&gguf);
+    Ok(format!(
+        "{{\"ok\":true,\"loss\":{:?},\"accuracy\":{:?},\"epochs\":{epochs},\
+         \"files\":{train_files},\"classes\":[{}],\"gguf_b64\":\"{encoded}\",\
+         \"gguf_base64\":\"{encoded}\"}}",
+        report.final_loss,
+        report.accuracy,
+        classes_json.join(",")
+    ))
+}
+
+/// Train a log-mel audio classifier on labelled WAV clips, on-device
+/// (app Train page Audio mode; FFI twin of CLI `train-audio`).
+/// Input: `{"classes":[{"name":"cat","files_b64":["<wav b64>"]}],
+/// "epochs":60,"hidden":[32]}`. Returns `{"ok":true,"loss":f,
+/// "accuracy":f,"classes":[...],"gguf_b64":"..."}` (mmte-audio GGUF)
+/// or `{"ok":false,"error":"..."}`. Caller frees with
+/// [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_train_audio_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_train_audio_json", train_audio_inner)
+}
+
+fn predict_audio_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_AUDIO_TRAIN_INPUT_BYTES {
+        return Err("predict request is over the size limit".into());
+    }
+    let value =
+        parse_json_document(input_json).map_err(|e| format!("predict request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("predict request: expected a JSON object".into()),
+    };
+    let gguf_b64 =
+        match object_field(entries, "gguf_b64").or_else(|| object_field(entries, "gguf_base64")) {
+            Some(Json::Str(s)) => s.as_str(),
+            _ => return Err("predict request: \"gguf_b64\" is required".into()),
+        };
+    let wav_b64 = match object_field(entries, "wav_b64") {
+        Some(Json::Str(s)) => s.as_str(),
+        _ => return Err("predict request: \"wav_b64\" is required".into()),
+    };
+    let gguf = base64_decode(gguf_b64, "model", MAX_MODEL_BYTES)?;
+    let (model, _arch) = any_model_from_gguf_bytes(&gguf)?;
+    let file = match model {
+        AnyModelFile::Audio(file) => file,
+        _ => {
+            return Err(
+                "this GGUF is not an audio (mmte-audio) model; pick an audio model GGUF".into(),
+            )
+        }
+    };
+    let wav_bytes = base64_decode(wav_b64, "wav", MAX_AUDIO_FILE_BYTES)?;
+    let wav = crate::audio::decode_wav(&wav_bytes)
+        .map_err(|e| format!("cannot decode WAV ({e}); use uncompressed WAV"))?;
+    let probabilities = file.classifier.predict_wav(&wav);
+    let best = probabilities
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let classes = file.classifier.classes();
+    let classes_json: Vec<String> = classes.iter().map(|c| json_escape(c)).collect();
+    let probs_json: Vec<String> = probabilities.iter().map(|p| format!("{p:?}")).collect();
+    Ok(format!(
+        "{{\"ok\":true,\"label\":{},\"predicted\":{},\"predicted_index\":{best},\
+         \"classes\":[{}],\"probabilities\":[{}]}}",
+        json_escape(&classes[best]),
+        json_escape(&classes[best]),
+        classes_json.join(","),
+        probs_json.join(",")
+    ))
+}
+
+/// Predict one WAV clip with an mmte-audio GGUF (app Bot page).
+/// Input: `{"gguf_b64":"...","wav_b64":"..."}`. Returns
+/// `{"ok":true,"label":"cat","classes":[...],"probabilities":[...]}`
+/// or `{"ok":false,"error":"..."}`. Caller frees with
+/// [`mmte_free_string`].
+#[no_mangle]
+pub extern "C" fn mmte_predict_audio_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_predict_audio_json", predict_audio_inner)
+}
+
+fn train_forecast_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_FORECAST_INPUT_BYTES {
+        return Err(format!(
+            "train request is {} bytes, over the {MAX_FORECAST_INPUT_BYTES}-byte limit",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json).map_err(|e| format!("train request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("train request: expected a JSON object".into()),
+    };
+    let series: Vec<f32> = match object_field(entries, "series") {
+        Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 100_000 => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Num(n) if n.is_finite() => out.push(*n as f32),
+                    _ => return Err("train request: \"series\" must be finite numbers".into()),
+                }
+            }
+            out
+        }
+        _ => return Err("train request: \"series\" must be a non-empty number array".into()),
+    };
+    let window = train_int_field(entries, "window", 24, 1, 512)?;
+    let horizon = train_int_field(entries, "horizon", 6, 1, 128)?;
+    let epochs = train_int_field(entries, "epochs", 100, 1, 2000)?;
+    let hidden: Vec<usize> = match object_field(entries, "hidden") {
+        None | Some(Json::Null) => vec![64, 32],
+        Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 4 => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    Json::Num(n) if n.is_finite() && n.fract() == 0.0 => {
+                        out.push(n.clamp(4.0, 512.0) as usize)
+                    }
+                    _ => return Err("train request: \"hidden\" must be integers".into()),
+                }
+            }
+            out
+        }
+        Some(_) => return Err("train request: \"hidden\" must be 1..=4 integers".into()),
+    };
+    let lr = match object_field(entries, "lr") {
+        None | Some(Json::Null) => 0.01f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(0.0001, 0.1) as f32,
+        Some(_) => return Err("train request: \"lr\" must be a number".into()),
+    };
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => return Err("train request: \"seed\" must be a non-negative integer".into()),
+    };
+    let (model, report) =
+        crate::forecast::ForecastModel::train(&series, window, horizon, &hidden, epochs, lr, seed)
+            .map_err(|e| e.to_string())?;
+    let forecast = model.predict(&series).map_err(|e| e.to_string())?;
+    let model_file = crate::checkpoint::ForecastModelFile {
+        model,
+        val_mae: report.val_mae as f64,
+        val_rmse: report.val_rmse as f64,
+        naive_val_mae: report.naive_val_mae as f64,
+        naive_val_rmse: report.naive_val_rmse as f64,
+        train_points: series.len(),
+    };
+    let gguf = crate::gguf::forecast_gguf_bytes_quantized(&model_file, Quantization::F32)
+        .map_err(|e| e.to_string())?;
+    let parsed = parse_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
+    crate::gguf::forecast_from_gguf(&parsed).map_err(|e| e.to_string())?;
+    let forecast_json: Vec<String> = forecast.iter().map(|v| format!("{v:?}")).collect();
+    let encoded = base64_encode(&gguf);
+    Ok(format!(
+        "{{\"ok\":true,\"val_mae\":{:?},\"val_rmse\":{:?},\"naive_val_mae\":{:?},\
+         \"naive_val_rmse\":{:?},\"train_mae\":{:?},\"forecast\":[{}],\
+         \"gguf_b64\":\"{encoded}\",\"gguf_base64\":\"{encoded}\"}}",
+        report.val_mae,
+        report.val_rmse,
+        report.naive_val_mae,
+        report.naive_val_rmse,
+        report.train_mae,
+        forecast_json.join(",")
+    ))
+}
+
+/// Train a window-MLP forecast model on-device (app Train page
+/// Forecast mode; FFI twin of CLI `train-forecast`).
+/// Input: `{"series":[1.0,...],"window":24,"horizon":6,"epochs":100}`.
+/// Returns `{"ok":true,"val_mae":f,"naive_val_mae":f,"forecast":[...],
+/// "gguf_b64":"..."}` (mmte-forecast GGUF) or error shape.
+/// Caller frees with [`mmte_free_string`].
+#[no_mangle]
+pub extern "C" fn mmte_train_forecast_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_train_forecast_json", train_forecast_inner)
+}
+
+/// Shared null/panic-safe entry for single-JSON-argument functions.
+fn json_ffi_entry(
+    input_json: *const c_char,
+    caller: &str,
+    inner: fn(&str) -> Result<String, String>,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if input_json.is_null() {
+            return train_error_json(&format!("{caller}: input_json is null"));
+        }
+        // SAFETY: non-null pointer must be valid UTF-8 C string for
+        // the call duration (documented contract).
+        let text = match unsafe { CStr::from_ptr(input_json) }.to_str() {
+            Ok(text) => text,
+            Err(_) => return train_error_json(&format!("{caller}: input_json is not valid UTF-8")),
+        };
+        match inner(text) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => train_error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => train_error_json(&format!("{caller}: internal panic caught")),
     };
     into_c_string(json)
 }

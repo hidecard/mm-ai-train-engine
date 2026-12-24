@@ -21,6 +21,10 @@
 //! - [`llama`] — tiny llama-shaped Transformer (RMSNorm, RoPE, SwiGLU,
 //!   GQA, no biases, tied-embedding option) trained natively in the
 //!   llama.cpp GGUF architecture, with GGUF-named weight tensors.
+//! - [`audio`] — WAV decoder + own FFT/log-mel features + MLP audio
+//!   classifier (folder-per-class).
+//! - [`forecast`] — univariate time-series forecasting (window MLP,
+//!   naive-baseline metrics).
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
 //!   for grayscale image classification.
 //! - [`image`] — PNG/JPEG/PGM/PPM loading, folder-per-class datasets,
@@ -80,12 +84,14 @@
 //! Errors are values: every fallible operation returns [`error::Result`]
 //! with a descriptive [`error::Error`] instead of panicking on bad input.
 
+pub mod audio;
 pub mod checkpoint;
 pub mod cnn;
 pub mod data;
 pub mod diag;
 pub mod error;
 pub mod ffi;
+pub mod forecast;
 pub mod formats;
 pub mod gguf;
 pub mod gguf_llama;

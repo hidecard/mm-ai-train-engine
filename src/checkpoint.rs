@@ -2217,6 +2217,32 @@ pub enum AnyModelFile {
     Image(ImageModelFile),
     /// Tiny llama-architecture text model (GGUF-native).
     Llama(LlamaModelFile),
+    /// Log-mel MLP audio-classification model (GGUF `mmte-audio`).
+    Audio(AudioModelFile),
+    /// Window-MLP time-series forecast model (GGUF `mmte-forecast`).
+    Forecast(ForecastModelFile),
+}
+
+/// A trained audio classifier plus training metadata (GGUF only;
+/// architecture `mmte-audio`).
+#[derive(Debug, Clone)]
+pub struct AudioModelFile {
+    pub classifier: crate::audio::AudioClassifier,
+    pub final_loss: f64,
+    pub final_accuracy: Option<f64>,
+    pub train_files: usize,
+}
+
+/// A trained forecast model plus validation metrics (GGUF only;
+/// architecture `mmte-forecast`).
+#[derive(Debug, Clone)]
+pub struct ForecastModelFile {
+    pub model: crate::forecast::ForecastModel,
+    pub val_mae: f64,
+    pub val_rmse: f64,
+    pub naive_val_mae: f64,
+    pub naive_val_rmse: f64,
+    pub train_points: usize,
 }
 
 /// Load a model file of either kind, sniffing magic bytes / JSON format.
@@ -2230,8 +2256,12 @@ pub fn load_any_model(path: impl AsRef<Path>) -> Result<AnyModelFile> {
             Some("mmte-gpt") => Ok(AnyModelFile::Text(crate::gguf::text_from_gguf(&file)?)),
             Some("mmte-cnn") => Ok(AnyModelFile::Image(crate::gguf::image_from_gguf(&file)?)),
             Some("llama") => Ok(AnyModelFile::Llama(llama_model_from_gguf(&file)?)),
+            Some("mmte-audio") => Ok(AnyModelFile::Audio(crate::gguf::audio_from_gguf(&file)?)),
+            Some("mmte-forecast") => {
+                Ok(AnyModelFile::Forecast(crate::gguf::forecast_from_gguf(&file)?))
+            }
             Some(other) => Err(Error::Checkpoint(format!(
-                "gguf: architecture {other:?} is not an Mm AI Train Engine model                  (expected mmte-mlp/mmte-gpt/mmte-cnn/llama); other GGUF runners' models                  cannot be loaded by this engine"
+                "gguf: architecture {other:?} is not an Mm AI Train Engine model                  (expected mmte-mlp/mmte-gpt/mmte-cnn/mmte-audio/mmte-forecast/llama); other GGUF runners' models                  cannot be loaded by this engine"
             ))),
             None => Err(Error::Checkpoint(
                 "gguf: missing general.architecture metadata".into(),

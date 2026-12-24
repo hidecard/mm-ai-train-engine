@@ -37,7 +37,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::checkpoint::{AnyModelFile, ImageModelFile, LlamaModelFile, ModelFile, TextModelFile};
+use crate::checkpoint::{
+    AnyModelFile, AudioModelFile, ForecastModelFile, ImageModelFile, LlamaModelFile, ModelFile,
+    TextModelFile,
+};
 use crate::error::Result;
 use crate::formats::{self, Json};
 use crate::gpt::Gpt;
@@ -222,6 +225,12 @@ pub(crate) enum ModelRuntime {
     Image {
         file: ImageModelFile,
     },
+    Audio {
+        file: AudioModelFile,
+    },
+    Forecast {
+        file: ForecastModelFile,
+    },
 }
 
 /// The two text architectures behind [`ModelRuntime::Text`]: the
@@ -294,6 +303,8 @@ impl ModelRuntime {
                 }
             }
             AnyModelFile::Image(file) => ModelRuntime::Image { file },
+            AnyModelFile::Audio(file) => ModelRuntime::Audio { file },
+            AnyModelFile::Forecast(file) => ModelRuntime::Forecast { file },
         })
     }
 
@@ -302,6 +313,8 @@ impl ModelRuntime {
             ModelRuntime::Mlp { .. } => "mlp",
             ModelRuntime::Text { .. } => "text",
             ModelRuntime::Image { .. } => "image",
+            ModelRuntime::Audio { .. } => "audio",
+            ModelRuntime::Forecast { .. } => "forecast",
         }
     }
 
@@ -316,6 +329,7 @@ impl ModelRuntime {
         match self {
             ModelRuntime::Mlp { file, .. } if file.classification => Some(&file.class_names),
             ModelRuntime::Image { file } => Some(&file.class_names),
+            ModelRuntime::Audio { file } => Some(file.classifier.classes()),
             _ => None,
         }
     }
@@ -411,6 +425,31 @@ impl ModelRuntime {
                 file.final_accuracy.map_or("null".into(), json_f64),
                 file.train_images,
             ),
+            ModelRuntime::Audio { file } => format!(
+                "{{\"kind\":\"audio\",\"name\":\"log-mel audio model\",\
+                 \"task\":\"audio-classification\",\"classes\":{},\
+                 \"feature_dim\":{},\"sample_rate\":{},\
+                 \"final_loss\":{},\"final_accuracy\":{},\"train_files\":{}}}",
+                json_string_list(file.classifier.classes()),
+                file.classifier.input_dim(),
+                file.classifier.sample_rate(),
+                json_f64(file.final_loss),
+                file.final_accuracy.map_or("null".into(), json_f64),
+                file.train_files,
+            ),
+            ModelRuntime::Forecast { file } => format!(
+                "{{\"kind\":\"forecast\",\"name\":\"window-MLP forecast model\",\
+                 \"task\":\"forecasting\",\"window\":{},\"horizon\":{},\
+                 \"val_mae\":{},\"val_rmse\":{},\"naive_val_mae\":{},\
+                 \"naive_val_rmse\":{},\"train_points\":{}}}",
+                file.model.window(),
+                file.model.horizon(),
+                json_f64(file.val_mae),
+                json_f64(file.val_rmse),
+                json_f64(file.naive_val_mae),
+                json_f64(file.naive_val_rmse),
+                file.train_points,
+            ),
         }
     }
 
@@ -440,6 +479,22 @@ impl ModelRuntime {
                     400,
                     "this is an image (CNN) model; chat is not supported, \
                      use `mm-ai-train predict-image` with an image file"
+                        .into(),
+                ))
+            }
+            ModelRuntime::Audio { .. } => {
+                return Err((
+                    400,
+                    "this is an audio model; chat is not supported, \
+                     use `mm-ai-train predict-audio` with a WAV file"
+                        .into(),
+                ))
+            }
+            ModelRuntime::Forecast { .. } => {
+                return Err((
+                    400,
+                    "this is a forecast model; chat is not supported, \
+                     use `mm-ai-train predict-forecast`"
                         .into(),
                 ))
             }
@@ -488,6 +543,22 @@ impl ModelRuntime {
                     400,
                     "this is an image (CNN) model; feature predict is not \
                      supported, use `mm-ai-train predict-image` with an image file"
+                        .into(),
+                ))
+            }
+            ModelRuntime::Audio { .. } => {
+                return Err((
+                    400,
+                    "this is an audio model; feature predict is not \
+                     supported, use `mm-ai-train predict-audio` with a WAV file"
+                        .into(),
+                ))
+            }
+            ModelRuntime::Forecast { .. } => {
+                return Err((
+                    400,
+                    "this is a forecast model; feature predict is not \
+                     supported, use `mm-ai-train predict-forecast`"
                         .into(),
                 ))
             }

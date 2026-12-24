@@ -61,6 +61,11 @@ COMMANDS:
     train-image   Train a CNN on image folders         (image model train လုပ်ရန်)
     predict-image Predict an image's class             (image ခန့်မှန်းရန်)
     demo-image    Synthetic shapes CNN demo            (shapes demo စမ်းရန်)
+    train-audio   Train log-mel audio classifier       (audio model train လုပ်ရန်)
+    predict-audio Predict a WAV file's class           (audio ခန့်မှန်းရန်)
+    demo-audio    Synthetic tones audio demo           (tones demo စမ်းရန်)
+    train-forecast Train time-series forecast model    (forecast model train လုပ်ရန်)
+    predict-forecast Forecast next values              (နောက်တန်ဖိုးတွေ ခန့်မှန်းရန်)
     predict       Predict with a trained model         (ခန့်မှန်းရန်)
     inspect       Show a trained model's metadata      (model အချက်အလက် ကြည့်ရန်)
     export        Convert model file bin/json/gguf/onnx (model file export လုပ်ရန်)
@@ -471,6 +476,118 @@ EXAMPLE:
     mm-ai-train predict-image --model shapes.bin --input test.pgm
 ";
 
+const TRAIN_AUDIO_HELP: &str = "\
+mm-ai-train train-audio — train a log-mel audio classifier on WAV folders
+WAV folder တွေကနေ audio classification model train ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train train-audio --data <folder> --out <model.gguf> [options]
+
+DATA (folder-per-class, .wav files only — PCM/float, mono/stereo downmix;
+MP3/OGG/M4A/FLAC must be converted to WAV first):
+    data/
+      cat/  clip001.wav ...
+      dog/  ...
+
+Features: own FFT -> 40-bin log-mel -> mean+std (80 dims) -> MLP.
+Whole-clip features: sound order inside a clip is mostly lost;
+this is classification, not transcription/streaming.
+
+OPTIONS:
+    --data <folder>   Dataset folder, one sub-folder per class [required]
+    --out <path>      GGUF model file [default: audio-model.gguf]
+    --epochs <n>      Training epochs [default: 60]
+    --hidden <sizes>  Hidden layers, e.g. 64,32 [default: 32]
+    --val-split <f>   Held-out fraction per class [default: 0.2]
+    --lr <rate>       Learning rate [default: 0.01]
+    --seed <n>        Random seed [default: 42]
+
+EXAMPLE:
+    mm-ai-train train-audio --data sounds --out sounds.gguf
+    mm-ai-train predict-audio --model sounds.gguf --input test.wav
+";
+
+const PREDICT_AUDIO_HELP: &str = "\
+mm-ai-train predict-audio — predict a WAV file's class
+Train ပြီးသား audio model နဲ့ WAV file class ခန့်မှန်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train predict-audio --model <model.gguf> --input <file.wav>
+
+OPTIONS:
+    --model <path>   Audio GGUF from `mm-ai-train train-audio` [required]
+    --input <path>   WAV file [required]
+
+EXAMPLE:
+    mm-ai-train predict-audio --model sounds.gguf --input test.wav
+";
+
+const DEMO_AUDIO_HELP: &str = "\
+mm-ai-train demo-audio — synthetic tones audio demo (no dataset needed)
+Dataset မလိုဘဲ low/mid/high tones ကို train ပြတဲ့ demo ပါ။
+
+USAGE:
+    mm-ai-train demo-audio [--epochs <n>] [--seed <n>] [--out <model.gguf>]
+
+OPTIONS:
+    --epochs <n>  Training epochs [default: 150]
+    --seed <n>    Random seed [default: 42]
+    --out <path>  Also save the trained model (GGUF)
+
+EXAMPLE:
+    mm-ai-train demo-audio --out tones.gguf
+";
+
+const TRAIN_FORECAST_HELP: &str = "\
+mm-ai-train train-forecast — train a time-series forecast model
+CSV time-series ကနေ နောက်တန်ဖိုးတွေ ခန့်မှန်းတဲ့ model train ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train train-forecast --data <file.csv> --out <model.gguf> [options]
+
+DATA: one numeric column (header optional), or pick a column with
+--column <name>. The model is an honest window MLP: the last
+--window values predict the next --horizon values (univariate,
+no prediction intervals). Validation is the most recent segment;
+MAE/RMSE are compared with a naive last-value baseline.
+
+OPTIONS:
+    --data <path>     CSV file [required]
+    --column <name>   Numeric column name (multi-column CSV)
+    --out <path>      GGUF model file [default: forecast-model.gguf]
+    --window <n>      Past values per input [default: 24]
+    --horizon <n>     Future values to predict [default: 6]
+    --epochs <n>      Training epochs [default: 100]
+    --hidden <sizes>  Hidden layers [default: 64,32]
+    --lr <rate>       Learning rate [default: 0.01]
+    --seed <n>        Random seed [default: 42]
+
+EXAMPLE:
+    mm-ai-train train-forecast --data sales.csv --column sales --out sales.gguf
+    mm-ai-train predict-forecast --model sales.gguf --data sales.csv --column sales
+";
+
+const PREDICT_FORECAST_HELP: &str = "\
+mm-ai-train predict-forecast — forecast the next values
+Train ပြီးသား forecast model နဲ့ နောက်တန်ဖိုးတွေ ခန့်မှန်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train predict-forecast --model <model.gguf> --input \"v1,v2,...\"
+    mm-ai-train predict-forecast --model <model.gguf> --data <file.csv> [--column <name>]
+
+--input takes the most recent values (at least the model's window),
+comma-separated. --data reads the series from CSV and uses its tail.
+
+OPTIONS:
+    --model <path>   Forecast GGUF from `train-forecast` [required]
+    --input <vals>   Recent values, comma-separated
+    --data <path>    CSV file to take recent values from
+    --column <name>  Numeric column name for --data
+
+EXAMPLE:
+    mm-ai-train predict-forecast --model sales.gguf --input \"10,12,11,13\"
+";
+
 const TABLES_HELP: &str = "\
 mm-ai-train tables — list tables and columns in a SQLite database file
 SQLite database file ထဲက table နဲ့ column တွေ ပြပေးပါတယ်။
@@ -735,6 +852,26 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{DEMO_IMAGE_HELP}");
             Ok(())
         }
+        "train-audio" if wants_help => {
+            print!("{TRAIN_AUDIO_HELP}");
+            Ok(())
+        }
+        "predict-audio" if wants_help => {
+            print!("{PREDICT_AUDIO_HELP}");
+            Ok(())
+        }
+        "demo-audio" if wants_help => {
+            print!("{DEMO_AUDIO_HELP}");
+            Ok(())
+        }
+        "train-forecast" if wants_help => {
+            print!("{TRAIN_FORECAST_HELP}");
+            Ok(())
+        }
+        "predict-forecast" if wants_help => {
+            print!("{PREDICT_FORECAST_HELP}");
+            Ok(())
+        }
         "predict" if wants_help => {
             print!("{PREDICT_HELP}");
             Ok(())
@@ -784,6 +921,11 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "train-image" => cmd_train_image(rest).map_err(|e| e.to_string()),
         "predict-image" => cmd_predict_image(rest).map_err(|e| e.to_string()),
         "demo-image" => cmd_demo_image(rest).map_err(|e| e.to_string()),
+        "train-audio" => cmd_train_audio(rest).map_err(|e| e.to_string()),
+        "predict-audio" => cmd_predict_audio(rest).map_err(|e| e.to_string()),
+        "demo-audio" => cmd_demo_audio(rest).map_err(|e| e.to_string()),
+        "train-forecast" => cmd_train_forecast(rest).map_err(|e| e.to_string()),
+        "predict-forecast" => cmd_predict_forecast(rest).map_err(|e| e.to_string()),
         "predict" => cmd_predict(rest).map_err(|e| e.to_string()),
         "inspect" => cmd_inspect(rest).map_err(|e| e.to_string()),
         "export" => cmd_export(rest).map_err(|e| e.to_string()),
@@ -2154,6 +2296,42 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             }
             return Ok(());
         }
+        AnyModelFile::Audio(model) => {
+            println!("model file: {model_path}");
+            println!("task: audio-classification (log-mel MLP)");
+            println!(
+                "architecture: {} log-mel dims -> hidden {:?} -> {} classes",
+                model.classifier.input_dim(),
+                model.classifier.hidden_sizes(),
+                model.classifier.num_classes()
+            );
+            println!(
+                "output spec: classification, classes: {}",
+                model.classifier.classes().join(", ")
+            );
+            println!("trained on: {} wav files", model.train_files);
+            println!("final train loss: {:.6}", model.final_loss);
+            if let Some(acc) = model.final_accuracy {
+                println!("final accuracy: {:.1}%", acc * 100.0);
+            }
+            return Ok(());
+        }
+        AnyModelFile::Forecast(model) => {
+            println!("model file: {model_path}");
+            println!("task: forecasting (window MLP)");
+            println!(
+                "architecture: window {} -> hidden sizes {:?} -> horizon {}",
+                model.model.window(),
+                model.model.sizes(),
+                model.model.horizon()
+            );
+            println!("trained on: {} points", model.train_points);
+            println!(
+                "validation MAE: {:.4}  RMSE: {:.4} (naive MAE: {:.4})",
+                model.val_mae, model.val_rmse, model.naive_val_mae
+            );
+            return Ok(());
+        }
     };
     println!("model file: {model_path}");
     println!(
@@ -2331,6 +2509,41 @@ fn cmd_export(args: &[String]) -> Result<()> {
             println!(
                 "exported {model_path} -> {out_path} ({} parameters, self-contained: weights + CNN config + class names)",
                 model.param_count()
+            );
+        }
+        AnyModelFile::Audio(model) => {
+            if want_onnx {
+                return Err(to_engine_error(
+                    "ONNX export supports MLP models only (this is an audio model)".into(),
+                ));
+            }
+            if !out_path.to_lowercase().ends_with(".gguf") {
+                return Err(to_engine_error(
+                    "audio models are GGUF-native; export to .gguf".into(),
+                ));
+            }
+            mm_ai_train_engine::gguf::save_audio_gguf_quantized(out_path, &model, quant)?;
+            println!(
+                "exported {model_path} -> {out_path} (mmte-audio GGUF, classes: {})",
+                model.classifier.classes().join(", ")
+            );
+        }
+        AnyModelFile::Forecast(model) => {
+            if want_onnx {
+                return Err(to_engine_error(
+                    "ONNX export supports MLP models only (this is a forecast model)".into(),
+                ));
+            }
+            if !out_path.to_lowercase().ends_with(".gguf") {
+                return Err(to_engine_error(
+                    "forecast models are GGUF-native; export to .gguf".into(),
+                ));
+            }
+            mm_ai_train_engine::gguf::save_forecast_gguf_quantized(out_path, &model, quant)?;
+            println!(
+                "exported {model_path} -> {out_path} (mmte-forecast GGUF, window {}, horizon {})",
+                model.model.window(),
+                model.model.horizon()
             );
         }
     }
@@ -2567,6 +2780,9 @@ fn load_mlp_model(path: &str) -> Result<ModelFile> {
         AnyModelFile::Text(_) | AnyModelFile::Llama(_) => Err(to_engine_error(format!(
             "{path} is a text (mmte-gpt/llama) model; use `generate` or `chat`, not predict/bot"
         ))),
+        AnyModelFile::Audio(_) | AnyModelFile::Forecast(_) => Err(to_engine_error(format!(
+            "{path} is an audio/forecast model; use predict-audio/predict-forecast"
+        ))),
         AnyModelFile::Image(_) => Err(to_engine_error(format!(
             "{path} is an image (CNN) model; use `predict-image`, not predict/bot"
         ))),
@@ -2585,6 +2801,11 @@ fn load_image_model(path: &str) -> Result<(ImageModelFile, Cnn)> {
             return Err(to_engine_error(format!(
             "{path} is a text (mmte-gpt/llama) model; use `generate` or `chat`, not predict-image"
         )))
+        }
+        AnyModelFile::Audio(_) | AnyModelFile::Forecast(_) => {
+            return Err(to_engine_error(format!(
+                "{path} is an audio/forecast model; use predict-audio/predict-forecast"
+            )))
         }
     };
     let model = model_file.to_cnn()?;
@@ -2658,6 +2879,9 @@ fn load_text_model(path: &str) -> Result<TextRuntime> {
         ))),
         AnyModelFile::Image(_) => Err(to_engine_error(format!(
             "{path} is an image (CNN) model; use `predict-image`, not generate/chat"
+        ))),
+        AnyModelFile::Audio(_) | AnyModelFile::Forecast(_) => Err(to_engine_error(format!(
+            "{path} is an audio/forecast model; use predict-audio/predict-forecast, not generate/chat"
         ))),
     }
 }
@@ -3319,6 +3543,408 @@ fn cmd_demo_image(args: &[String]) -> Result<()> {
         save_image_model_any(out_path, &model_file)?;
         println!("saved model to {out_path}");
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------- train-audio
+
+fn load_audio_folder(data_path: &str) -> Result<(Vec<String>, Vec<Vec<f32>>, Vec<usize>, u32)> {
+    let root = Path::new(data_path);
+    let mut class_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            class_dirs.push((
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            ));
+        }
+    }
+    class_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    if class_dirs.len() < 2 {
+        return Err(to_engine_error(format!(
+            "{data_path}: need at least 2 class sub-folders with .wav files, found {}",
+            class_dirs.len()
+        )));
+    }
+    let mut class_names = Vec::new();
+    let mut features = Vec::new();
+    let mut labels = Vec::new();
+    let mut sample_rate = 0u32;
+    for (label, (name, dir)) in class_dirs.iter().enumerate() {
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
+                files.push(path);
+            }
+        }
+        files.sort();
+        if files.is_empty() {
+            return Err(to_engine_error(format!(
+                "class folder {} has no .wav files",
+                dir.display()
+            )));
+        }
+        println!("class {name}: {} wav files", files.len());
+        for path in &files {
+            let wav = mm_ai_train_engine::audio::decode_wav_file(path).map_err(|e| {
+                to_engine_error(format!("{}: cannot decode WAV ({e})", path.display()))
+            })?;
+            if sample_rate == 0 {
+                sample_rate = wav.sample_rate;
+            }
+            features.push(mm_ai_train_engine::audio::extract_features(
+                &wav.samples,
+                wav.sample_rate,
+            ));
+            labels.push(label);
+        }
+        class_names.push(name.clone());
+    }
+    Ok((class_names, features, labels, sample_rate))
+}
+
+fn parse_hidden(options: &HashMap<String, String>, default: &[usize]) -> Result<Vec<usize>> {
+    match options.get("hidden") {
+        Some(raw) => split_list(raw)
+            .iter()
+            .map(|v| {
+                v.parse::<usize>()
+                    .map_err(|_| to_engine_error(format!("--hidden value {v:?} is not valid")))
+            })
+            .collect(),
+        None => Ok(default.to_vec()),
+    }
+}
+
+fn cmd_train_audio(args: &[String]) -> Result<()> {
+    let options = parse_options(
+        args,
+        &["data", "out", "epochs", "hidden", "lr", "seed", "val-split"],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let out_path = options
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "audio-model.gguf".to_string());
+    if !out_path.to_lowercase().ends_with(".gguf") {
+        return Err(to_engine_error(
+            "audio models are saved as GGUF; use --out <model.gguf>".into(),
+        ));
+    }
+    let epochs: usize = parse_or(&options, "epochs", 60).map_err(to_engine_error)?;
+    let lr: f32 = parse_or(&options, "lr", 0.01).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let val_split: f64 = parse_or(&options, "val-split", 0.2).map_err(to_engine_error)?;
+    let hidden = parse_hidden(&options, &[32])?;
+    let (class_names, features, labels, sample_rate) = load_audio_folder(&data_path)?;
+    println!(
+        "data: {data_path} ({} wav files, {} classes: {})",
+        features.len(),
+        class_names.len(),
+        class_names.join(", ")
+    );
+    // Stratified held-out split when every class has >=5 files.
+    let mut rng = Rng::new(seed);
+    let mut train_idx: Vec<usize> = Vec::new();
+    let mut val_idx: Vec<usize> = Vec::new();
+    for label in 0..class_names.len() {
+        let mut idx: Vec<usize> = (0..features.len())
+            .filter(|&i| labels[i] == label)
+            .collect();
+        // Fisher-Yates with engine RNG.
+        for i in (1..idx.len()).rev() {
+            let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+            idx.swap(i, j);
+        }
+        let n_val = if idx.len() >= 5 && val_split > 0.0 {
+            ((idx.len() as f64 * val_split).round() as usize).clamp(1, idx.len() - 1)
+        } else {
+            0
+        };
+        val_idx.extend(&idx[..n_val]);
+        train_idx.extend(&idx[n_val..]);
+    }
+    let pick = |idx: &[usize]| -> (Vec<Vec<f32>>, Vec<usize>) {
+        (
+            idx.iter().map(|&i| features[i].clone()).collect(),
+            idx.iter().map(|&i| labels[i]).collect(),
+        )
+    };
+    let (train_x, train_y) = pick(&train_idx);
+    println!(
+        "split: {} train / {} validation files; features: {} log-mel dims",
+        train_idx.len(),
+        val_idx.len(),
+        mm_ai_train_engine::audio::FEATURE_DIM
+    );
+    let (classifier, report) = mm_ai_train_engine::audio::AudioClassifier::train_at_sample_rate(
+        &train_x,
+        &train_y,
+        class_names.clone(),
+        &hidden,
+        epochs,
+        lr,
+        seed,
+        sample_rate,
+    )?;
+    println!("final train loss: {:.6}", report.final_loss);
+    println!("train accuracy: {:.1}%", report.accuracy * 100.0);
+    let final_accuracy = if val_idx.is_empty() {
+        report.accuracy as f64
+    } else {
+        let correct = val_idx
+            .iter()
+            .filter(|&&i| classifier.predict(&features[i]) == labels[i])
+            .count();
+        let acc = correct as f64 / val_idx.len() as f64;
+        println!("validation accuracy: {:.1}%", acc * 100.0);
+        acc
+    };
+    let model_file = mm_ai_train_engine::checkpoint::AudioModelFile {
+        classifier,
+        final_loss: report.final_loss,
+        final_accuracy: Some(final_accuracy),
+        train_files: train_idx.len(),
+    };
+    mm_ai_train_engine::gguf::save_audio_gguf(&out_path, &model_file)?;
+    println!("saved model to {out_path} (mmte-audio GGUF)");
+    Ok(())
+}
+
+fn cmd_predict_audio(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["model", "input"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let input_path = required(&options, "input").map_err(to_engine_error)?;
+    let file = match load_any_model(model_path)? {
+        AnyModelFile::Audio(file) => file,
+        _ => {
+            return Err(to_engine_error(format!(
+                "{model_path} is not an audio (mmte-audio) model; use train-audio first"
+            )))
+        }
+    };
+    let wav = mm_ai_train_engine::audio::decode_wav_file(Path::new(input_path))?;
+    let probs = file.classifier.predict_wav(&wav);
+    let best = argmax(&probs);
+    let prob_str = file
+        .classifier
+        .classes()
+        .iter()
+        .zip(&probs)
+        .map(|(name, p)| format!("{name}={p:.4}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "input {input_path} -> prediction: {} (probabilities: {prob_str})",
+        file.classifier.classes()[best]
+    );
+    Ok(())
+}
+
+fn cmd_demo_audio(args: &[String]) -> Result<()> {
+    let options = parse_options(args, &["epochs", "seed", "out"]).map_err(to_engine_error)?;
+    let epochs: usize = parse_or(&options, "epochs", 150).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let sample_rate = 16_000u32;
+    let freqs = [220.0f32, 440.0, 880.0];
+    let class_names: Vec<String> = vec!["low".into(), "mid".into(), "high".into()];
+    let make = |rng: &mut Rng, per_class: usize| -> (Vec<Vec<f32>>, Vec<usize>) {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for (label, &freq) in freqs.iter().enumerate() {
+            for _ in 0..per_class {
+                let phase = rng.next_f32() * std::f32::consts::TAU;
+                let amp = 0.5 + rng.next_f32() * 0.5;
+                let detune = 1.0 + (rng.next_f32() - 0.5) * 0.04;
+                let samples: Vec<f32> = (0..sample_rate as usize / 2)
+                    .map(|i| {
+                        let t = i as f32 / sample_rate as f32;
+                        amp * (std::f32::consts::TAU * freq * detune * t + phase).sin()
+                            + (rng.next_f32() - 0.5) * 0.05
+                    })
+                    .collect();
+                x.push(mm_ai_train_engine::audio::extract_features(
+                    &samples,
+                    sample_rate,
+                ));
+                y.push(label);
+            }
+        }
+        (x, y)
+    };
+    let (train_x, train_y) = make(&mut Rng::new(seed), 12);
+    let (test_x, test_y) = make(&mut Rng::new(seed.wrapping_add(1_000_000)), 6);
+    println!("mm-ai-train demo-audio: synthetic tones low=220Hz mid=440Hz high=880Hz");
+    println!(
+        "data: {} train / {} held-out test clips (generated, seed {seed})",
+        train_x.len(),
+        test_x.len()
+    );
+    let (classifier, report) = mm_ai_train_engine::audio::AudioClassifier::train_at_sample_rate(
+        &train_x,
+        &train_y,
+        class_names,
+        &[64],
+        epochs,
+        0.01,
+        seed,
+        sample_rate,
+    )?;
+    let correct = test_x
+        .iter()
+        .zip(&test_y)
+        .filter(|(x, &y)| classifier.predict(x) == y)
+        .count();
+    let acc = correct as f64 / test_x.len() as f64;
+    println!("final train loss: {:.6}", report.final_loss);
+    println!("train accuracy: {:.1}%", report.accuracy * 100.0);
+    println!(
+        "held-out test accuracy: {:.1}% ({} clips)",
+        acc * 100.0,
+        test_x.len()
+    );
+    if let Some(out_path) = options.get("out") {
+        let model_file = mm_ai_train_engine::checkpoint::AudioModelFile {
+            classifier,
+            final_loss: report.final_loss,
+            final_accuracy: Some(acc),
+            train_files: train_x.len(),
+        };
+        mm_ai_train_engine::gguf::save_audio_gguf(out_path, &model_file)?;
+        println!("saved model to {out_path} (mmte-audio GGUF)");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------- train-forecast
+
+fn cmd_train_forecast(args: &[String]) -> Result<()> {
+    let options = parse_options(
+        args,
+        &[
+            "data", "out", "window", "horizon", "epochs", "hidden", "lr", "seed", "column",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let out_path = options
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "forecast-model.gguf".to_string());
+    if !out_path.to_lowercase().ends_with(".gguf") {
+        return Err(to_engine_error(
+            "forecast models are saved as GGUF; use --out <model.gguf>".into(),
+        ));
+    }
+    let window: usize = parse_or(&options, "window", 24).map_err(to_engine_error)?;
+    let horizon: usize = parse_or(&options, "horizon", 6).map_err(to_engine_error)?;
+    let epochs: usize = parse_or(&options, "epochs", 100).map_err(to_engine_error)?;
+    let lr: f32 = parse_or(&options, "lr", 0.01).map_err(to_engine_error)?;
+    let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
+    let hidden = parse_hidden(&options, &[64, 32])?;
+    let text = std::fs::read_to_string(&data_path)?;
+    let series = mm_ai_train_engine::forecast::parse_series_csv(
+        &text,
+        options.get("column").map(|s| s.as_str()),
+    )?;
+    println!(
+        "data: {data_path} ({} points, window {window}, horizon {horizon})",
+        series.len()
+    );
+    let (model, report) = mm_ai_train_engine::forecast::ForecastModel::train(
+        &series, window, horizon, &hidden, epochs, lr, seed,
+    )?;
+    println!("final train loss: {:.6}", report.final_loss);
+    println!("train MAE: {:.4}", report.train_mae);
+    println!(
+        "validation MAE: {:.4}  RMSE: {:.4}",
+        report.val_mae, report.val_rmse
+    );
+    println!(
+        "naive baseline (last value) validation MAE: {:.4}  RMSE: {:.4}",
+        report.naive_val_mae, report.naive_val_rmse
+    );
+    if report.val_mae < report.naive_val_mae {
+        println!("model beats the naive baseline on held-out data");
+    } else {
+        println!("note: model does not beat the naive baseline yet; try more data/epochs");
+    }
+    let forecast = model.predict(&series)?;
+    println!(
+        "next {horizon} forecast: [{}]",
+        forecast
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let model_file = mm_ai_train_engine::checkpoint::ForecastModelFile {
+        model,
+        val_mae: report.val_mae as f64,
+        val_rmse: report.val_rmse as f64,
+        naive_val_mae: report.naive_val_mae as f64,
+        naive_val_rmse: report.naive_val_rmse as f64,
+        train_points: series.len(),
+    };
+    mm_ai_train_engine::gguf::save_forecast_gguf(&out_path, &model_file)?;
+    println!("saved model to {out_path} (mmte-forecast GGUF)");
+    Ok(())
+}
+
+fn cmd_predict_forecast(args: &[String]) -> Result<()> {
+    let options =
+        parse_options(args, &["model", "input", "data", "column"]).map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let file = match load_any_model(model_path)? {
+        AnyModelFile::Forecast(file) => file,
+        _ => {
+            return Err(to_engine_error(format!(
+                "{model_path} is not a forecast (mmte-forecast) model; use train-forecast first"
+            )))
+        }
+    };
+    let recent: Vec<f32> = if let Some(input) = options.get("input") {
+        input
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|v| {
+                v.parse::<f32>()
+                    .map_err(|_| to_engine_error(format!("--input value {v:?} is not a number")))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else if let Some(data_path) = options.get("data") {
+        let text = std::fs::read_to_string(data_path)?;
+        mm_ai_train_engine::forecast::parse_series_csv(
+            &text,
+            options.get("column").map(|s| s.as_str()),
+        )?
+    } else {
+        return Err(to_engine_error(
+            "predict-forecast needs --input \"v1,v2,...\" or --data <file.csv>".into(),
+        ));
+    };
+    let forecast = file.model.predict(&recent)?;
+    println!(
+        "forecast (next {} values): [{}]",
+        forecast.len(),
+        forecast
+            .iter()
+            .map(|v| format!("{v:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(())
 }
 

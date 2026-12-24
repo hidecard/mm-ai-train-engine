@@ -298,6 +298,78 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "train-audio",
+        help: "Train a log-mel audio classifier on WAV folders",
+        positional: &[],
+        flags: &[
+            flag(
+                "data",
+                "Dataset folder, one sub-folder per class",
+                ValueKind::File,
+            ),
+            flag("out", "GGUF model file to write", ValueKind::File),
+            flag("epochs", "Training epochs", ValueKind::Free),
+            flag("hidden", "Hidden layers, e.g. 64,32", ValueKind::Free),
+            flag("val-split", "Held-out fraction per class", ValueKind::Free),
+            flag("lr", "Learning rate", ValueKind::Free),
+            flag("seed", "Random seed", ValueKind::Free),
+        ],
+    },
+    CommandSpec {
+        name: "predict-audio",
+        help: "Predict a WAV file's class",
+        positional: &[],
+        flags: &[
+            flag("model", "Audio GGUF from train-audio", ValueKind::File),
+            flag("input", "WAV file", ValueKind::File),
+        ],
+    },
+    CommandSpec {
+        name: "demo-audio",
+        help: "Synthetic tones audio demo",
+        positional: &[],
+        flags: &[
+            flag("epochs", "Training epochs", ValueKind::Free),
+            flag("seed", "Random seed", ValueKind::Free),
+            flag("out", "Also save the trained model (GGUF)", ValueKind::File),
+        ],
+    },
+    CommandSpec {
+        name: "train-forecast",
+        help: "Train a time-series forecast model",
+        positional: &[],
+        flags: &[
+            flag("data", "CSV file with a numeric series", ValueKind::File),
+            flag("column", "Numeric column name", ValueKind::Free),
+            flag("out", "GGUF model file to write", ValueKind::File),
+            flag("window", "Past values per input", ValueKind::Free),
+            flag("horizon", "Future values to predict", ValueKind::Free),
+            flag("epochs", "Training epochs", ValueKind::Free),
+            flag("hidden", "Hidden layers, e.g. 64,32", ValueKind::Free),
+            flag("lr", "Learning rate", ValueKind::Free),
+            flag("seed", "Random seed", ValueKind::Free),
+        ],
+    },
+    CommandSpec {
+        name: "predict-forecast",
+        help: "Forecast the next values",
+        positional: &[],
+        flags: &[
+            flag(
+                "model",
+                "Forecast GGUF from train-forecast",
+                ValueKind::File,
+            ),
+            flag("input", "Recent values, comma-separated", ValueKind::Free),
+            flag(
+                "data",
+                "CSV file to take recent values from",
+                ValueKind::File,
+            ),
+            flag("column", "Numeric column name for --data", ValueKind::Free),
+        ],
+    },
+    CommandSpec {
         name: "predict",
         help: "Predict with a trained model",
         positional: &[],

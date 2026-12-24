@@ -34,22 +34,26 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.9.0+11`); a widget test asserts this string.
-const String appVersion = '1.9.0';
-const String appBuildNumber = '11';
+/// (`version: 1.10.0+12`); a widget test asserts this string.
+const String appVersion = '1.10.0';
+const String appBuildNumber = '12';
 
-enum SavedModelKind { mlp, text, image }
+enum SavedModelKind { mlp, text, image, audio, forecast }
 
 extension SavedModelKindLabel on SavedModelKind {
   String get label => switch (this) {
     SavedModelKind.mlp => 'MLP',
     SavedModelKind.text => 'Text Q&A',
     SavedModelKind.image => 'Image',
+    SavedModelKind.audio => 'Audio',
+    SavedModelKind.forecast => 'Forecast',
   };
   String get storageName => name;
   static SavedModelKind fromStorage(String? value) => switch (value) {
     'text' => SavedModelKind.text,
     'image' => SavedModelKind.image,
+    'audio' => SavedModelKind.audio,
+    'forecast' => SavedModelKind.forecast,
     _ => SavedModelKind.mlp,
   };
 }
@@ -407,6 +411,7 @@ void resetDefaultLibraryStoreForTest() => _cachedDefaultStore = null;
 typedef UseMlpModel = void Function(MmModel model, String name);
 typedef UseTextModel = void Function(Uint8List ggufBytes, String name);
 typedef UseImageModel = void Function(Uint8List ggufBytes, String name);
+typedef UseAudioModel = void Function(Uint8List ggufBytes, String name);
 
 /// Saved-models page, opened from the app bar (Train/Bot stay the
 /// only two bottom-nav pages). Lists real on-disk models only.
@@ -417,12 +422,14 @@ class LibraryPage extends StatefulWidget {
     required this.onUseInBot,
     required this.onUseTextInBot,
     this.onUseImageInBot,
+    this.onUseAudioInBot,
   });
 
   final LibraryStoreLoader loadStore;
   final UseMlpModel onUseInBot;
   final UseTextModel onUseTextInBot;
   final UseImageModel? onUseImageInBot;
+  final UseAudioModel? onUseAudioInBot;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -483,7 +490,29 @@ class _LibraryPageState extends State<LibraryPage> {
     final store = _store;
     if (store == null) return;
     try {
-      if (model.kind == SavedModelKind.image) {
+      if (model.kind == SavedModelKind.forecast) {
+        // Forecast models have no Bot prediction mode; the
+        // forecast itself is shown on the Train page when trained.
+        _showMessage(
+          'Forecast model ကို Bot မှာ ဖွင့်မရပါ — forecast ကို '
+          'Train page မှာ ကြည့်ပါ။ '
+          'Forecast models cannot be opened in the Bot — '
+          'the forecast is shown on the Train page.',
+        );
+        return;
+      } else if (model.kind == SavedModelKind.audio) {
+        final useAudio = widget.onUseAudioInBot;
+        if (useAudio == null) {
+          _showMessage(
+            'ဒီ audio model ကို Bot မှာ ဖွင့်မရသေးပါ။ '
+            'This audio model cannot be opened in the Bot here.',
+          );
+          return;
+        }
+        var name = model.name;
+        if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+        useAudio(store.readBytes(model), name);
+      } else if (model.kind == SavedModelKind.image) {
         final useImage = widget.onUseImageInBot;
         if (useImage == null) {
           _showMessage(
@@ -638,6 +667,8 @@ class _LibraryPageState extends State<LibraryPage> {
                     leading: Icon(switch (model.kind) {
                       SavedModelKind.text => Icons.forum,
                       SavedModelKind.image => Icons.image,
+                      SavedModelKind.audio => Icons.graphic_eq,
+                      SavedModelKind.forecast => Icons.show_chart,
                       SavedModelKind.mlp => Icons.account_tree,
                     }),
                     title: Text(

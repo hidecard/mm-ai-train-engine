@@ -3,16 +3,22 @@
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
 /// (see trainer.dart); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
-/// and Image mode trains a tiny CNN on labelled image classes
-/// (`mmte_train_image_json`, also in a background isolate), each
-/// when the native library is present and explaining clearly when
-/// it is not — there is no fake Dart GPT or CNN.
+/// Image mode trains a tiny CNN on labelled image classes
+/// (`mmte_train_image_json`), Audio mode trains a classifier on
+/// labelled .wav classes (`mmte_train_audio_json`) and Forecast
+/// mode trains on a pasted numeric series
+/// (`mmte_train_forecast_json`), each in a background isolate
+/// when the native library is present and explaining clearly
+/// when it is not — there is no fake Dart GPT, CNN, audio or
+/// forecast model.
 /// Bot chats with the active model: bundled sample, imported JSON, or the
 /// model just trained on the Train page (MLP feature Q&A, pure Dart with
 /// optional Rust prediction). It can also pick a GGUF text model and do
 /// free-text Q&A through the Rust engine (`mmte_chat_json`), or a GGUF
 /// image model and predict picked images (`mmte_predict_image_json`),
-/// when the native library is present; without it, those buttons
+/// or a GGUF audio model and predict picked .wav files
+/// (`mmte_predict_audio_json`), when the native library is
+/// present; without it, those buttons
 /// explain and the MLP bot keeps working unchanged. Exported JSON is
 /// the same format the Rust CLI (`mm-ai-train`) loads.
 library;
@@ -91,6 +97,35 @@ Future<List<PickedBytesFile>?> pickImageFilesWithFilePicker() async {
   return files;
 }
 
+/// Picks several .wav files at once for one audio training
+/// class, returning their names + raw bytes, or null when the
+/// user cancels. Throws on a real failure so the caller can
+/// show the message. Injectable so widget tests can fake picking.
+typedef AudioFilesPicker = Future<List<PickedBytesFile>?> Function();
+
+/// Default [AudioFilesPicker] backed by file_picker: multiple
+/// .wav files, bytes read (`withData`) so Android Storage Access
+/// Framework picks work without a real path or storage
+/// permission, exactly like the image multi-picker.
+Future<List<PickedBytesFile>?> pickAudioFilesWithFilePicker() async {
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.custom,
+    allowedExtensions: const ['wav'],
+    allowMultiple: true,
+    withData: true,
+  );
+  if (result == null || result.files.isEmpty) return null; // cancelled
+  final files = <PickedBytesFile>[];
+  for (final file in result.files) {
+    final bytes = file.bytes;
+    if (bytes == null) {
+      throw FormatException('Could not read "${file.name}"');
+    }
+    files.add(PickedBytesFile(name: file.name, bytes: bytes));
+  }
+  return files;
+}
+
 void main() {
   // Never exit silently on a startup/build error: show it on screen so
   // it can be reported (the v0.1.0 APK exited immediately on a phone
@@ -128,6 +163,10 @@ class MmApp extends StatefulWidget {
     this.imageEngine,
     this.imageTrainRunner,
     this.pickImagesFile = pickImageFilesWithFilePicker,
+    this.audioEngine,
+    this.audioTrainRunner,
+    this.pickAudioFiles = pickAudioFilesWithFilePicker,
+    this.forecastTrainRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -157,6 +196,17 @@ class MmApp extends StatefulWidget {
   final ImageEngine? imageEngine;
   final ImageTrainRunner? imageTrainRunner;
   final ImageFilesPicker pickImagesFile;
+
+  /// Injectable audio prediction engine / audio training runner
+  /// / multi-.wav picker and forecast training runner for tests.
+  /// Null engines/runners mean: use the Rust engine when its
+  /// native library loaded with audio/forecast support, else
+  /// audio/forecast training and audio prediction are
+  /// unavailable (the pages say so and CSV/MLP keep working).
+  final AudioEngine? audioEngine;
+  final AudioTrainRunner? audioTrainRunner;
+  final AudioFilesPicker pickAudioFiles;
+  final ForecastTrainRunner? forecastTrainRunner;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -225,6 +275,10 @@ class _MmAppState extends State<MmApp> {
         imageEngine: widget.imageEngine,
         imageTrainRunner: widget.imageTrainRunner,
         pickImagesFile: widget.pickImagesFile,
+        audioEngine: widget.audioEngine,
+        audioTrainRunner: widget.audioTrainRunner,
+        pickAudioFiles: widget.pickAudioFiles,
+        forecastTrainRunner: widget.forecastTrainRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -247,6 +301,10 @@ class HomePage extends StatefulWidget {
     this.imageEngine,
     this.imageTrainRunner,
     this.pickImagesFile = pickImageFilesWithFilePicker,
+    this.audioEngine,
+    this.audioTrainRunner,
+    this.pickAudioFiles = pickAudioFilesWithFilePicker,
+    this.forecastTrainRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -263,6 +321,17 @@ class HomePage extends StatefulWidget {
   final ImageEngine? imageEngine;
   final ImageTrainRunner? imageTrainRunner;
   final ImageFilesPicker pickImagesFile;
+
+  /// Injectable audio prediction engine / audio training runner
+  /// / multi-.wav picker and forecast training runner for tests.
+  /// Null engines/runners mean: use the Rust engine when its
+  /// native library loaded with audio/forecast support, else
+  /// audio/forecast training and audio prediction are
+  /// unavailable (the pages say so and CSV/MLP keep working).
+  final AudioEngine? audioEngine;
+  final AudioTrainRunner? audioTrainRunner;
+  final AudioFilesPicker pickAudioFiles;
+  final ForecastTrainRunner? forecastTrainRunner;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -301,6 +370,7 @@ class _HomePageState extends State<HomePage> {
           onUseInBot: _useInBot,
           onUseTextInBot: _useTextInBot,
           onUseImageInBot: _useImageInBot,
+          onUseAudioInBot: _useAudioInBot,
         ),
       ),
     );
@@ -352,6 +422,12 @@ class _HomePageState extends State<HomePage> {
   String? _imageModelName;
   int _imageModelRevision = 0;
 
+  // Audio model trained on the Train page, handed to the Bot
+  // page for audio prediction. Same revision pattern as text.
+  Uint8List? _audioModelBytes;
+  String? _audioModelName;
+  int _audioModelRevision = 0;
+
   @override
   void initState() {
     super.initState();
@@ -397,6 +473,15 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _useAudioInBot(Uint8List ggufBytes, String name) {
+    setState(() {
+      _audioModelBytes = ggufBytes;
+      _audioModelName = name;
+      _audioModelRevision++;
+      _index = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
@@ -404,6 +489,7 @@ class _HomePageState extends State<HomePage> {
         onUseInBot: _useInBot,
         onUseTextInBot: _useTextInBot,
         onUseImageInBot: _useImageInBot,
+        onUseAudioInBot: _useAudioInBot,
         pickTextFile: widget.pickTextFile,
         saveTextFile: widget.saveTextFile,
         saveBytesFile: widget.saveBytesFile,
@@ -411,6 +497,9 @@ class _HomePageState extends State<HomePage> {
         textTrainRunner: widget.textTrainRunner,
         imageTrainRunner: widget.imageTrainRunner,
         pickImagesFile: widget.pickImagesFile,
+        audioTrainRunner: widget.audioTrainRunner,
+        pickAudioFiles: widget.pickAudioFiles,
+        forecastTrainRunner: widget.forecastTrainRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
@@ -421,12 +510,16 @@ class _HomePageState extends State<HomePage> {
         pickBytesFile: widget.pickBytesFile,
         chatEngine: widget.chatEngine,
         imageEngine: widget.imageEngine,
+        audioEngine: widget.audioEngine,
         externalTextModelBytes: _textModelBytes,
         externalTextModelName: _textModelName,
         externalTextModelRevision: _textModelRevision,
         externalImageModelBytes: _imageModelBytes,
         externalImageModelName: _imageModelName,
         externalImageModelRevision: _imageModelRevision,
+        externalAudioModelBytes: _audioModelBytes,
+        externalAudioModelName: _audioModelName,
+        externalAudioModelRevision: _audioModelRevision,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -494,7 +587,7 @@ class _HomePageState extends State<HomePage> {
 
 // ---------------------------------------------------------------- Train page
 
-enum _TrainMode { csv, textQa, image }
+enum _TrainMode { csv, textQa, image, audio, forecast }
 
 /// One image training class being edited: its name field and
 /// the picked image files (names + raw bytes).
@@ -508,12 +601,25 @@ class _ImageClassState {
   int get totalBytes => images.fold(0, (sum, f) => sum + f.bytes.length);
 }
 
+/// One audio training class being edited: its name field and
+/// the picked .wav files (names + raw bytes).
+class _AudioClassState {
+  _AudioClassState(String name)
+    : nameController = TextEditingController(text: name);
+
+  final TextEditingController nameController;
+  final List<PickedBytesFile> files = [];
+
+  int get totalBytes => files.fold(0, (sum, f) => sum + f.bytes.length);
+}
+
 class TrainPage extends StatefulWidget {
   const TrainPage({
     super.key,
     required this.onUseInBot,
     this.onUseTextInBot,
     this.onUseImageInBot,
+    this.onUseAudioInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
@@ -523,6 +629,11 @@ class TrainPage extends StatefulWidget {
     this.imageTrainRunner,
     this.imageTrainAvailable,
     this.pickImagesFile = pickImageFilesWithFilePicker,
+    this.audioTrainRunner,
+    this.audioTrainAvailable,
+    this.pickAudioFiles = pickAudioFilesWithFilePicker,
+    this.forecastTrainRunner,
+    this.forecastTrainAvailable,
     this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
@@ -534,6 +645,10 @@ class TrainPage extends StatefulWidget {
   /// Hand a trained image GGUF to the Bot page's image
   /// prediction mode. Null hides that button.
   final void Function(Uint8List ggufBytes, String name)? onUseImageInBot;
+
+  /// Hand a trained audio GGUF to the Bot page's audio
+  /// prediction mode. Null hides that button.
+  final void Function(Uint8List ggufBytes, String name)? onUseAudioInBot;
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
@@ -565,6 +680,29 @@ class TrainPage extends StatefulWidget {
 
   /// Multi-image picker for one class. Injectable for tests.
   final ImageFilesPicker pickImagesFile;
+
+  /// Audio training runner; null = the Rust engine in a
+  /// background isolate ([trainAudioInIsolate]). Injectable
+  /// for widget tests.
+  final AudioTrainRunner? audioTrainRunner;
+
+  /// Override for whether audio training is available; null =
+  /// available when a runner is injected or the Rust library
+  /// loaded with `mmte_train_audio_json`.
+  final bool? audioTrainAvailable;
+
+  /// Multi-.wav picker for one class. Injectable for tests.
+  final AudioFilesPicker pickAudioFiles;
+
+  /// Forecast training runner; null = the Rust engine in a
+  /// background isolate ([trainForecastInIsolate]). Injectable
+  /// for widget tests.
+  final ForecastTrainRunner? forecastTrainRunner;
+
+  /// Override for whether forecast training is available; null =
+  /// available when a runner is injected or the Rust library
+  /// loaded with `mmte_train_forecast_json`.
+  final bool? forecastTrainAvailable;
 
   /// Model library storage: "Save to library" and file saves
   /// (JSON/GGUF) add the trained model here. Injectable for tests.
@@ -620,6 +758,31 @@ class _TrainPageState extends State<TrainPage> {
   RustImageTrainResult? _imageTrainResult;
   String? _imageTrainError;
 
+  // Audio mode state.
+  final List<_AudioClassState> _audioClasses = [
+    _AudioClassState('Class 1'),
+    _AudioClassState('Class 2'),
+  ];
+  final _audioModelNameController = TextEditingController(
+    text: 'My audio model',
+  );
+  double _audioEpochs = 60;
+  bool _audioTraining = false;
+  RustAudioTrainResult? _audioTrainResult;
+  String? _audioTrainError;
+
+  // Forecast mode state.
+  final _forecastSeriesController = TextEditingController();
+  final _forecastWindowController = TextEditingController(text: '24');
+  final _forecastHorizonController = TextEditingController(text: '6');
+  final _forecastEpochsController = TextEditingController(text: '100');
+  final _forecastModelNameController = TextEditingController(
+    text: 'My forecast model',
+  );
+  bool _forecastTraining = false;
+  RustForecastTrainResult? _forecastTrainResult;
+  String? _forecastTrainError;
+
   bool get _textTrainAvailable =>
       widget.textTrainAvailable ??
       (widget.textTrainRunner != null ||
@@ -636,6 +799,22 @@ class _TrainPageState extends State<TrainPage> {
   ImageTrainRunner get _imageTrainRunner =>
       widget.imageTrainRunner ?? trainImageInIsolate;
 
+  bool get _audioTrainAvailable =>
+      widget.audioTrainAvailable ??
+      (widget.audioTrainRunner != null ||
+          (RustEngine.tryLoad()?.canTrainAudio ?? false));
+
+  AudioTrainRunner get _audioTrainRunner =>
+      widget.audioTrainRunner ?? trainAudioInIsolate;
+
+  bool get _forecastTrainAvailable =>
+      widget.forecastTrainAvailable ??
+      (widget.forecastTrainRunner != null ||
+          (RustEngine.tryLoad()?.canTrainForecast ?? false));
+
+  ForecastTrainRunner get _forecastTrainRunner =>
+      widget.forecastTrainRunner ?? trainForecastInIsolate;
+
   @override
   void dispose() {
     for (final c in [
@@ -649,10 +828,19 @@ class _TrainPageState extends State<TrainPage> {
       _qaController,
       _qaModelNameController,
       _imageModelNameController,
+      _audioModelNameController,
+      _forecastSeriesController,
+      _forecastWindowController,
+      _forecastHorizonController,
+      _forecastEpochsController,
+      _forecastModelNameController,
     ]) {
       c.dispose();
     }
     for (final cls in _imageClasses) {
+      cls.nameController.dispose();
+    }
+    for (final cls in _audioClasses) {
       cls.nameController.dispose();
     }
     super.dispose();
@@ -1615,28 +1803,796 @@ class _TrainPageState extends State<TrainPage> {
     );
   }
 
-  Widget _modeToggle() {
-    final busy = _training || _textTraining || _imageTraining;
-    return SegmentedButton<_TrainMode>(
-      segments: const [
-        ButtonSegment(
-          value: _TrainMode.csv,
-          icon: Icon(Icons.table_chart),
-          label: Text('CSV'),
+  // ---------------------------------------------------------- Audio mode
+
+  Future<void> _pickAudioForClass(_AudioClassState cls) async {
+    final List<PickedBytesFile>? picked;
+    try {
+      picked = await widget.pickAudioFiles();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not pick .wav files: $e')),
+        );
+      }
+      return;
+    }
+    if (picked == null || picked.isEmpty || !mounted) return; // cancelled
+    setState(() {
+      cls.files.addAll(picked!);
+      _audioTrainResult = null;
+      _audioTrainError = null;
+    });
+  }
+
+  void _addAudioClass() {
+    setState(() {
+      _audioClasses.add(_AudioClassState('Class ${_audioClasses.length + 1}'));
+      _audioTrainResult = null;
+    });
+  }
+
+  void _removeAudioClass(_AudioClassState cls) {
+    setState(() {
+      _audioClasses.remove(cls);
+      _audioTrainResult = null;
+    });
+    cls.nameController.dispose();
+  }
+
+  Future<void> _trainAudio() async {
+    // Validate here for instant MY+EN messages; the native side
+    // enforces its own caps again (it is the authority).
+    final names = [for (final c in _audioClasses) c.nameController.text.trim()];
+    String? error;
+    if (names.any((n) => n.isEmpty)) {
+      error = 'အမျိုးအစားတိုင်းကို နာမည်ပေးပါ။ Name every class first.';
+    } else if (names.map((n) => n.toLowerCase()).toSet().length !=
+        names.length) {
+      error = 'အမျိုးအစားနာမည်တွေ မထပ်ရပါ။ Class names must be different.';
+    } else if (_audioClasses.any((c) => c.files.isEmpty)) {
+      final empty = names[_audioClasses.indexWhere((c) => c.files.isEmpty)];
+      error =
+          '"$empty" အတွက် .wav ဖိုင် ထည့်ပါ။ Add .wav files for '
+          '"$empty" (at least 1 per class; 10 or more is better).';
+    }
+    final totalFiles = _audioClasses.fold(0, (sum, c) => sum + c.files.length);
+    final totalBytes = _audioClasses.fold(0, (sum, c) => sum + c.totalBytes);
+    if (error == null && totalFiles > 200) {
+      error =
+          '.wav ဖိုင် $totalFiles ခုက on-device limit 200 ထက် များနေပါတယ်။ '
+          '$totalFiles .wav files is over the 200-file on-device '
+          'limit — use fewer files, or train with the CLI.';
+    }
+    if (error == null && totalBytes > 32 * 1024 * 1024) {
+      error =
+          '.wav ဖိုင်တွေ စုစုပေါင်းက on-device limit 32 MB ထက် ကြီးနေပါတယ်။ '
+          '.wav files total over the 32 MB on-device limit — use '
+          'fewer or shorter clips, or train with the CLI.';
+    }
+    if (error != null) {
+      setState(() => _audioTrainError = error);
+      return;
+    }
+    setState(() {
+      _audioTraining = true;
+      _audioTrainResult = null;
+      _audioTrainError = null;
+    });
+    RustAudioTrainResult result;
+    try {
+      // Background isolate (default runner): the synchronous
+      // native training never blocks the UI.
+      result = await _audioTrainRunner(
+        encodeAudioTrainRequest(
+          classes: [
+            for (var i = 0; i < _audioClasses.length; i++)
+              AudioClassData(
+                name: names[i],
+                files: [for (final f in _audioClasses[i].files) f.bytes],
+              ),
+          ],
+          epochs: _audioEpochs.round(),
+          hidden: const [32],
         ),
-        ButtonSegment(
-          value: _TrainMode.textQa,
-          icon: Icon(Icons.forum),
-          label: Text('Text Q&A'),
+      );
+    } catch (e) {
+      result = RustAudioTrainResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _audioTraining = false;
+      if (result.ok) {
+        _audioTrainResult = result;
+      } else {
+        _audioTrainError =
+            'Train မရပါ။ Could not train: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  Future<void> _saveAudioGguf() async {
+    final bytes = _audioTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final fileName = '${_suggestedBaseName(_audioModelNameController)}.gguf';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    final added = await _addToLibrary(
+      name: _audioModelNameController.text,
+      kind: SavedModelKind.audio,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
+  }
+
+  Future<void> _saveAudioToLibrary() async {
+    final bytes = _audioTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final added = await _addToLibrary(
+      name: _audioModelNameController.text,
+      kind: SavedModelKind.audio,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_audioModelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
         ),
-        ButtonSegment(
-          value: _TrainMode.image,
-          icon: Icon(Icons.image),
-          label: Text('Image'),
+      ),
+    );
+  }
+
+  void _useTrainedAudioInBot() {
+    final bytes = _audioTrainResult?.ggufBytes;
+    final onUse = widget.onUseAudioInBot;
+    if (bytes == null || onUse == null) return;
+    var name = _audioModelNameController.text.trim();
+    if (name.isEmpty) name = 'Audio model';
+    if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+    onUse(bytes, name);
+  }
+
+  Widget _buildAudioTrain(BuildContext context) {
+    final available = _audioTrainAvailable;
+    final result = _audioTrainResult;
+    final totalFiles = _audioClasses.fold(0, (sum, c) => sum + c.files.length);
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'Train an audio model',
+          style: Theme.of(context).textTheme.headlineSmall,
         ),
+        const Text(
+          'အမျိုးအစားတစ်ခုချင်းစီအတွက် .wav အသံဖိုင်တွေ ရွေးပြီး '
+          'ဒီ device ပေါ်မှာပဲ train ပါ။ '
+          'Trains a small audio classifier on-device — no network, '
+          'no API key. Short, distinct .wav clips per class work '
+          'best; it is not a big speech model.',
+        ),
+        const SizedBox(height: 12),
+        _modeToggle(),
+        const SizedBox(height: 12),
+        if (!available) ...[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.memory),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Audio train ရန် Rust engine build လိုပါတယ်။ '
+                      'ဒီ install မှာ Rust engine မပါသေးလို့ audio model '
+                      'train မရသေးပါ — CSV train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+                      'Audio training needs the Rust engine build, '
+                      'which is not in this install yet. '
+                      'CSV training still works.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        for (var i = 0; i < _audioClasses.length; i++) ...[
+          _audioClassCard(context, i, _audioClasses[i]),
+          const SizedBox(height: 12),
+        ],
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            OutlinedButton.icon(
+              onPressed: (_audioTraining || _audioClasses.length >= 20)
+                  ? null
+                  : _addAudioClass,
+              icon: const Icon(Icons.add),
+              label: const Text('Add class'),
+            ),
+            Text(
+              '$totalFiles .wav file(s) total · on-device limit '
+              '200 files / 32 MB',
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            const Text('Epochs'),
+            Expanded(
+              child: Slider(
+                value: _audioEpochs,
+                min: 10,
+                max: 200,
+                divisions: 19,
+                label: '${_audioEpochs.round()}',
+                onChanged: _audioTraining
+                    ? null
+                    : (v) => setState(() => _audioEpochs = v),
+              ),
+            ),
+            SizedBox(width: 72, child: Text('${_audioEpochs.round()} epochs')),
+          ],
+        ),
+        const Text('More epochs = learns the classes better, takes longer.'),
+        const SizedBox(height: 12),
+        _numberField(_audioModelNameController, 'Model name'),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: (!available || _audioTraining) ? null : _trainAudio,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(_audioTraining ? 'Training…' : 'Train audio model'),
+            ),
+          ],
+        ),
+        if (_audioTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ train နေပါတယ်၊ စောင့်ပါ… '
+            'Training on this device — please wait. '
+            'Loss and accuracy show when training finishes.',
+          ),
+        ],
+        if (_audioTrainError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _audioTrainError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (result != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Trained: ${_audioModelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'loss ${result.loss.toStringAsFixed(4)} · '
+                    'train accuracy '
+                    '${(result.accuracy * 100).toStringAsFixed(1)}% · '
+                    'GGUF ${((result.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
+                  ),
+                  Text('classes: ${result.classes.join(', ')}'),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (widget.onUseAudioInBot != null)
+                        FilledButton.icon(
+                          onPressed: _useTrainedAudioInBot,
+                          icon: const Icon(Icons.graphic_eq),
+                          label: const Text('Use in Bot'),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: _saveAudioGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveAudioToLibrary,
+                        icon: const Icon(Icons.library_add),
+                        label: const Text('Save to library'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ],
-      selected: {_mode},
-      onSelectionChanged: busy ? null : (s) => setState(() => _mode = s.first),
+    );
+  }
+
+  Widget _audioClassCard(
+    BuildContext context,
+    int index,
+    _AudioClassState cls,
+  ) {
+    final count = cls.files.length;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: cls.nameController,
+                    enabled: !_audioTraining,
+                    decoration: InputDecoration(
+                      labelText: 'Class ${index + 1} name',
+                      hintText: 'e.g. cat',
+                      border: const OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                ),
+                if (_audioClasses.length > 2)
+                  IconButton(
+                    tooltip: 'Remove class',
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: _audioTraining
+                        ? null
+                        : () => _removeAudioClass(cls),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _audioTraining
+                      ? null
+                      : () => _pickAudioForClass(cls),
+                  icon: const Icon(Icons.audio_file),
+                  label: const Text('Add .wav files'),
+                ),
+                Text(
+                  count == 0
+                      ? 'no .wav files yet'
+                      : '$count .wav file(s) · '
+                            '${(cls.totalBytes / 1024).toStringAsFixed(0)} KB',
+                ),
+              ],
+            ),
+            if (count > 0) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final file in cls.files)
+                    SizedBox(
+                      width: 156,
+                      child: Chip(
+                        avatar: const Icon(Icons.graphic_eq, size: 18),
+                        label: Text(
+                          file.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onDeleted: _audioTraining
+                            ? null
+                            : () => setState(() {
+                                cls.files.remove(file);
+                                _audioTrainResult = null;
+                              }),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+            if (count < 5) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Tip: 10+ short .wav clips per class is better. '
+                '.wav only.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------- Forecast mode
+
+  /// Sample series the button loads: 48 daily values with a
+  /// weekly pattern, enough for the default window/horizon.
+  static const String _sampleSeries =
+      '12, 15, 14, 18, 22, 30, 26, 13, 16, 15, 19, 23, 31, 27, '
+      '14, 17, 16, 20, 24, 32, 28, 15, 18, 17, 21, 25, 33, 29, '
+      '16, 19, 18, 22, 26, 34, 30, 17, 20, 19, 23, 27, 35, 31, '
+      '18, 21, 20, 24, 28, 36';
+
+  void _loadSampleSeries() {
+    setState(() {
+      _forecastSeriesController.text = _sampleSeries;
+      _forecastTrainResult = null;
+      _forecastTrainError = null;
+    });
+  }
+
+  /// Numbers from the pasted series: comma/space/newline
+  /// separated. Null (with the bad token) when a token is not a
+  /// finite number.
+  (List<double>?, String?) _parseSeries() {
+    final tokens = _forecastSeriesController.text
+        .split(RegExp(r'[,\s;]+'))
+        .where((t) => t.isNotEmpty);
+    final values = <double>[];
+    for (final token in tokens) {
+      final value = double.tryParse(token);
+      if (value == null || !value.isFinite) return (null, token);
+      values.add(value);
+    }
+    return (values, null);
+  }
+
+  Future<void> _trainForecast() async {
+    final (series, badToken) = _parseSeries();
+    final window = int.tryParse(_forecastWindowController.text.trim());
+    final horizon = int.tryParse(_forecastHorizonController.text.trim());
+    final epochs = int.tryParse(_forecastEpochsController.text.trim());
+    String? error;
+    if (badToken != null) {
+      error =
+          '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
+          '"$badToken" is not a number — paste numbers separated '
+          'by commas, spaces or new lines.';
+    } else if (series == null || series.isEmpty) {
+      error =
+          'ကိန်းဂဏန်းတွေ အရင် ထည့်ပါ။ '
+          'Paste a series of numbers first, or load the sample.';
+    } else if (window == null || window < 1) {
+      error = 'Window က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ Window must be 1 or more.';
+    } else if (horizon == null || horizon < 1) {
+      error = 'Horizon က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ Horizon must be 1 or more.';
+    } else if (epochs == null || epochs < 1) {
+      error = 'Epochs က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ Epochs must be 1 or more.';
+    } else if (series.length <= window + horizon) {
+      error =
+          'ကိန်းဂဏန်း ${series.length} ခုက window $window + horizon '
+          '$horizon အတွက် မလုံလောက်ပါ။ '
+          '${series.length} values is not enough for window '
+          '$window + horizon $horizon — paste more values or use '
+          'a smaller window/horizon.';
+    }
+    if (error != null) {
+      setState(() => _forecastTrainError = error);
+      return;
+    }
+    setState(() {
+      _forecastTraining = true;
+      _forecastTrainResult = null;
+      _forecastTrainError = null;
+    });
+    RustForecastTrainResult result;
+    try {
+      // Background isolate (default runner): the synchronous
+      // native training never blocks the UI.
+      result = await _forecastTrainRunner(
+        encodeForecastTrainRequest(
+          series: series!,
+          window: window!,
+          horizon: horizon!,
+          epochs: epochs!,
+        ),
+      );
+    } catch (e) {
+      result = RustForecastTrainResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _forecastTraining = false;
+      if (result.ok) {
+        _forecastTrainResult = result;
+      } else {
+        _forecastTrainError =
+            'Train မရပါ။ Could not train: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  Future<void> _saveForecastGguf() async {
+    final bytes = _forecastTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final fileName = '${_suggestedBaseName(_forecastModelNameController)}.gguf';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    final added = await _addToLibrary(
+      name: _forecastModelNameController.text,
+      kind: SavedModelKind.forecast,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
+  }
+
+  Future<void> _saveForecastToLibrary() async {
+    final bytes = _forecastTrainResult?.ggufBytes;
+    if (bytes == null) return;
+    final added = await _addToLibrary(
+      name: _forecastModelNameController.text,
+      kind: SavedModelKind.forecast,
+      format: 'gguf',
+      bytes: bytes,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_forecastModelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
+        ),
+      ),
+    );
+  }
+
+  Widget _buildForecastTrain(BuildContext context) {
+    final available = _forecastTrainAvailable;
+    final result = _forecastTrainResult;
+    final (series, _) = _parseSeries();
+    final count = series?.length ?? 0;
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'Train a forecast model',
+          style: Theme.of(context).textTheme.headlineSmall,
+        ),
+        const Text(
+          'ကိန်းဂဏန်း အစဉ်လိုက် ထည့်ပြီး နောက်တန်ဖိုးတွေကို '
+          'ဒီ device ပေါ်မှာပဲ ခန့်မှန်းပါ။ '
+          'Paste a series of numbers (e.g. daily sales) and train '
+          'on-device to forecast the next values — no network, '
+          'no API key.',
+        ),
+        const SizedBox(height: 12),
+        _modeToggle(),
+        const SizedBox(height: 12),
+        if (!available) ...[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.memory),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Forecast train ရန် Rust engine build လိုပါတယ်။ '
+                      'ဒီ install မှာ Rust engine မပါသေးလို့ forecast '
+                      'model train မရသေးပါ — CSV train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+                      'Forecast training needs the Rust engine build, '
+                      'which is not in this install yet. '
+                      'CSV training still works.',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _forecastTraining ? null : _loadSampleSeries,
+              icon: const Icon(Icons.dataset),
+              label: const Text('Load sample series'),
+            ),
+            if (count > 0) Text('$count value(s)'),
+          ],
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _forecastSeriesController,
+          maxLines: 6,
+          enabled: !_forecastTraining,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Series (numbers, comma/space/newline separated)',
+            hintText: '12, 15, 14, 18, 22, …',
+            border: OutlineInputBorder(),
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            _numberField(_forecastWindowController, 'Window (past values)'),
+            _numberField(_forecastHorizonController, 'Horizon (forecast)'),
+            _numberField(_forecastEpochsController, 'Epochs'),
+            _numberField(_forecastModelNameController, 'Model name'),
+          ],
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Window = past values the model looks at; horizon = how '
+          'many next values to forecast.',
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            FilledButton.icon(
+              onPressed: (!available || _forecastTraining)
+                  ? null
+                  : _trainForecast,
+              icon: const Icon(Icons.play_arrow),
+              label: Text(
+                _forecastTraining ? 'Training…' : 'Train forecast model',
+              ),
+            ),
+          ],
+        ),
+        if (_forecastTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ train နေပါတယ်၊ စောင့်ပါ… '
+            'Training on this device — please wait.',
+          ),
+        ],
+        if (_forecastTrainError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _forecastTrainError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (result != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Trained: ${_forecastModelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'validation MAE ${result.valMae.toStringAsFixed(4)} · '
+                    'naive MAE ${result.naiveValMae.toStringAsFixed(4)} · '
+                    'GGUF ${((result.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Forecast: '
+                    '${result.forecast.map((v) => v.toStringAsFixed(2)).join(', ')}',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _saveForecastGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveForecastToLibrary,
+                        icon: const Icon(Icons.library_add),
+                        label: const Text('Save to library'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _modeToggle() {
+    final busy =
+        _training ||
+        _textTraining ||
+        _imageTraining ||
+        _audioTraining ||
+        _forecastTraining;
+    // One horizontally scrolling chip row, not a
+    // SegmentedButton: five modes do not fit one segmented row
+    // at phone width, and wrapping to two rows would push the
+    // form below it down the page.
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          for (final (mode, icon, label) in const [
+            (_TrainMode.csv, Icons.table_chart, 'CSV'),
+            (_TrainMode.textQa, Icons.forum, 'Text Q&A'),
+            (_TrainMode.image, Icons.image, 'Image'),
+            (_TrainMode.audio, Icons.graphic_eq, 'Audio'),
+            (_TrainMode.forecast, Icons.show_chart, 'Forecast'),
+          ]) ...[
+            ChoiceChip(
+              avatar: Icon(icon, size: 18),
+              label: Text(label),
+              showCheckmark: false,
+              selected: _mode == mode,
+              onSelected: busy ? null : (_) => setState(() => _mode = mode),
+            ),
+            const SizedBox(width: 8),
+          ],
+        ],
+      ),
     );
   }
 
@@ -1867,6 +2823,8 @@ class _TrainPageState extends State<TrainPage> {
   Widget build(BuildContext context) {
     if (_mode == _TrainMode.textQa) return _buildTextTrain(context);
     if (_mode == _TrainMode.image) return _buildImageTrain(context);
+    if (_mode == _TrainMode.audio) return _buildAudioTrain(context);
+    if (_mode == _TrainMode.forecast) return _buildForecastTrain(context);
     final last = _history.isEmpty ? null : _history.last;
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -2163,12 +3121,16 @@ class BotPage extends StatefulWidget {
     this.tryLoadRustEngine = true,
     this.chatEngine,
     this.imageEngine,
+    this.audioEngine,
     this.externalTextModelBytes,
     this.externalTextModelName,
     this.externalTextModelRevision = 0,
     this.externalImageModelBytes,
     this.externalImageModelName,
     this.externalImageModelRevision = 0,
+    this.externalAudioModelBytes,
+    this.externalAudioModelName,
+    this.externalAudioModelRevision = 0,
   });
   final MmModel? model;
   final String modelName;
@@ -2214,6 +3176,22 @@ class BotPage extends StatefulWidget {
   final String? externalImageModelName;
   final int externalImageModelRevision;
 
+  /// Injectable audio prediction engine for tests. When null,
+  /// the Rust engine above is used if it loaded with audio
+  /// support; otherwise audio prediction is unavailable and
+  /// picking a GGUF audio model shows a clear message while
+  /// the MLP bot keeps working.
+  final AudioEngine? audioEngine;
+
+  /// An audio GGUF trained on the Train page ("Use in Bot"):
+  /// when [externalAudioModelRevision] changes and the bytes
+  /// are non-null, the bot validates them and enters audio
+  /// prediction mode, exactly like a picked GGUF file. Without
+  /// an audio-capable engine it explains (MY+EN) instead.
+  final Uint8List? externalAudioModelBytes;
+  final String? externalAudioModelName;
+  final int externalAudioModelRevision;
+
   @override
   State<BotPage> createState() => _BotPageState();
 }
@@ -2245,8 +3223,26 @@ class _BotPageState extends State<BotPage> {
   RustModelInfo? _imageModelInfo;
   bool _imageBusy = false;
 
+  // Audio prediction mode: same stateless-bytes pattern.
+  // Text chat, image and audio modes are mutually exclusive;
+  // entering one leaves the others.
+  Uint8List? _audioModelBytes;
+  String? _audioModelFileName;
+  RustModelInfo? _audioModelInfo;
+  bool _audioBusy = false;
+
   bool get _chatMode => _textModelBytes != null;
   bool get _imageMode => _imageModelBytes != null;
+  bool get _audioMode => _audioModelBytes != null;
+
+  /// Leave audio mode without touching messages (callers that
+  /// enter another mode clear/re-greet themselves).
+  void _clearAudioMode() {
+    _audioModelBytes = null;
+    _audioModelFileName = null;
+    _audioModelInfo = null;
+    _audioBusy = false;
+  }
 
   RustEngine? get _engine {
     if (widget.rustEngine != null) return widget.rustEngine;
@@ -2280,10 +3276,24 @@ class _BotPageState extends State<BotPage> {
     return (engine != null && engine.canPredictImage) ? engine : null;
   }
 
+  /// Engine that can predict audio, or null when audio
+  /// prediction is unavailable in this install (no native
+  /// library, or a build predating `mmte_predict_audio_json`).
+  AudioEngine? get _audioEngine {
+    final injected = widget.audioEngine;
+    if (injected != null) {
+      return injected.canPredictAudio ? injected : null;
+    }
+    final engine = _engine;
+    return (engine != null && engine.canPredictAudio) ? engine : null;
+  }
+
   @override
   void initState() {
     super.initState();
-    if (widget.externalImageModelBytes != null) {
+    if (widget.externalAudioModelBytes != null) {
+      _enterExternalAudioModel();
+    } else if (widget.externalImageModelBytes != null) {
       _enterExternalImageModel();
     } else if (widget.externalTextModelBytes != null) {
       _enterExternalTextModel();
@@ -2295,6 +3305,13 @@ class _BotPageState extends State<BotPage> {
   @override
   void didUpdateWidget(BotPage old) {
     super.didUpdateWidget(old);
+    if (widget.externalAudioModelRevision != old.externalAudioModelRevision &&
+        widget.externalAudioModelBytes != null) {
+      // "Use in Bot" from the Train page: enter audio mode
+      // with the just-trained GGUF, whatever mode we were in.
+      _enterExternalAudioModel();
+      return;
+    }
     if (widget.externalImageModelRevision != old.externalImageModelRevision &&
         widget.externalImageModelBytes != null) {
       // "Use in Bot" from the Train page: enter image mode
@@ -2309,7 +3326,7 @@ class _BotPageState extends State<BotPage> {
       _enterExternalTextModel();
       return;
     }
-    if (_chatMode || _imageMode) {
+    if (_chatMode || _imageMode || _audioMode) {
       // A new MLP model arrived behind text chat mode (e.g. trained
       // on the Train page): keep the chat untouched; leaving chat
       // mode re-greets with the new model.
@@ -2361,7 +3378,7 @@ class _BotPageState extends State<BotPage> {
 
   void _send() {
     final text = _inputController.text.trim();
-    if (text.isEmpty || _chatBusy || _imageMode) return;
+    if (text.isEmpty || _chatBusy || _imageMode || _audioMode) return;
     if (_chatMode) {
       _sendChat(text);
       return;
@@ -2613,6 +3630,7 @@ class _BotPageState extends State<BotPage> {
       _imageModelFileName = null;
       _imageModelInfo = null;
       _imageBusy = false;
+      _clearAudioMode();
       _textModelBytes = file.bytes;
       _textModelFileName = file.name;
       _textModelInfo = textInfo;
@@ -2684,6 +3702,7 @@ class _BotPageState extends State<BotPage> {
     _imageModelFileName = null;
     _imageModelInfo = null;
     _imageBusy = false;
+    _clearAudioMode();
     _textModelBytes = bytes;
     _textModelFileName = name;
     _textModelInfo = textInfo;
@@ -2706,6 +3725,7 @@ class _BotPageState extends State<BotPage> {
   /// directly (callers in initState/didUpdateWidget rely on
   /// that; the picker wraps it in setState).
   void _enterImageMode(Uint8List bytes, String name, RustModelInfo info) {
+    _clearAudioMode();
     _textModelBytes = null;
     _textModelFileName = null;
     _textModelInfo = null;
@@ -2963,6 +3983,266 @@ class _BotPageState extends State<BotPage> {
     _scrollToBottom();
   }
 
+  /// Enter audio prediction mode with validated GGUF [bytes],
+  /// leaving text chat / image mode if active. Mutates state
+  /// directly (callers in initState/didUpdateWidget rely on
+  /// that; the picker wraps it in setState).
+  void _enterAudioMode(Uint8List bytes, String name, RustModelInfo info) {
+    _textModelBytes = null;
+    _textModelFileName = null;
+    _textModelInfo = null;
+    _chatBusy = false;
+    _imageModelBytes = null;
+    _imageModelFileName = null;
+    _imageModelInfo = null;
+    _imageBusy = false;
+    _audioModelBytes = bytes;
+    _audioModelFileName = name;
+    _audioModelInfo = info;
+    _audioBusy = false;
+    _messages.clear();
+    _answers.clear();
+    _messages.add(
+      _Message(
+        'မင်္ဂလာပါ! Hello, I am the $name audio bot.\n'
+        '${info.classes.isEmpty ? '' : 'Classes: ${info.classes.join(', ')}\n'}'
+        '.wav ဖိုင်တစ်ခု ရွေးပြီး စစ်ပါ။ '
+        'Pick a .wav file and I will predict its class.',
+        fromBot: true,
+      ),
+    );
+    _scrollToBottom();
+  }
+
+  /// "Pick GGUF audio model": with an audio-capable engine,
+  /// pick the file, validate it really is an audio model, and
+  /// enter audio mode. Without one, explain (MY+EN) and leave
+  /// the current bot untouched.
+  Future<void> _pickGgufAudioModel() async {
+    final engine = _audioEngine;
+    if (engine == null) {
+      setState(() {
+        _messages.add(
+          _Message(
+            'Audio model (GGUF) အတွက် Rust engine build လိုပါတယ်။ '
+            'ဒီ install မှာ Rust engine မပါသေးလို့ audio model '
+            'သုံးမရသေးပါ — အောက်က MLP bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+            'Audio prediction with a GGUF model needs the Rust '
+            'engine build, which is not in this install yet. '
+            'The MLP bot below still works.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(extensions: const ['gguf']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick GGUF file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    if (!isGgufBytes(file.bytes)) {
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က GGUF file မဟုတ်ပါ။ '
+            '"${file.name}" is not a GGUF file — pick a .gguf audio '
+            'model exported by mm-ai-train (train-audio / export).',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(file.bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (!mounted) return;
+    if (info == null) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(file.bytes);
+      } catch (_) {
+        detail = null;
+      }
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" ကို ဖွင့်မရပါ။ Could not load "${file.name}"'
+            '${detail != null ? ': $detail' : ''}',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    if (!info.isAudio) {
+      final rejected = info;
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က ${rejected.kind} model ဖြစ်လို့ audio '
+            'predict မရပါ။ Audio GGUF ကို ရွေးပါ။\n'
+            '"${file.name}" is a ${rejected.kind} model '
+            '(${rejected.architecture}), not an audio model — '
+            'pick an audio GGUF'
+            '${rejected.isText ? ', or use "Pick GGUF text model" for chat' : ''}'
+            '${rejected.isImage ? ', or use "Pick GGUF image model"' : ''}.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final audioInfo = info;
+    setState(() => _enterAudioMode(file.bytes, file.name, audioInfo));
+  }
+
+  /// Enter audio mode with the GGUF handed over from the Train
+  /// page, validating it through the audio engine first — the
+  /// same checks a picked GGUF file gets. Without an
+  /// audio-capable engine (or for bytes that do not validate),
+  /// explain in the message list and leave the current bot
+  /// untouched; never throws.
+  void _enterExternalAudioModel() {
+    final bytes = widget.externalAudioModelBytes;
+    if (bytes == null) return;
+    final name = widget.externalAudioModelName ?? 'Audio model.gguf';
+    final engine = _audioEngine;
+    if (engine == null) {
+      _messages.add(
+        _Message(
+          'Audio model (GGUF) အတွက် Rust engine build လိုပါတယ်။ '
+          'ဒီ install မှာ Rust engine မပါသေးလို့ train လုပ်ထားတဲ့ '
+          'audio model နဲ့ predict မရသေးပါ — GGUF file အဖြစ် '
+          'သိမ်းထားနိုင်ပါတယ်။\n'
+          'Predicting with the trained audio model needs the Rust '
+          'engine build, which is not in this install yet. '
+          'You can still save it as a GGUF file from the Train page.',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (info == null || !info.isAudio) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(bytes);
+      } catch (_) {
+        detail = null;
+      }
+      _messages.add(
+        _Message(
+          '"$name" ကို ဖွင့်မရပါ။ Could not load the trained model '
+          '"$name"${detail != null ? ': $detail' : ''}',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    _enterAudioMode(bytes, name, info);
+  }
+
+  /// Leave audio mode and return to the MLP feature bot,
+  /// re-greeting with the current MLP model.
+  void _exitAudioMode() {
+    setState(() {
+      _clearAudioMode();
+      _messages.clear();
+      _answers.clear();
+      _greetedModel = null;
+      _maybeGreet();
+    });
+    _scrollToBottom();
+  }
+
+  /// One audio prediction round: pick a .wav, show its name
+  /// with a "predicting" bubble while the (synchronous) native
+  /// decode + classifier run, then the prediction bubble with
+  /// per-class probabilities — or a clear MY+EN error bubble.
+  Future<void> _pickWavToPredict() async {
+    final engine = _audioEngine;
+    final bytes = _audioModelBytes;
+    if (engine == null || bytes == null || _audioBusy) return;
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(extensions: const ['wav']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick .wav file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    final thinking = _Message('စစ်နေပါတယ်… Predicting…', fromBot: true);
+    setState(() {
+      _audioBusy = true;
+      _messages.add(_Message(file.name, fromBot: false));
+      _messages.add(thinking);
+    });
+    _scrollToBottom();
+    // Let the bubbles paint before the synchronous native call
+    // blocks this isolate for decode + prediction.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    RustAudioPredictResult result;
+    try {
+      result = engine.predictAudio(bytes, file.bytes);
+    } catch (e) {
+      result = RustAudioPredictResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _audioBusy = false;
+      _messages.remove(thinking);
+      if (result.error != null) {
+        _messages.add(
+          _Message(
+            'Predict မရပါ။ Could not predict this audio: ${result.error}',
+            fromBot: true,
+          ),
+        );
+      } else {
+        _messages.add(
+          _Message(
+            'Prediction: ${result.label}',
+            fromBot: true,
+            probabilities: [
+              for (var i = 0; i < result.classes.length; i++)
+                (result.classes[i], result.probabilities[i]),
+            ],
+          ),
+        );
+      }
+    });
+    _scrollToBottom();
+  }
+
   /// Leave text chat mode and return to the MLP feature bot,
   /// re-greeting with the current MLP model.
   void _exitChatMode() {
@@ -2980,6 +4260,23 @@ class _BotPageState extends State<BotPage> {
   }
 
   void _restart() {
+    if (_audioMode) {
+      final name = _audioModelFileName ?? 'audio model';
+      final info = _audioModelInfo;
+      setState(() {
+        _messages.clear();
+        _messages.add(
+          _Message(
+            'မင်္ဂလာပါ! Hello, I am the $name audio bot.\n'
+            '${info == null || info.classes.isEmpty ? '' : 'Classes: ${info.classes.join(', ')}\n'}'
+            '.wav ဖိုင်တစ်ခု ရွေးပြီး စစ်ပါ။ '
+            'Pick a .wav file and I will predict its class.',
+            fromBot: true,
+          ),
+        );
+      });
+      return;
+    }
     if (_imageMode) {
       final name = _imageModelFileName ?? 'image model';
       final info = _imageModelInfo;
@@ -3054,6 +4351,7 @@ class _BotPageState extends State<BotPage> {
       setState(() => _pickedModelFileName = null);
       if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
       if (_imageMode) _exitImageMode();
+      if (_audioMode) _exitAudioMode();
       widget.onImportModel(model, 'Imported model');
     } catch (e) {
       if (mounted) {
@@ -3083,6 +4381,7 @@ class _BotPageState extends State<BotPage> {
       setState(() => _pickedModelFileName = file.name);
       if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
       if (_imageMode) _exitImageMode();
+      if (_audioMode) _exitAudioMode();
       widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
@@ -3098,10 +4397,13 @@ class _BotPageState extends State<BotPage> {
     final model = widget.model;
     final chatEngine = _chatEngine;
     final imageEngine = _imageEngine;
+    final audioEngine = _audioEngine;
     // Engine chip names what will actually answer: the chat
     // engine in text mode, the image engine in image mode, else
     // the Rust predictor when loaded, else Dart.
-    final engineLabel = (_imageMode && imageEngine != null)
+    final engineLabel = (_audioMode && audioEngine != null)
+        ? '${audioEngine.label} · audio'
+        : (_imageMode && imageEngine != null)
         ? '${imageEngine.label} · image'
         : (_chatMode && chatEngine != null)
         ? '${chatEngine.label} · text chat'
@@ -3111,6 +4413,8 @@ class _BotPageState extends State<BotPage> {
         ? chatEngine.label
         : imageEngine != null
         ? imageEngine.label
+        : audioEngine != null
+        ? audioEngine.label
         : 'Dart engine';
     return Column(
       children: [
@@ -3131,7 +4435,9 @@ class _BotPageState extends State<BotPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      _imageMode
+                      _audioMode
+                          ? (_audioModelFileName ?? 'Audio model')
+                          : _imageMode
                           ? (_imageModelFileName ?? 'Image model')
                           : _chatMode
                           ? (_textModelFileName ?? 'Text model')
@@ -3141,7 +4447,10 @@ class _BotPageState extends State<BotPage> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      _imageMode
+                      _audioMode
+                          ? 'Audio classification'
+                                '${_audioModelInfo == null || _audioModelInfo!.classes.isEmpty ? '' : ' · classes: ${_audioModelInfo!.classes.join(', ')}'}'
+                          : _imageMode
                           ? 'Image classification'
                                 '${_imageModelInfo == null || _imageModelInfo!.classes.isEmpty ? '' : ' · classes: ${_imageModelInfo!.classes.join(', ')}'}'
                                 '${_imageModelInfo?.inputSize == null ? '' : ' · ${_imageModelInfo!.inputSize}×${_imageModelInfo!.inputSize} grayscale'}'
@@ -3161,7 +4470,8 @@ class _BotPageState extends State<BotPage> {
               IconButton(
                 tooltip: 'Restart chat',
                 icon: const Icon(Icons.refresh),
-                onPressed: (_chatMode || _imageMode || model != null)
+                onPressed:
+                    (_chatMode || _imageMode || _audioMode || model != null)
                     ? _restart
                     : null,
               ),
@@ -3215,12 +4525,25 @@ class _BotPageState extends State<BotPage> {
                         icon: const Icon(Icons.numbers),
                         label: const Text('Back to MLP bot'),
                       ),
+                    if (_audioMode)
+                      TextButton.icon(
+                        onPressed: _audioBusy ? null : _exitAudioMode,
+                        icon: const Icon(Icons.numbers),
+                        label: const Text('Back to MLP bot'),
+                      ),
                     TextButton.icon(
-                      onPressed: (_chatBusy || _imageBusy)
+                      onPressed: (_chatBusy || _imageBusy || _audioBusy)
                           ? null
                           : _pickGgufImageModel,
                       icon: const Icon(Icons.image),
                       label: const Text('Pick GGUF image model'),
+                    ),
+                    TextButton.icon(
+                      onPressed: (_chatBusy || _imageBusy || _audioBusy)
+                          ? null
+                          : _pickGgufAudioModel,
+                      icon: const Icon(Icons.graphic_eq),
+                      label: const Text('Pick GGUF audio model'),
                     ),
                     TextButton.icon(
                       onPressed: _importJson,
@@ -3232,14 +4555,21 @@ class _BotPageState extends State<BotPage> {
                       avatar: Icon(
                         (_engine != null ||
                                 chatEngine != null ||
-                                imageEngine != null)
+                                imageEngine != null ||
+                                audioEngine != null)
                             ? Icons.memory
                             : Icons.code,
                         size: 18,
                       ),
                       label: Text(engineLabel),
                     ),
-                    if (_imageMode && _imageModelFileName != null) ...[
+                    if (_audioMode && _audioModelFileName != null) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.description, size: 18),
+                        label: Text(_audioModelFileName!),
+                      ),
+                    ] else if (_imageMode && _imageModelFileName != null) ...[
                       const SizedBox(width: 8),
                       Chip(
                         avatar: const Icon(Icons.description, size: 18),
@@ -3267,7 +4597,11 @@ class _BotPageState extends State<BotPage> {
         const Divider(height: 1),
         Expanded(
           child:
-              (model == null && !_chatMode && !_imageMode && _messages.isEmpty)
+              (model == null &&
+                  !_chatMode &&
+                  !_imageMode &&
+                  !_audioMode &&
+                  _messages.isEmpty)
               ? Center(
                   child: Text(widget.loadError ?? 'Loading bundled model…'),
                 )
@@ -3278,7 +4612,24 @@ class _BotPageState extends State<BotPage> {
                   itemBuilder: (context, i) => _bubble(context, _messages[i]),
                 ),
         ),
-        if (_imageMode)
+        if (_audioMode)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _audioBusy ? null : _pickWavToPredict,
+                    icon: const Icon(Icons.audio_file),
+                    label: Text(
+                      _audioBusy ? 'Predicting…' : 'Pick .wav to predict',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else if (_imageMode)
           Padding(
             padding: const EdgeInsets.all(12),
             child: Row(

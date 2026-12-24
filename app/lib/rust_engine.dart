@@ -25,18 +25,24 @@
 ///   char* mmte_predict_image_json(const unsigned char* model_bytes,
 ///                                 size_t model_len,
 ///                                 const char* image_base64); // caller frees
+///   char* mmte_train_audio_json(const char* input_json); // caller frees
+///   char* mmte_predict_audio_json(const char* input_json); // caller frees
+///   char* mmte_train_forecast_json(const char* input_json); // caller frees
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
-/// point and the image train/predict pair are looked up
+/// point, the image train/predict pair, the audio train/predict
+/// pair and the forecast training entry point are looked up
 /// optionally: an older native library without them still
 /// predicts, GGUF export reports unavailable (null) so the UI
 /// can point at JSON save, and text Q&A / text training / image
-/// training / image prediction report unavailable so the UI can
-/// explain instead of failing silently. Text chat, text
-/// training and the image CNN have no pure-Dart fallback — they
-/// only run in Rust — so the Bot page keeps its MLP flow and
-/// the Train page keeps its CSV flow, each showing a clear
-/// message when the Rust build is absent.
+/// training / image prediction / audio training / audio
+/// prediction / forecast training report unavailable so the UI
+/// can explain instead of failing silently. Text chat, text
+/// training, the image CNN, audio classification and forecast
+/// training have no pure-Dart fallback — they only run in Rust —
+/// so the Bot page keeps its MLP flow and the Train page keeps
+/// its CSV flow, each showing a clear message when the Rust
+/// build is absent.
 library;
 
 import 'dart:convert';
@@ -86,6 +92,9 @@ typedef _PredictImageDart =
       int modelLen,
       Pointer<Utf8> imageBase64,
     );
+typedef _TrainAudioNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _PredictAudioNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _TrainForecastNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -164,7 +173,7 @@ class RustModelInfo {
     this.inputSize,
   });
 
-  /// "text" | "mlp" | "image".
+  /// "text" | "mlp" | "image" | "audio" | "forecast".
   final String kind;
 
   /// Model name from the file (e.g. "tiny GPT text model").
@@ -176,8 +185,8 @@ class RustModelInfo {
   /// True only for text (tiny GPT) models that can chat.
   final bool isText;
 
-  /// Class names for classification models (image CNN / MLP),
-  /// in output order; empty when the reply carries none.
+  /// Class names for classification models (image CNN / audio /
+  /// MLP), in output order; empty when the reply carries none.
   final List<String> classes;
 
   /// Square grayscale input size for image (CNN) models, else
@@ -187,6 +196,14 @@ class RustModelInfo {
   /// True only for image (tiny CNN) models that can predict
   /// images.
   bool get isImage => kind == 'image';
+
+  /// True only for audio classification models that can predict
+  /// .wav files.
+  bool get isAudio => kind == 'audio';
+
+  /// True only for forecast (time-series) models. They have no
+  /// Bot prediction mode; the forecast is shown on Train.
+  bool get isForecast => kind == 'forecast';
 }
 
 /// Parse the JSON reply from `mmte_model_info_json`. Returns null on
@@ -851,6 +868,413 @@ abstract interface class ImageEngine {
   );
 }
 
+/// One labelled class of training audio for
+/// `mmte_train_audio_json`: a user-chosen [name] and the raw
+/// .wav file bytes of its clips.
+class AudioClassData {
+  const AudioClassData({required this.name, required this.files});
+
+  final String name;
+  final List<Uint8List> files;
+}
+
+/// Result of one on-device audio training run
+/// (`mmte_train_audio_json`): on success [loss] / [accuracy]
+/// are the final training metrics over [classes] and
+/// [ggufBytes] is the trained audio GGUF, ready for Save GGUF /
+/// Use in Bot. On failure [error] says why (bad .wav data, over
+/// the on-device limits, or no Rust engine build in this
+/// install).
+class RustAudioTrainResult {
+  const RustAudioTrainResult({
+    required this.loss,
+    required this.accuracy,
+    required this.classes,
+    required this.ggufBytes,
+  }) : error = null;
+
+  const RustAudioTrainResult.failure(String message)
+    : loss = 0,
+      accuracy = 0,
+      classes = const [],
+      ggufBytes = null,
+      error = message;
+
+  final double loss;
+
+  /// Final train accuracy (0..1).
+  final double accuracy;
+
+  /// Class names in model output order.
+  final List<String> classes;
+
+  /// Trained audio GGUF bytes, or null on failure.
+  final Uint8List? ggufBytes;
+
+  final String? error;
+
+  bool get ok => error == null && ggufBytes != null;
+}
+
+/// Encode one `mmte_train_audio_json` request:
+/// `{"classes":[{"name":"cat","files_b64":["<wav b64>",...]}],
+/// "epochs":60,"hidden":[32]}`. .wav files cross as raw base64
+/// file bytes. Pure function so the request shape is
+/// unit-testable.
+String encodeAudioTrainRequest({
+  required List<AudioClassData> classes,
+  int epochs = 60,
+  List<int> hidden = const [32],
+}) {
+  return jsonEncode({
+    'classes': [
+      for (final c in classes)
+        {
+          'name': c.name,
+          'files_b64': [for (final file in c.files) base64Encode(file)],
+        },
+    ],
+    'epochs': epochs,
+    'hidden': hidden,
+  });
+}
+
+/// GGUF payload of a train reply: the audio/forecast contract
+/// names it `gguf_b64`; `gguf_base64` (the text/image spelling)
+/// is also accepted so an engine build using either spelling
+/// still parses. Null when absent/not a string.
+String? _ggufB64Of(Map<String, dynamic> decoded) {
+  final value = decoded['gguf_b64'] ?? decoded['gguf_base64'];
+  return value is String ? value : null;
+}
+
+/// Parse the JSON reply from `mmte_train_audio_json`
+/// (`{"ok":true,"loss":...,"accuracy":...,"classes":[...],
+/// "gguf_b64":"..."}` or `{"ok":false,"error":"..."}`).
+/// Malformed replies, non-finite numbers and a payload that is
+/// not really GGUF become an error result, never a crash.
+/// Pure, unit-testable.
+RustAudioTrainResult parseRustAudioTrainReply(String jsonText) {
+  const malformed = RustAudioTrainResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustAudioTrainResult.failure(
+      error is String ? error : 'audio training failed in Rust engine',
+    );
+  }
+  final loss = decoded['loss'];
+  final accuracy = decoded['accuracy'];
+  final classesRaw = decoded['classes'];
+  final ggufB64 = _ggufB64Of(decoded);
+  if (loss is! num ||
+      !loss.isFinite ||
+      accuracy is! num ||
+      !accuracy.isFinite ||
+      classesRaw is! List ||
+      classesRaw.length < 2 ||
+      classesRaw.any((c) => c is! String) ||
+      ggufB64 == null) {
+    return malformed;
+  }
+  final Uint8List ggufBytes;
+  try {
+    ggufBytes = base64Decode(ggufB64);
+  } on FormatException {
+    return malformed;
+  }
+  if (!isGgufBytes(ggufBytes)) {
+    return const RustAudioTrainResult.failure(
+      'Rust engine returned a model that is not GGUF',
+    );
+  }
+  return RustAudioTrainResult(
+    loss: loss.toDouble(),
+    accuracy: accuracy.toDouble(),
+    classes: [for (final c in classesRaw) c as String],
+    ggufBytes: ggufBytes,
+  );
+}
+
+/// Runs one audio training request and returns its result.
+/// Injectable so widget tests can fake training without a native
+/// library; the default ([trainAudioInIsolate]) runs the real
+/// Rust training in a background isolate so the UI never freezes.
+typedef AudioTrainRunner =
+    Future<RustAudioTrainResult> Function(String inputJson);
+
+/// Default [AudioTrainRunner]: load the Rust engine *inside* a
+/// background isolate (statics are per-isolate, so the native
+/// library is opened there) and train there. No native library /
+/// older build without `mmte_train_audio_json` = a failure
+/// result the UI explains — there is no fake Dart audio fallback.
+Future<RustAudioTrainResult> trainAudioInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canTrainAudio) {
+      return const RustAudioTrainResult.failure(
+        'audio training is unavailable in this Rust engine build',
+      );
+    }
+    return engine.trainAudio(inputJson);
+  });
+}
+
+/// Result of one audio prediction (`mmte_predict_audio_json`):
+/// on success [label] is the winning class and [probabilities]
+/// holds every class's probability in [classes] order (summing
+/// to ~1). On failure [error] says why.
+class RustAudioPredictResult {
+  const RustAudioPredictResult({
+    required this.label,
+    required this.classes,
+    required this.probabilities,
+  }) : error = null;
+
+  const RustAudioPredictResult.failure(String message)
+    : label = '',
+      classes = const [],
+      probabilities = const [],
+      error = message;
+
+  final String label;
+  final List<String> classes;
+  final List<double> probabilities;
+  final String? error;
+
+  bool get ok => error == null;
+
+  /// Index of [label] in [classes], or -1 when absent.
+  int get labelIndex => classes.indexOf(label);
+}
+
+/// Encode one `mmte_predict_audio_json` request:
+/// `{"gguf_b64":"...","wav_b64":"..."}` — the model and the
+/// .wav clip both cross as base64 inside the single JSON
+/// argument. Pure function so the shape is unit-testable.
+String encodeAudioPredictRequest({
+  required Uint8List ggufBytes,
+  required Uint8List wavBytes,
+}) {
+  return jsonEncode({
+    'gguf_b64': base64Encode(ggufBytes),
+    'wav_b64': base64Encode(wavBytes),
+  });
+}
+
+/// Parse the JSON reply from `mmte_predict_audio_json`
+/// (`{"ok":true,"label":"cat","classes":[...],
+/// "probabilities":[...]}` or `{"ok":false,"error":"..."}`).
+/// Malformed replies become an error result, never a crash.
+/// Pure, unit-testable.
+RustAudioPredictResult parseRustAudioPredictReply(String jsonText) {
+  const malformed = RustAudioPredictResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustAudioPredictResult.failure(
+      error is String ? error : 'audio prediction failed in Rust engine',
+    );
+  }
+  final classesRaw = decoded['classes'];
+  final probsRaw = decoded['probabilities'];
+  // Contract field is `label`; `predicted` (image spelling) is
+  // also accepted.
+  final label = decoded['label'] ?? decoded['predicted'];
+  if (classesRaw is! List ||
+      classesRaw.isEmpty ||
+      classesRaw.any((c) => c is! String) ||
+      probsRaw is! List ||
+      probsRaw.length != classesRaw.length ||
+      probsRaw.any((p) => p is! num || !p.isFinite) ||
+      label is! String) {
+    return malformed;
+  }
+  return RustAudioPredictResult(
+    label: label,
+    classes: [for (final c in classesRaw) c as String],
+    probabilities: [for (final p in probsRaw) (p as num).toDouble()],
+  );
+}
+
+/// Audio prediction engine for the Bot page. [RustEngine] is
+/// the real implementation (native library); widget tests
+/// inject a fake so audio mode is testable without the library.
+abstract interface class AudioEngine {
+  /// Chip label naming the engine that will predict.
+  String get label;
+
+  /// True when this engine build can actually predict audio
+  /// (the native library carries `mmte_predict_audio_json`).
+  bool get canPredictAudio;
+
+  /// Validate/describe GGUF [modelBytes], or null when the file
+  /// is not a loadable Mm AI Train Engine model (or info is
+  /// unavailable in this build). See [modelInfoError] for detail.
+  RustModelInfo? modelInfo(Uint8List modelBytes);
+
+  /// Why [modelInfo] rejected [modelBytes], for display, or null
+  /// when there is no detail (valid model / info unavailable).
+  String? modelInfoError(Uint8List modelBytes);
+
+  /// Predict the class of [wavBytes] (raw .wav file bytes) with
+  /// the audio GGUF in [modelBytes]. The model bytes are passed
+  /// on every call (the FFI surface is stateless), so the caller
+  /// keeps owning the file's bytes.
+  RustAudioPredictResult predictAudio(Uint8List modelBytes, Uint8List wavBytes);
+}
+
+/// Result of one on-device forecast training run
+/// (`mmte_train_forecast_json`): on success [forecast] is the
+/// next values after the series, [valMae] the held-out mean
+/// absolute error and [naiveValMae] the naive (repeat-last)
+/// baseline on the same split, and [ggufBytes] is the trained
+/// forecast GGUF, ready for Save GGUF. On failure [error] says
+/// why.
+class RustForecastTrainResult {
+  const RustForecastTrainResult({
+    required this.valMae,
+    required this.naiveValMae,
+    required this.forecast,
+    required this.ggufBytes,
+  }) : error = null;
+
+  const RustForecastTrainResult.failure(String message)
+    : valMae = 0,
+      naiveValMae = 0,
+      forecast = const [],
+      ggufBytes = null,
+      error = message;
+
+  /// Held-out validation MAE of the trained model.
+  final double valMae;
+
+  /// Held-out validation MAE of the naive baseline.
+  final double naiveValMae;
+
+  /// Forecast values after the end of the series.
+  final List<double> forecast;
+
+  /// Trained forecast GGUF bytes, or null on failure.
+  final Uint8List? ggufBytes;
+
+  final String? error;
+
+  bool get ok => error == null && ggufBytes != null;
+}
+
+/// Encode one `mmte_train_forecast_json` request:
+/// `{"series":[1.0,...],"window":24,"horizon":6,"epochs":100}`.
+/// Pure function so the request shape is unit-testable.
+String encodeForecastTrainRequest({
+  required List<double> series,
+  int window = 24,
+  int horizon = 6,
+  int epochs = 100,
+}) {
+  return jsonEncode({
+    'series': series,
+    'window': window,
+    'horizon': horizon,
+    'epochs': epochs,
+  });
+}
+
+/// Parse the JSON reply from `mmte_train_forecast_json`
+/// (`{"ok":true,"val_mae":...,"naive_val_mae":...,
+/// "forecast":[...],"gguf_b64":"..."}` or
+/// `{"ok":false,"error":"..."}`). Malformed replies,
+/// non-finite numbers and a payload that is not really GGUF
+/// become an error result, never a crash. Pure, unit-testable.
+RustForecastTrainResult parseRustForecastTrainReply(String jsonText) {
+  const malformed = RustForecastTrainResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustForecastTrainResult.failure(
+      error is String ? error : 'forecast training failed in Rust engine',
+    );
+  }
+  final valMae = decoded['val_mae'];
+  final naiveValMae = decoded['naive_val_mae'];
+  final forecastRaw = decoded['forecast'];
+  final ggufB64 = _ggufB64Of(decoded);
+  if (valMae is! num ||
+      !valMae.isFinite ||
+      naiveValMae is! num ||
+      !naiveValMae.isFinite ||
+      forecastRaw is! List ||
+      forecastRaw.isEmpty ||
+      forecastRaw.any((v) => v is! num || !v.isFinite) ||
+      ggufB64 == null) {
+    return malformed;
+  }
+  final Uint8List ggufBytes;
+  try {
+    ggufBytes = base64Decode(ggufB64);
+  } on FormatException {
+    return malformed;
+  }
+  if (!isGgufBytes(ggufBytes)) {
+    return const RustForecastTrainResult.failure(
+      'Rust engine returned a model that is not GGUF',
+    );
+  }
+  return RustForecastTrainResult(
+    valMae: valMae.toDouble(),
+    naiveValMae: naiveValMae.toDouble(),
+    forecast: [for (final v in forecastRaw) (v as num).toDouble()],
+    ggufBytes: ggufBytes,
+  );
+}
+
+/// Runs one forecast training request and returns its result.
+/// Injectable so widget tests can fake training without a native
+/// library; the default ([trainForecastInIsolate]) runs the real
+/// Rust training in a background isolate so the UI never freezes.
+typedef ForecastTrainRunner =
+    Future<RustForecastTrainResult> Function(String inputJson);
+
+/// Default [ForecastTrainRunner]: load the Rust engine *inside*
+/// a background isolate and train there. No native library /
+/// older build without `mmte_train_forecast_json` = a failure
+/// result the UI explains — there is no fake Dart fallback.
+Future<RustForecastTrainResult> trainForecastInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canTrainForecast) {
+      return const RustForecastTrainResult.failure(
+        'forecast training is unavailable in this Rust engine build',
+      );
+    }
+    return engine.trainForecast(inputJson);
+  });
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -878,7 +1302,8 @@ abstract interface class ChatEngine {
   RustChatResult chat(Uint8List modelBytes, String question);
 }
 
-class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
+class RustEngine
+    implements ChatEngine, TextTrainEngine, ImageEngine, AudioEngine {
   RustEngine._(
     this._predict,
     this._free,
@@ -890,6 +1315,9 @@ class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
     this._trainText,
     this._trainImage,
     this._predictImage,
+    this._trainAudio,
+    this._predictAudio,
+    this._trainForecast,
   ]);
 
   final _PredictNative _predict;
@@ -922,6 +1350,21 @@ class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
   /// predates `mmte_predict_image_json` (the Bot page then
   /// explains image prediction needs a newer build).
   final _PredictImageDart? _predictImage;
+
+  /// Audio training entry point; null when the loaded library
+  /// predates `mmte_train_audio_json` (the Train page then
+  /// explains audio training needs a newer build).
+  final _TrainAudioNative? _trainAudio;
+
+  /// Audio prediction entry point; null when the loaded library
+  /// predates `mmte_predict_audio_json` (the Bot page then
+  /// explains audio prediction needs a newer build).
+  final _PredictAudioNative? _predictAudio;
+
+  /// Forecast training entry point; null when the loaded library
+  /// predates `mmte_train_forecast_json` (the Train page then
+  /// explains forecast training needs a newer build).
+  final _TrainForecastNative? _trainForecast;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -1056,6 +1499,36 @@ class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
           } catch (_) {
             predictImageFn = null;
           }
+          // Optional: an older library without audio train/predict
+          // or forecast training still loads for the rest; those
+          // features report unavailable.
+          _TrainAudioNative? trainAudioFn;
+          try {
+            trainAudioFn = lib
+                .lookupFunction<_TrainAudioNative, _TrainAudioNative>(
+                  'mmte_train_audio_json',
+                );
+          } catch (_) {
+            trainAudioFn = null;
+          }
+          _PredictAudioNative? predictAudioFn;
+          try {
+            predictAudioFn = lib
+                .lookupFunction<_PredictAudioNative, _PredictAudioNative>(
+                  'mmte_predict_audio_json',
+                );
+          } catch (_) {
+            predictAudioFn = null;
+          }
+          _TrainForecastNative? trainForecastFn;
+          try {
+            trainForecastFn = lib
+                .lookupFunction<_TrainForecastNative, _TrainForecastNative>(
+                  'mmte_train_forecast_json',
+                );
+          } catch (_) {
+            trainForecastFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -1067,6 +1540,9 @@ class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
             trainTextFn,
             trainImageFn,
             predictImageFn,
+            trainAudioFn,
+            predictAudioFn,
+            trainForecastFn,
           );
           return _cached;
         } catch (_) {
@@ -1354,5 +1830,114 @@ class RustEngine implements ChatEngine, TextTrainEngine, ImageEngine {
     } finally {
       if (imagePtr != null) calloc.free(imagePtr);
     }
+  }
+
+  /// Call a single-JSON-argument native entry point and return
+  /// its reply text, freeing the native reply string. Null on
+  /// any failure.
+  String? _callJson(
+    Pointer<Utf8> Function(Pointer<Utf8> inputJson) call,
+    String inputJson,
+  ) {
+    Pointer<Utf8>? inputPtr;
+    Pointer<Utf8>? resultPtr;
+    try {
+      inputPtr = inputJson.toNativeUtf8();
+      resultPtr = call(inputPtr);
+      if (resultPtr == nullptr) return null;
+      return resultPtr.toDartString();
+    } catch (_) {
+      return null;
+    } finally {
+      if (resultPtr != null && resultPtr != nullptr) _free(resultPtr);
+      if (inputPtr != null) calloc.free(inputPtr);
+    }
+  }
+
+  /// True when this library build can train audio models.
+  bool get canTrainAudio => _trainAudio != null;
+
+  /// Train an audio classifier on labelled .wav clips via Rust
+  /// (`mmte_train_audio_json`). Synchronous native call that can
+  /// take seconds to minutes — call it from a background isolate
+  /// ([trainAudioInIsolate]), never on the UI isolate. Any
+  /// failure is an error result with a message the UI can show.
+  RustAudioTrainResult trainAudio(String inputJson) {
+    final trainFn = _trainAudio;
+    if (trainFn == null) {
+      return const RustAudioTrainResult.failure(
+        'audio training is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(trainFn, inputJson);
+    if (reply == null) {
+      return const RustAudioTrainResult.failure(
+        'Rust engine audio training call failed',
+      );
+    }
+    return parseRustAudioTrainReply(reply);
+  }
+
+  /// True when this library build can predict audio.
+  @override
+  bool get canPredictAudio => _predictAudio != null && _modelInfo != null;
+
+  /// Predict the class of [wavBytes] with the audio GGUF in
+  /// [modelBytes] via Rust (`mmte_predict_audio_json`): model
+  /// and clip cross base64-encoded in the single JSON argument.
+  /// Synchronous native call, so the UI shows a busy state
+  /// before calling. Any failure is an error result with a
+  /// message the UI can show.
+  @override
+  RustAudioPredictResult predictAudio(
+    Uint8List modelBytes,
+    Uint8List wavBytes,
+  ) {
+    final predictFn = _predictAudio;
+    if (predictFn == null) {
+      return const RustAudioPredictResult.failure(
+        'audio prediction is unavailable in this Rust engine build',
+      );
+    }
+    if (modelBytes.isEmpty) {
+      return const RustAudioPredictResult.failure('audio model file is empty');
+    }
+    if (wavBytes.isEmpty) {
+      return const RustAudioPredictResult.failure('audio file is empty');
+    }
+    final reply = _callJson(
+      predictFn,
+      encodeAudioPredictRequest(ggufBytes: modelBytes, wavBytes: wavBytes),
+    );
+    if (reply == null) {
+      return const RustAudioPredictResult.failure(
+        'Rust engine audio prediction call failed',
+      );
+    }
+    return parseRustAudioPredictReply(reply);
+  }
+
+  /// True when this library build can train forecast models.
+  bool get canTrainForecast => _trainForecast != null;
+
+  /// Train a forecast model on a numeric series via Rust
+  /// (`mmte_train_forecast_json`). Synchronous native call —
+  /// call it from a background isolate
+  /// ([trainForecastInIsolate]), never on the UI isolate. Any
+  /// failure is an error result with a message the UI can show.
+  RustForecastTrainResult trainForecast(String inputJson) {
+    final trainFn = _trainForecast;
+    if (trainFn == null) {
+      return const RustForecastTrainResult.failure(
+        'forecast training is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(trainFn, inputJson);
+    if (reply == null) {
+      return const RustForecastTrainResult.failure(
+        'Rust engine forecast training call failed',
+      );
+    }
+    return parseRustForecastTrainReply(reply);
   }
 }

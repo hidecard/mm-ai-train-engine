@@ -45,6 +45,10 @@ jobs:
           "$BIN" train --data examples/sample.csv --label label --epochs 5 --resume smoke-sched.bin --out smoke-sched2.bin
           "$BIN" export --model smoke-sched2.bin --out smoke-model.onnx --softmax true
           "$BIN" train-text --data examples/qa.jsonl --epochs 5 --schedule cosine --out smoke-qa.gguf
+          "$BIN" train-text --arch llama --data examples/qa.jsonl --epochs 5 --out smoke-qa-llama.gguf
+          "$BIN" inspect --model smoke-qa-llama.gguf --llama-compat true
+          "$BIN" export --model smoke-qa-llama.gguf --out smoke-qa-llama-q8.gguf --quantize q8_0
+          "$BIN" inspect --model smoke-qa-llama-q8.gguf
           "$BIN" --version
           "$BIN" completions bash > /dev/null
           "$BIN" completions zsh > /dev/null
@@ -176,3 +180,60 @@ jobs:
         run: |
           ls -la ${{ matrix.bundle }}
           echo "Rust engine bundled for ${{ matrix.platform }}"
+
+  # Verification job (v1.3): proves our llama-arch GGUF actually loads and
+  # generates in real llama.cpp, not just in our own reader. This has never
+  # run yet (no llama.cpp on the dev VM), so continue-on-error keeps an
+  # unproven job from blocking releases; remove it once this job is green
+  # once, so a future GGUF regression fails CI loudly.
+  llama-cpp-verify:
+    name: llama.cpp loads our llama GGUF (verification)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build our CLI
+        run: cargo build --release
+      - name: Train tiny llama model
+        run: |
+          ./target/release/mm-ai-train train-text --arch llama \
+            --data examples/qa.jsonl --epochs 60 --out qa-llama.gguf
+          ls -la qa-llama.gguf
+      - name: Clone and build llama.cpp (CPU only)
+        # master, not a pinned tag: no tag verified against our GGUF yet.
+        # Pin to the first tag this job passes with, then keep it pinned.
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
+          git -C llama.cpp rev-parse HEAD | tee llama-cpp-commit.txt
+          cmake -S llama.cpp -B llama.cpp/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_VULKAN=OFF \
+            -DLLAMA_CURL=OFF
+          cmake --build llama.cpp/build -j"$(nproc)" --target llama-cli
+          ls -la llama.cpp/build/bin/llama-cli
+      - name: Run our GGUF in llama-cli
+        run: |
+          set -o pipefail
+          timeout 300 ./llama.cpp/build/bin/llama-cli \
+            -m qa-llama.gguf \
+            -p "Q: What is the capital of Myanmar? A:" \
+            -n 16 --temp 0 < /dev/null 2>&1 | tee llama-cli.log
+          # Hard asserts: exit 0 (pipefail + set -e) and non-empty output.
+          test -s llama-cli.log
+          grep -q . llama-cli.log
+          # Soft check: a tiny 60-epoch model may not answer correctly;
+          # log it either way instead of failing the load verification.
+          if grep -qi "Naypyidaw" llama-cli.log; then
+            echo "ANSWER OK: Naypyidaw found in generation"
+          else
+            echo "NOTE: Naypyidaw not in generation (load+generate still verified)"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: llama-cpp-verify-log
+          path: |
+            llama-cli.log
+            llama-cpp-commit.txt
+          if-no-files-found: ignore

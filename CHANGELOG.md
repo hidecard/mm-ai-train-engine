@@ -4,6 +4,33 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.3.0
+
+Audio classification + time-series forecasting. Engine 1.3.0,
+app 1.10.0.
+
+- Audio: own WAV decoder (PCM 8/16/24/32 + float, mono/stereo
+  downmix), own FFT + 40-bin log-mel mean/std features (80 dims),
+  MLP classifier. CLI `train-audio` (folder-per-class WAV,
+  stratified held-out accuracy), `predict-audio`, `demo-audio`
+  (synthetic tones). GGUF architecture `mmte-audio` with
+  Q8_0/Q4_0 export. Whole-clip features — classification only,
+  no transcription/streaming; WAV only.
+- Forecast: univariate window-MLP (honestly not GRU/Transformer),
+  `train-forecast` from CSV (single column or `--column`),
+  `predict-forecast` (`--input` values or `--data` CSV tail).
+  Validation MAE/RMSE reported against a naive last-value
+  baseline. GGUF architecture `mmte-forecast`.
+- App: Train page gains Audio and Forecast modes (FFI
+  `mmte_train_audio_json` / `mmte_predict_audio_json` /
+  `mmte_train_forecast_json`, isolate training, Save GGUF,
+  library kinds audio/forecast); Bot page predicts WAV clips
+  with an audio GGUF. Two pages kept.
+- llama.cpp verification: still **not verified** locally (no
+  llama-cli in the dev environment); CI gains a
+  `llama-cpp-verify` job (continue-on-error until first green)
+  that builds llama.cpp and runs our llama GGUF.
+
 ## v1.2.0
 
 Llama-architecture training mode (experimental). Engine 1.2.0,

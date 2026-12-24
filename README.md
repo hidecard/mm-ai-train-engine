@@ -16,10 +16,14 @@ Train small models on your own data, on your own machine:
   architecture (RMSNorm, RoPE, SwiGLU; experimental — not yet
   verified against a real llama.cpp binary)
 - **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class
+- **Audio classifier** from WAV folders — own WAV decoder + FFT/log-mel
+  features + MLP (`train-audio` / `predict-audio` / `demo-audio`)
+- **Time-series forecast** from a CSV series — window MLP with honest
+  naive-baseline metrics (`train-forecast` / `predict-forecast`)
 - **Flutter app** (Android / Windows / macOS / Linux) with a Train page and
   a Bot page; models move freely between app and CLI
 
-Engine **v1.2.0** · App **1.9.0** · MIT license
+Engine **v1.3.0** · App **1.10.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -38,6 +42,10 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
 - **Image** — `train-image` folder-per-class image (`.png`/`.jpg`/`.pgm`/`.ppm`)
   small CNN train, `predict-image` predict လို့ရပါတယ်။
+- **Audio** — `train-audio` WAV folder-per-class log-mel classifier,
+  `predict-audio` / `demo-audio` ပါပါတယ်။
+- **Forecast** — `train-forecast` CSV time-series window-MLP,
+  naive baseline နဲ့ နှိုင်းယှဉ်ပြပေးပါတယ်။
 - **Flutter app** — Train page နဲ့ Bot page ပါပါတယ်။ Device ပေါ်မှာပဲ တကယ်
   train လို့ရပြီး train ပြီးသား model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။
 - **Cross-platform** — Windows / macOS / Linux မှာ CLI၊ Android / Windows /
@@ -81,6 +89,13 @@ mm-ai-train train-text --data examples/qa.jsonl --epochs 60 --out qa-model.bin
 mm-ai-train chat --model qa-model.bin
 mm-ai-train generate --model qa-model.bin --prompt "The engine" --temperature 0
 
+# Audio + forecast
+mm-ai-train demo-audio
+mm-ai-train train-audio --data sounds --out sounds.gguf
+mm-ai-train predict-audio --model sounds.gguf --input test.wav
+mm-ai-train train-forecast --data sales.csv --column sales --out sales.gguf
+mm-ai-train predict-forecast --model sales.gguf --data sales.csv --column sales
+
 # Images: synthetic-shapes demo, or your own folder-per-class data
 mm-ai-train demo-image
 mm-ai-train train-image --data data --epochs 30 --out shapes.bin
@@ -108,6 +123,8 @@ flag (English + Myanmar).
 - Tiny GPT: causal multi-head attention, pre-LN, GELU, byte-level BPE,
   Q&A loss masking (`--mask-prompt`), KV-cache generation, temperature/top-k
 - Small CNN: conv3x3 → relu → maxpool ×2 + linear head, held-out accuracy
+- Audio: own WAV decoder (PCM/float), FFT + 40-bin log-mel mean/std
+  features, MLP classifier; forecast: window MLP, MAE/RMSE vs naive
 - Own parsers/decoders, all std-only: CSV, JSONL, SQLite, PDF text
   extraction, PNG (filters/Adam7), JPEG (baseline + progressive), EXIF
   orientation, DEFLATE
@@ -133,13 +150,15 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 8. [Rust API + FFI](docs/en/08-rust-api-ffi.md) · [Rust API နှင့် FFI](docs/my/08-rust-api-ffi.md)
 9. [GGUF + llama.cpp](docs/en/09-llama-gguf.md) · [GGUF + llama.cpp](docs/my/09-llama-gguf.md)
 10. [Android release signing](docs/en/10-signing.md) · [Android release signing](docs/my/10-signing.md)
+11. [Audio: log-mel classifier](docs/en/11-audio.md) · [Audio model](docs/my/11-audio.md)
+12. [Forecast: time series](docs/en/12-forecast.md) · [Forecast model](docs/my/12-forecast.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 
 ## Honest limits
 
 - **GGUF is a container, our architecture is custom** (`mmte-mlp` /
-  `mmte-gpt` / `mmte-cnn`): llama.cpp and other GGUF runners will **not**
+  `mmte-gpt` / `mmte-cnn` / `mmte-audio` / `mmte-forecast`): llama.cpp and other GGUF runners will **not**
   run these files — this engine reads and writes them. We do not claim
   llama.cpp compatibility; why conversion is not possible for current
   GPT models is documented in `docs/en/09-llama-gguf.md`.

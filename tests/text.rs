@@ -138,6 +138,9 @@ fn tiny_gpt_learns_qa_and_model_file_round_trips() {
             AnyModelFile::Mlp(_) => panic!("text model sniffed as MLP"),
             AnyModelFile::Image(_) => panic!("text model sniffed as image"),
             AnyModelFile::Llama(_) => panic!("text model sniffed as llama"),
+            AnyModelFile::Audio(_) | AnyModelFile::Forecast(_) => {
+                panic!("text model sniffed as audio/forecast")
+            }
         }
         let _ = std::fs::remove_file(&path);
     }

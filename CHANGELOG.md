@@ -4,6 +4,41 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.4.0
+
+llama.cpp verified + WASM demo + text resume. Engine 1.4.0,
+app 1.11.0.
+
+- llama.cpp: `llama-cpp-verify` CI job (builds llama.cpp master CPU,
+  runs our `--arch llama` GGUF in real `llama-cli`) first passed on
+  the v1.3 tree (run #102) and is now a required gate
+  (no `continue-on-error`). Experimental wording removed; tokenizer
+  chunking caveat and foreign-GGUF refusal remain documented.
+- WASM browser demo (`web/`, `src/wasm.rs`): own JS glue, no
+  wasm-bindgen/deps; train tiny MLP from pasted CSV and tiny GPT
+  from pasted text in the tab. Caps/work budgets enforced, training
+  blocks the tab, Node-verified against the compiled module
+  (882,660 B wasm), real-browser run still owed. CI `wasm` job
+  builds + checks size/exports.
+- Text training resume: `train-text --checkpoint-out` / `--resume`
+  for GPT and llama (own `MMTC` checkpoint: params, tokenizer,
+  AdamW, RNG, epoch, schedule, shuffle order). Bit-exact tests for
+  both archs. Epoch-boundary only; same data required.
+- Tied embeddings: `train-text --tied-embeddings` both archs
+  (`d_model × vocab` fewer params; llama GGUF omits
+  `output.weight`). Default off.
+- App Bot forecast predict: pick/library/Train→Bot forecast GGUF,
+  paste recent values, horizon list out (FFI
+  `mmte_predict_forecast_json`). No fake Dart math. Phone FFI check
+  still owed.
+- iOS scaffold: `app/ios/` (bundle id
+  `com.hidecard.mm_ai_train_engine_app`) + CI `ios` job
+  (`flutter build ios --no-codesign`, continue-on-error first).
+  Device/simulator/signing/FFI bundling unverified — not an iOS
+  release.
+- ONNX validation CI job (continue-on-error first): onnx checker +
+  onnxruntime shape/finite/softmax-sum check of our MLP export.
+
 ## v1.3.0
 
 Audio classification + time-series forecasting. Engine 1.3.0,

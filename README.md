@@ -13,17 +13,22 @@ Train small models on your own data, on your own machine:
 - **Tiny GPT or tiny llama** (Transformer) from text or Q&A pairs,
   byte-level BPE tokenizer — any UTF-8, including Myanmar. The
   `--arch llama` mode trains natively in the llama.cpp `llama` GGUF
-  architecture (RMSNorm, RoPE, SwiGLU; experimental — not yet
-  verified against a real llama.cpp binary)
+  architecture (RMSNorm, RoPE, SwiGLU) — verified in CI: a real
+  llama.cpp (master, CPU) build loads and runs our llama GGUF
+  (`llama-cpp-verify` job). Tiny models; see the tokenizer caveat
+  in `docs/en/09-llama-gguf.md`
 - **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class
 - **Audio classifier** from WAV folders — own WAV decoder + FFT/log-mel
   features + MLP (`train-audio` / `predict-audio` / `demo-audio`)
 - **Time-series forecast** from a CSV series — window MLP with honest
   naive-baseline metrics (`train-forecast` / `predict-forecast`)
-- **Flutter app** (Android / Windows / macOS / Linux) with a Train page and
-  a Bot page; models move freely between app and CLI
+- **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold added,
+  device-unverified) with a Train page and a Bot page; models move freely
+  between app and CLI
+- **Browser WASM demo** (`web/`) — train a tiny MLP / GPT in the browser,
+  own JS glue, nothing uploaded
 
-Engine **v1.3.0** · App **1.10.0** · MIT license
+Engine **v1.4.0** · App **1.11.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -152,6 +157,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 10. [Android release signing](docs/en/10-signing.md) · [Android release signing](docs/my/10-signing.md)
 11. [Audio: log-mel classifier](docs/en/11-audio.md) · [Audio model](docs/my/11-audio.md)
 12. [Forecast: time series](docs/en/12-forecast.md) · [Forecast model](docs/my/12-forecast.md)
+13. [WASM demo, resume, iOS](docs/en/13-wasm-resume-ios.md) · [WASM demo](docs/my/13-wasm-resume-ios.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 
@@ -159,9 +165,11 @@ Release history: [CHANGELOG.md](CHANGELOG.md)
 
 - **GGUF is a container, our architecture is custom** (`mmte-mlp` /
   `mmte-gpt` / `mmte-cnn` / `mmte-audio` / `mmte-forecast`): llama.cpp and other GGUF runners will **not**
-  run these files — this engine reads and writes them. We do not claim
-  llama.cpp compatibility; why conversion is not possible for current
-  GPT models is documented in `docs/en/09-llama-gguf.md`.
+  run these files — this engine reads and writes them, and we do not
+  claim llama.cpp compatibility for them. Only models trained with
+  `--arch llama` are llama-architecture GGUF; those are verified in CI
+  against a real llama.cpp build. Why mmte-gpt conversion is not
+  possible: `docs/en/09-llama-gguf.md`.
 - **The GPT is tiny** (default ~170k parameters, CPU): it memorizes /
   pattern-matches your data for learning and small personal datasets.
   It is not an LLM.

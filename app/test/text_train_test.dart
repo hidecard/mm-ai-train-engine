@@ -457,7 +457,7 @@ void main() {
     await tester.tap(find.text('Llama GGUF'));
     await tester.pumpAndSettle();
     expect(
-      find.textContaining('not yet verified in llama.cpp'),
+      find.textContaining('verified in CI in real llama.cpp'),
       findsOneWidget,
     );
     await scrollTrainTo(tester, find.text('Train text model'));

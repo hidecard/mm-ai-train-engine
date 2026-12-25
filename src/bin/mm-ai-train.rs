@@ -16,9 +16,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mm_ai_train_engine::checkpoint::{
-    load_any_model, load_model_any_with_resume, save_image_model_any, save_model_any,
+    load_any_model, load_model_any_with_resume, load_text_train_checkpoint,
+    save_gpt_train_checkpoint, save_image_model_any, save_llama_train_checkpoint, save_model_any,
     save_model_any_with_resume, save_text_model_any, AnyModelFile, ImageModelFile, LlamaModelFile,
-    ModelFile, ResumeState, TextModelFile,
+    ModelFile, ResumeState, TextModelFile, TextTrainCheckpoint,
 };
 use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
@@ -26,8 +27,8 @@ use mm_ai_train_engine::diag::{bench, doctor};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gguf::Quantization;
-use mm_ai_train_engine::gpt::GptTrainOptions;
 use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
+use mm_ai_train_engine::gpt::{GptTrainOptions, TextTrainState};
 use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::llama::{Llama, LlamaConfig};
 use mm_ai_train_engine::nn::{Activation, Mlp};
@@ -273,8 +274,8 @@ GGUF note: .gguf is the real GGUF v3 container. mmte-mlp/mmte-gpt/
 mmte-cnn architectures are custom, so llama.cpp/other GGUF runners
 will not run those files — this engine reads/writes them. A model
 trained with `train-text --arch llama` is instead saved in the
-llama.cpp `llama` architecture (experimental: not yet verified
-against a real llama.cpp binary by this project), and export
+llama.cpp `llama` architecture (verified in CI against a real
+llama.cpp build; tiny models, tokenizer caveat in docs), and export
 --quantize q8_0/q4_0 makes a smaller llama file. Llama models are
 GGUF-native: exporting one to .bin/.json/.onnx is an error. Why an
 mmte-gpt model cannot be converted: docs/en/09-llama-gguf.md
@@ -321,8 +322,8 @@ OPTIONS:
     --arch <name>     Text architecture: mmte (tiny GPT) | llama
                       (tiny llama-architecture model: RMSNorm, RoPE,
                       SwiGLU, no biases, saved as a llama.cpp-format
-                      GGUF; experimental, not yet verified in
-                      llama.cpp) [default: mmte]
+                      GGUF; verified in CI in real llama.cpp)
+                      [default: mmte]
     --ffn-dim <n>     Llama only: SwiGLU hidden width
                       [default: 8*d-model/3 rounded up to a multiple of 8]
     --kv-heads <n>    Llama only: key/value heads for grouped-query
@@ -347,6 +348,18 @@ OPTIONS:
     --step-size <steps> Step-decay interval [default: total steps / 3]
     --gamma <f>       Step-decay factor [default: 0.5]
     --clip <f>        Gradient clipping max norm, 0 = off [default: 1.0]
+    --tied-embeddings [true|false]
+                      Share token embedding and output head (fewer
+                      parameters; llama GGUF omits output.weight)
+                      [default: false]
+    --checkpoint-out <path>
+                      Save resumable training checkpoint (optimizer +
+                      RNG + epoch state; separate .ckpt file, GGUF
+                      cannot carry resume state)
+    --resume <path>   Continue from a --checkpoint-out checkpoint;
+                      --epochs counts additional epochs, arch/config
+                      come from the checkpoint (exact resume needs
+                      the same data)
     --config <path>   Config file with default option values (key=value;
                       see `mm-ai-train train --help`, or MM_AI_TRAIN_CONFIG)
 
@@ -2267,8 +2280,8 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             if llama_compat {
                 println!(
                     "llama-compat: already llama architecture — no conversion \
-                     needed; running in llama.cpp is not yet verified by \
-                     this project (experimental; see docs/en/09-llama-gguf.md)"
+                     needed; verified in CI against a real llama.cpp build \
+                     (tiny models; tokenizer caveat in docs/en/09-llama-gguf.md)"
                 );
             }
             return Ok(());
@@ -2886,7 +2899,78 @@ fn load_text_model(path: &str) -> Result<TextRuntime> {
     }
 }
 
+/// Apply explicit `--lr` / schedule / `--clip` flags over a base
+/// [`GptTrainOptions`] (fresh defaults, or a resumed checkpoint's
+/// stored options). `total_steps` is the schedule horizon estimate
+/// for an explicitly requested schedule.
+fn apply_text_option_overrides(
+    options: &std::collections::HashMap<String, String>,
+    train_options: &mut GptTrainOptions,
+    total_steps: u64,
+) -> Result<()> {
+    if let Some(raw) = options.get("lr") {
+        train_options.base_lr = raw
+            .parse::<f32>()
+            .map_err(|_| to_engine_error(format!("--lr value {raw:?} is not valid")))?;
+    }
+    if let Some(schedule) = schedule_from_options(options, total_steps)? {
+        train_options.schedule = schedule;
+        println!(
+            "schedule: {} (base lr {})",
+            train_options.schedule.name(),
+            train_options.base_lr
+        );
+    }
+    if let Some(raw) = options.get("clip") {
+        train_options.grad_clip = raw
+            .parse::<f32>()
+            .map_err(|_| to_engine_error(format!("--clip value {raw:?} is not valid")))?;
+        if train_options.grad_clip < 0.0 {
+            return Err(to_engine_error("--clip must be >= 0 (0 disables)".into()));
+        }
+    }
+    Ok(())
+}
+
+/// On `--resume`, an explicitly given architecture flag must agree
+/// with the checkpoint's config (the checkpoint is authoritative;
+/// silently training a different shape would corrupt the resume).
+fn check_resume_flag<T: PartialEq + std::fmt::Display>(
+    options: &std::collections::HashMap<String, String>,
+    flag: &str,
+    checkpoint_value: T,
+    flag_value: T,
+) -> Result<()> {
+    if options.contains_key(flag) && flag_value != checkpoint_value {
+        return Err(to_engine_error(format!(
+            "--{flag} {flag_value} does not match the resume checkpoint \
+             ({checkpoint_value}); config mismatch — drop the flag or \
+             start a fresh run"
+        )));
+    }
+    Ok(())
+}
+
 fn cmd_train_text(args: &[String]) -> Result<()> {
+    // `--tied-embeddings` may be given bare (meaning true) as well
+    // as `--tied-embeddings true|false`, like other boolean flags.
+    let args: Vec<String> = {
+        let mut out: Vec<String> = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let bare = arg == "--tied-embeddings"
+                && args
+                    .get(i + 1)
+                    .map(|next| next.starts_with("--"))
+                    .unwrap_or(true);
+            out.push(if bare {
+                "--tied-embeddings=true".to_string()
+            } else {
+                arg.clone()
+            });
+        }
+        out
+    };
+    let args = &args[..];
     let options = parse_options_with_config(
         args,
         "train-text",
@@ -2913,6 +2997,9 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             "kv-heads",
             "rope-theta",
             "rms-eps",
+            "tied-embeddings",
+            "resume",
+            "checkpoint-out",
         ],
     )
     .map_err(to_engine_error)?;
@@ -2943,17 +3030,76 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     if epochs == 0 {
         return Err(to_engine_error("--epochs must be at least 1".into()));
     }
+    let tied_flag: Option<bool> = match options.get("tied-embeddings").map(|v| v.as_str()) {
+        None => None,
+        Some("true") | Some("yes") | Some("1") => Some(true),
+        Some("false") | Some("no") | Some("0") => Some(false),
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "--tied-embeddings takes true or false, got {other:?}"
+            )))
+        }
+    };
+    let checkpoint_out = options.get("checkpoint-out").cloned();
+    if let Some(path) = &checkpoint_out {
+        if path == &out_path {
+            return Err(to_engine_error(
+                "--checkpoint-out must differ from --out (the checkpoint is \
+                 a separate file from the finished model)"
+                    .into(),
+            ));
+        }
+        if path.to_lowercase().ends_with(".gguf") {
+            return Err(to_engine_error(
+                "GGUF cannot carry resume state; use --checkpoint-out \
+                 <name>.ckpt (a separate checkpoint file)"
+                    .into(),
+            ));
+        }
+    }
+    // Resume checkpoint (separate MMTC file; model files/GGUF carry
+    // no resume state), loaded before arch validation so the arch
+    // can be inferred from it.
+    let resume_ckpt: Option<TextTrainCheckpoint> = match options.get("resume") {
+        Some(path) => Some(load_text_train_checkpoint(path)?),
+        None => None,
+    };
+    if resume_ckpt.is_some() && options.contains_key("seed") {
+        println!("warning: --seed is ignored on --resume (RNG state comes from the checkpoint)");
+    }
     // Architecture, validated before any data loading so a bad
     // combination fails fast instead of after training.
     let arch = match options.get("arch").map(|v| v.as_str()) {
-        None | Some("mmte") => "mmte",
+        Some("mmte") => "mmte",
         Some("llama") => "llama",
         Some(other) => {
             return Err(to_engine_error(format!(
                 "--arch must be mmte or llama, got {other:?}"
             )))
         }
+        None => resume_ckpt.as_ref().map(|c| c.arch()).unwrap_or("mmte"),
     };
+    if let Some(ckpt) = &resume_ckpt {
+        if ckpt.arch() != arch {
+            return Err(to_engine_error(format!(
+                "--arch {arch} does not match the resume checkpoint \
+                 (arch {}); config mismatch",
+                ckpt.arch()
+            )));
+        }
+        if let Some(tied) = tied_flag {
+            if tied != ckpt.tied_embeddings() {
+                return Err(to_engine_error(format!(
+                    "--tied-embeddings {tied} does not match the resume \
+                     checkpoint (tied_embeddings={}); config mismatch",
+                    ckpt.tied_embeddings()
+                )));
+            }
+        }
+    }
+    let tied_embeddings = tied_flag
+        .or_else(|| resume_ckpt.as_ref().map(|c| c.tied_embeddings()))
+        .unwrap_or(false);
     if arch == "mmte" {
         for flag in ["ffn-dim", "kv-heads", "rope-theta", "rms-eps"] {
             if options.contains_key(flag) {
@@ -3072,56 +3218,105 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
     );
     println!("tokens: {token_count}");
 
+    // Resume needs the identical tokenizer: the data (and --vocab /
+    // --mask-prompt setup) must reproduce the checkpoint's merges,
+    // or token ids would mean something else than the weights expect.
+    if let Some(ckpt) = &resume_ckpt {
+        if ckpt.merges() != tokenizer.merges() {
+            return Err(to_engine_error(format!(
+                "tokenizer mismatch: this data/--vocab produces {} merges, \
+                 the resume checkpoint has {}; exact resume needs the same \
+                 data and vocab setup",
+                tokenizer.merges().len(),
+                ckpt.merges().len()
+            )));
+        }
+        println!(
+            "resumed from {}: arch {}, epoch {}, step {}, schedule {} \
+             (--epochs counts additional epochs)",
+            options.get("resume").map(|v| v.as_str()).unwrap_or(""),
+            ckpt.arch(),
+            ckpt.state().epoch,
+            ckpt.state().options.step,
+            ckpt.state().options.schedule.name()
+        );
+    }
+
     let print_every = (epochs / 10).max(1);
     // Steps estimate: one optimizer step per sequence per epoch (long
     // sequences split into windows, so this is a lower bound).
     let total_steps = (epochs as u64) * (sequences.len() as u64).max(1);
-    let mut gpt_options = GptTrainOptions::new(lr);
-    if let Some(schedule) = schedule_from_options(&options, total_steps)? {
-        gpt_options.schedule = schedule;
-        println!("schedule: {} (base lr {lr})", gpt_options.schedule.name());
-    }
-    if let Some(raw) = options.get("clip") {
-        gpt_options.grad_clip = raw
-            .parse::<f32>()
-            .map_err(|_| to_engine_error(format!("--clip value {raw:?} is not valid")))?;
-        if gpt_options.grad_clip < 0.0 {
-            return Err(to_engine_error("--clip must be >= 0 (0 disables)".into()));
-        }
-    }
+    let start_epoch = resume_ckpt
+        .as_ref()
+        .map(|c| c.state().epoch as usize)
+        .unwrap_or(0);
+    let total_epochs = start_epoch + epochs;
     // Only model construction + train call + save branch on arch;
-    // data/tokenizer/masking/schedule above are shared verbatim.
+    // data/tokenizer/masking above are shared verbatim. On resume the
+    // checkpoint's config/weights/state are authoritative and
+    // explicit arch flags must agree with them (config mismatch is
+    // an error); explicit --lr/schedule/--clip override the stored
+    // options, as in `train --resume`.
     let on_epoch = |epoch: usize, loss: f64| {
-        if epoch == 1 || epoch % print_every == 0 || epoch == epochs {
-            println!("epoch {epoch}/{epochs}  loss {loss:.6}");
+        if epoch == start_epoch + 1 || epoch % print_every == 0 || epoch == total_epochs {
+            println!("epoch {epoch}/{total_epochs}  loss {loss:.6}");
         }
     };
     if arch == "llama" {
-        let config = LlamaConfig {
-            vocab_size: tokenizer.vocab_size(),
-            context,
-            d_model,
-            n_layer: layers,
-            n_head: heads,
-            n_kv_head: kv_heads,
-            ffn_dim,
-            rope_theta,
-            rms_eps,
-            tied_embeddings: false,
+        let (mut model, mut state) = match resume_ckpt {
+            Some(TextTrainCheckpoint::Llama(ckpt)) => {
+                let config = ckpt.config;
+                check_resume_flag(&options, "layers", config.n_layer, layers)?;
+                check_resume_flag(&options, "heads", config.n_head, heads)?;
+                check_resume_flag(&options, "d-model", config.d_model, d_model)?;
+                check_resume_flag(&options, "context", config.context, context)?;
+                check_resume_flag(&options, "kv-heads", config.n_kv_head, kv_heads)?;
+                check_resume_flag(&options, "ffn-dim", config.ffn_dim, ffn_dim)?;
+                check_resume_flag(&options, "rope-theta", config.rope_theta, rope_theta)?;
+                check_resume_flag(&options, "rms-eps", config.rms_eps, rms_eps)?;
+                let model = ckpt.to_llama()?;
+                let mut state = ckpt.state;
+                let horizon = state.options.step + total_steps;
+                apply_text_option_overrides(&options, &mut state.options, horizon)?;
+                (model, state)
+            }
+            Some(TextTrainCheckpoint::Gpt(_)) => unreachable!("arch checked above"),
+            None => {
+                let config = LlamaConfig {
+                    vocab_size: tokenizer.vocab_size(),
+                    context,
+                    d_model,
+                    n_layer: layers,
+                    n_head: heads,
+                    n_kv_head: kv_heads,
+                    ffn_dim,
+                    rope_theta,
+                    rms_eps,
+                    tied_embeddings,
+                };
+                let mut train_options = GptTrainOptions::new(lr);
+                apply_text_option_overrides(&options, &mut train_options, total_steps)?;
+                (
+                    Llama::new(config, &mut Rng::new(seed))?,
+                    TextTrainState::new(train_options, seed),
+                )
+            }
         };
-        let mut model = Llama::new(config, &mut Rng::new(seed))?;
+        let config = model.config();
         println!(
-            "model: llama layers={layers} heads={heads} kv_heads={kv_heads} \
-             d_model={d_model} ffn_dim={ffn_dim} context={context}"
+            "model: llama layers={} heads={} kv_heads={} d_model={} \
+             ffn_dim={} context={} tied_embeddings={}",
+            config.n_layer,
+            config.n_head,
+            config.n_kv_head,
+            config.d_model,
+            config.ffn_dim,
+            config.context,
+            config.tied_embeddings
         );
         println!("parameters: {}", model.param_count());
-        let final_loss = model.train_on_masked_sequences_with_options(
-            &sequences,
-            epochs,
-            &mut gpt_options,
-            seed,
-            on_epoch,
-        )?;
+        let final_loss =
+            model.train_on_masked_sequences_with_state(&sequences, epochs, &mut state, on_epoch)?;
         println!("final train loss: {final_loss:.6}");
         let model_file = LlamaModelFile {
             config,
@@ -3130,27 +3325,60 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             train_tokens: Some(token_count),
             params: model.params().to_vec(),
         };
+        // Tied: params have no output.weight, so the GGUF omits it
+        // and llama.cpp reuses token_embd.weight as the head.
         model_file.save_gguf(&out_path, Quantization::F32)?;
+        if let Some(path) = &checkpoint_out {
+            save_llama_train_checkpoint(path, &model, tokenizer.merges(), &state)?;
+            println!(
+                "saved resume checkpoint to {path} (epoch {}, step {})",
+                state.epoch, state.options.step
+            );
+        }
     } else {
-        let config = GptConfig {
-            vocab_size: tokenizer.vocab_size(),
-            context,
-            d_model,
-            n_layer: layers,
-            n_head: heads,
+        let (mut model, mut state) = match resume_ckpt {
+            Some(TextTrainCheckpoint::Gpt(ckpt)) => {
+                let config = ckpt.config;
+                check_resume_flag(&options, "layers", config.n_layer, layers)?;
+                check_resume_flag(&options, "heads", config.n_head, heads)?;
+                check_resume_flag(&options, "d-model", config.d_model, d_model)?;
+                check_resume_flag(&options, "context", config.context, context)?;
+                let model = ckpt.to_gpt()?;
+                let mut state = ckpt.state;
+                let horizon = state.options.step + total_steps;
+                apply_text_option_overrides(&options, &mut state.options, horizon)?;
+                (model, state)
+            }
+            Some(TextTrainCheckpoint::Llama(_)) => unreachable!("arch checked above"),
+            None => {
+                let config = GptConfig {
+                    vocab_size: tokenizer.vocab_size(),
+                    context,
+                    d_model,
+                    n_layer: layers,
+                    n_head: heads,
+                };
+                let mut train_options = GptTrainOptions::new(lr);
+                apply_text_option_overrides(&options, &mut train_options, total_steps)?;
+                (
+                    Gpt::new_with_tied_embeddings(config, &mut Rng::new(seed), tied_embeddings)?,
+                    TextTrainState::new(train_options, seed),
+                )
+            }
         };
-        let mut model = Gpt::new(config, &mut Rng::new(seed))?;
+        let config = model.config();
         println!(
-            "model: tiny GPT layers={layers} heads={heads} d_model={d_model} context={context}"
+            "model: tiny GPT layers={} heads={} d_model={} context={} \
+             tied_embeddings={}",
+            config.n_layer,
+            config.n_head,
+            config.d_model,
+            config.context,
+            model.tied_embeddings()
         );
         println!("parameters: {}", model.param_count());
-        let final_loss = model.train_on_masked_sequences_with_options(
-            &sequences,
-            epochs,
-            &mut gpt_options,
-            seed,
-            on_epoch,
-        )?;
+        let final_loss =
+            model.train_on_masked_sequences_with_state(&sequences, epochs, &mut state, on_epoch)?;
         println!("final train loss: {final_loss:.6}");
         let model_file = TextModelFile {
             config,
@@ -3160,6 +3388,13 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             params: model.params().to_vec(),
         };
         save_text_model_any(&out_path, &model_file)?;
+        if let Some(path) = &checkpoint_out {
+            save_gpt_train_checkpoint(path, &model, tokenizer.merges(), &state)?;
+            println!(
+                "saved resume checkpoint to {path} (epoch {}, step {})",
+                state.epoch, state.options.step
+            );
+        }
     }
     println!("saved model to {out_path}");
     Ok(())

@@ -181,15 +181,13 @@ jobs:
           ls -la ${{ matrix.bundle }}
           echo "Rust engine bundled for ${{ matrix.platform }}"
 
-  # Verification job (v1.3): proves our llama-arch GGUF actually loads and
-  # generates in real llama.cpp, not just in our own reader. This has never
-  # run yet (no llama.cpp on the dev VM), so continue-on-error keeps an
-  # unproven job from blocking releases; remove it once this job is green
-  # once, so a future GGUF regression fails CI loudly.
+  # Verification job (v1.3, required gate since v1.4): proves our
+  # llama-arch GGUF actually loads and generates in real llama.cpp, not
+  # just in our own reader. First green on the v1.3 tree (CI run #102,
+  # 3m57s); continue-on-error removed so a GGUF regression fails loudly.
   llama-cpp-verify:
     name: llama.cpp loads our llama GGUF (verification)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -237,3 +235,98 @@ jobs:
             llama-cli.log
             llama-cpp-commit.txt
           if-no-files-found: ignore
+
+  wasm:
+    name: WASM browser demo build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build wasm lib (SIMD + bulk-memory, as web/README.md documents)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128,+bulk-memory"
+        run: cargo build --target wasm32-unknown-unknown --release --lib
+      - name: Check artifact exists, size sane, demo exports present
+        shell: bash
+        run: |
+          WASM=target/wasm32-unknown-unknown/release/mm_ai_train_engine.wasm
+          test -f "$WASM"
+          SIZE=$(stat -c%s "$WASM")
+          echo "mm_ai_train_engine.wasm: $SIZE bytes"
+          # Whole engine crate is ~0.9 MB today; fail if it balloons
+          # past 4 MB or shrinks to a stub that lost the demo exports.
+          test "$SIZE" -gt 100000
+          test "$SIZE" -lt 4000000
+          for sym in mmte_wasm_alloc mmte_wasm_free mmte_wasm_output_ptr \
+                     mmte_wasm_output_len mmte_wasm_version \
+                     mmte_wasm_train_csv mmte_wasm_train_gpt \
+                     mmte_wasm_generate mmte_wasm_gpt_status; do
+            grep -aq "$sym" "$WASM" || { echo "missing export: $sym"; exit 1; }
+          done
+          echo "all mmte_wasm_* exports present"
+
+  # ONNX validation (v1.4): our hand-written ONNX export checked by the
+  # real onnx checker + onnxruntime. continue-on-error until first
+  # green, then remove it. Shape/finite/softmax-sum only: feature
+  # normalization is not embedded in the graph (docs/en/05).
+  onnx-verify:
+    name: ONNX export validates in onnxruntime (verification)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Train MLP and export ONNX
+        run: |
+          cargo build --release
+          ./target/release/mm-ai-train train --data examples/sample.csv \
+            --label label --out smoke-model.bin
+          ./target/release/mm-ai-train export --model smoke-model.bin \
+            --out smoke-model.onnx --softmax true
+          ls -la smoke-model.onnx
+      - name: Validate with onnx + onnxruntime
+        run: |
+          pip install onnx onnxruntime numpy
+          python3 - <<'EOF'
+          import math
+          import numpy as np
+          import onnx
+          import onnxruntime as ort
+          model = onnx.load("smoke-model.onnx")
+          onnx.checker.check_model(model)
+          sess = ort.InferenceSession("smoke-model.onnx",
+                                      providers=["CPUExecutionProvider"])
+          name = sess.get_inputs()[0].name
+          out = sess.run(None, {name: np.zeros((1, 2), dtype=np.float32)})[0]
+          print("output shape:", out.shape, "values:", out.tolist())
+          assert out.shape == (1, 3), out.shape
+          assert all(math.isfinite(float(v)) for v in out[0])
+          assert abs(float(out.sum()) - 1.0) < 1e-4, out.sum()
+          print("ONNX OK: checker + runtime + softmax sum")
+          EOF
+
+  # iOS build check (v1.4): scaffold only. continue-on-error until
+  # first green. No codesign, no device/simulator run, Rust FFI not
+  # yet bundled for iOS — this proves compilation, not an iOS release.
+  ios:
+    name: iOS build no-codesign (scaffold check)
+    runs-on: macos-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - name: Fail loudly if ios scaffold missing
+        run: test -d ios || { echo "app/ios missing"; exit 1; }
+      - run: flutter pub get
+      - run: flutter build ios --no-codesign

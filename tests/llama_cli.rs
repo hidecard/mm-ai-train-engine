@@ -138,7 +138,7 @@ fn llama_train_inspect_generate_chat_export_round_trip() {
     ]);
     assert!(ok, "inspect --llama-compat failed: {out}");
     assert!(out.contains("already llama architecture"), "{out}");
-    assert!(out.contains("not yet verified"), "{out}");
+    assert!(out.contains("verified in CI"), "{out}");
 
     // Greedy generate is deterministic across runs.
     let gen_args = [

@@ -1,6 +1,7 @@
 //! `mmte_train_audio_json` / `mmte_predict_audio_json` /
-//! `mmte_train_forecast_json` (app Train Audio/Forecast modes + Bot
-//! audio prediction) and GGUF round-trips for `mmte-audio` /
+//! `mmte_train_forecast_json` / `mmte_predict_forecast_json`
+//! (app Train Audio/Forecast modes + Bot audio/forecast
+//! prediction) and GGUF round-trips for `mmte-audio` /
 //! `mmte-forecast`: train through the C ABI on synthetic tones /
 //! sine series, decode the base64 GGUF, predict with those bytes.
 //! Bad input must be `{"ok":false,"error":...}`, never a crash.
@@ -9,8 +10,8 @@ use std::ffi::{CStr, CString};
 
 use mm_ai_train_engine::checkpoint::{load_any_model, AnyModelFile};
 use mm_ai_train_engine::ffi::{
-    mmte_free_string, mmte_model_info_json, mmte_predict_audio_json, mmte_train_audio_json,
-    mmte_train_forecast_json,
+    mmte_free_string, mmte_model_info_json, mmte_predict_audio_json, mmte_predict_forecast_json,
+    mmte_train_audio_json, mmte_train_forecast_json,
 };
 use mm_ai_train_engine::gguf::{architecture, parse_gguf_bytes};
 
@@ -167,6 +168,17 @@ fn ffi_audio_train_predict_and_info_round_trip() {
     assert!(pred.contains("\"ok\":true"), "{pred}");
     assert_eq!(str_field(&pred, "label"), "high", "{pred}");
 
+    // An audio GGUF is not a forecast model: clear error.
+    let wrong_kind = call(
+        mmte_predict_forecast_json,
+        &format!(
+            "{{\"gguf_b64\":\"{}\",\"values\":[1,2,3,4]}}",
+            b64_encode(&gguf)
+        ),
+    );
+    assert!(wrong_kind.contains("\"ok\":false"), "{wrong_kind}");
+    assert!(wrong_kind.contains("not a forecast"), "{wrong_kind}");
+
     // load_any_model sniffs the audio kind from a path too.
     let path = std::env::temp_dir().join("mmte-ffi-audio-test.gguf");
     std::fs::write(&path, &gguf).unwrap();
@@ -199,6 +211,91 @@ fn ffi_forecast_train_round_trip_beats_naive() {
     assert_eq!(architecture(&parsed), Some("mmte-forecast"));
     let info = call_info(&gguf);
     assert!(info.contains("\"kind\":\"forecast\""), "{info}");
+    assert!(info.contains("\"window\":24"), "{info}");
+    assert!(info.contains("\"horizon\":6"), "{info}");
+
+    // Predict from the last 24 values of the same sine series:
+    // exactly `horizon` finite values near the series' range.
+    let recent: Vec<String> = (456..480)
+        .map(|i| {
+            let v = 50.0 + 10.0 * (std::f32::consts::TAU * i as f32 / 24.0).sin();
+            format!("{v:.4}")
+        })
+        .collect();
+    let predict_input = format!(
+        "{{\"gguf_b64\":\"{}\",\"values\":[{}]}}",
+        b64_encode(&gguf),
+        recent.join(",")
+    );
+    let pred = call(mmte_predict_forecast_json, &predict_input);
+    assert!(pred.contains("\"ok\":true"), "{pred}");
+    assert!(pred.contains("\"window\":24"), "{pred}");
+    assert!(pred.contains("\"horizon\":6"), "{pred}");
+    let forecast_body = pred
+        .split("\"forecast\":[")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap();
+    let forecast: Vec<f64> = forecast_body
+        .split(',')
+        .map(|v| v.trim().parse().unwrap())
+        .collect();
+    assert_eq!(forecast.len(), 6, "{pred}");
+    assert!(
+        forecast
+            .iter()
+            .all(|v| v.is_finite() && (20.0..80.0).contains(v)),
+        "{pred}"
+    );
+
+    // Extra older values are ignored (only the last window is
+    // read), and the gguf_base64 / recent aliases work.
+    let longer = format!(
+        "{{\"gguf_base64\":\"{}\",\"recent\":[0,0,0,{}]}}",
+        b64_encode(&gguf),
+        recent.join(",")
+    );
+    let pred2 = call(mmte_predict_forecast_json, &longer);
+    assert!(pred2.contains("\"ok\":true"), "{pred2}");
+    assert_eq!(
+        pred2
+            .split("\"forecast\":[")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next(),
+        Some(forecast_body),
+        "extra older values changed the forecast: {pred2} vs {pred}"
+    );
+
+    // Too few values, non-finite/missing values, missing model.
+    for input in [
+        format!(
+            "{{\"gguf_b64\":\"{}\",\"values\":[1,2,3]}}",
+            b64_encode(&gguf)
+        ),
+        format!(
+            "{{\"gguf_b64\":\"{}\",\"values\":[{}]}}",
+            b64_encode(&gguf),
+            vec!["1e999"; 24].join(",")
+        ),
+        format!("{{\"gguf_b64\":\"{}\"}}", b64_encode(&gguf)),
+        format!("{{\"values\":[{}]}}", recent.join(",")),
+        "{\"gguf_b64\":\"not-base64!\",\"values\":[1,2,3]}".to_string(),
+    ] {
+        let reply = call(mmte_predict_forecast_json, &input);
+        assert!(reply.contains("\"ok\":false"), "{reply}");
+    }
+    let too_few = call(
+        mmte_predict_forecast_json,
+        &format!(
+            "{{\"gguf_b64\":\"{}\",\"values\":[1,2,3]}}",
+            b64_encode(&gguf)
+        ),
+    );
+    assert!(too_few.contains("at least 24"), "{too_few}");
 }
 
 #[test]
@@ -209,11 +306,23 @@ fn ffi_audio_forecast_bad_input_is_error_json() {
         (mmte_predict_audio_json, "{}"),
         (mmte_train_forecast_json, "{\"series\":[1,2]}"),
         (mmte_train_forecast_json, "not json"),
+        (mmte_predict_forecast_json, "{}"),
+        (
+            mmte_predict_forecast_json,
+            "{\"gguf_b64\":\"AAAA\",\"values\":[]}",
+        ),
+        (mmte_predict_forecast_json, "not json"),
     ] {
         let reply = call(f, input);
         assert!(reply.contains("\"ok\":false"), "{reply}");
     }
     // Null input is an error string, not a crash.
+    let ptr = mmte_predict_forecast_json(std::ptr::null());
+    assert!(!ptr.is_null());
+    // SAFETY: fresh FFI result.
+    let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+    mmte_free_string(ptr);
+    assert!(text.contains("\"ok\":false"), "{text}");
     let ptr = mmte_train_audio_json(std::ptr::null());
     assert!(!ptr.is_null());
     // SAFETY: fresh FFI result.

@@ -34,9 +34,9 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.10.0+12`); a widget test asserts this string.
-const String appVersion = '1.10.0';
-const String appBuildNumber = '12';
+/// (`version: 1.11.0+13`); a widget test asserts this string.
+const String appVersion = '1.11.0';
+const String appBuildNumber = '13';
 
 enum SavedModelKind { mlp, text, image, audio, forecast }
 
@@ -412,6 +412,7 @@ typedef UseMlpModel = void Function(MmModel model, String name);
 typedef UseTextModel = void Function(Uint8List ggufBytes, String name);
 typedef UseImageModel = void Function(Uint8List ggufBytes, String name);
 typedef UseAudioModel = void Function(Uint8List ggufBytes, String name);
+typedef UseForecastModel = void Function(Uint8List ggufBytes, String name);
 
 /// Saved-models page, opened from the app bar (Train/Bot stay the
 /// only two bottom-nav pages). Lists real on-disk models only.
@@ -423,6 +424,7 @@ class LibraryPage extends StatefulWidget {
     required this.onUseTextInBot,
     this.onUseImageInBot,
     this.onUseAudioInBot,
+    this.onUseForecastInBot,
   });
 
   final LibraryStoreLoader loadStore;
@@ -430,6 +432,7 @@ class LibraryPage extends StatefulWidget {
   final UseTextModel onUseTextInBot;
   final UseImageModel? onUseImageInBot;
   final UseAudioModel? onUseAudioInBot;
+  final UseForecastModel? onUseForecastInBot;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -491,15 +494,17 @@ class _LibraryPageState extends State<LibraryPage> {
     if (store == null) return;
     try {
       if (model.kind == SavedModelKind.forecast) {
-        // Forecast models have no Bot prediction mode; the
-        // forecast itself is shown on the Train page when trained.
-        _showMessage(
-          'Forecast model ကို Bot မှာ ဖွင့်မရပါ — forecast ကို '
-          'Train page မှာ ကြည့်ပါ။ '
-          'Forecast models cannot be opened in the Bot — '
-          'the forecast is shown on the Train page.',
-        );
-        return;
+        final useForecast = widget.onUseForecastInBot;
+        if (useForecast == null) {
+          _showMessage(
+            'ဒီ forecast model ကို Bot မှာ ဖွင့်မရသေးပါ။ '
+            'This forecast model cannot be opened in the Bot here.',
+          );
+          return;
+        }
+        var name = model.name;
+        if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+        useForecast(store.readBytes(model), name);
       } else if (model.kind == SavedModelKind.audio) {
         final useAudio = widget.onUseAudioInBot;
         if (useAudio == null) {

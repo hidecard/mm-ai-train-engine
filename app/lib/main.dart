@@ -17,7 +17,9 @@
 /// free-text Q&A through the Rust engine (`mmte_chat_json`), or a GGUF
 /// image model and predict picked images (`mmte_predict_image_json`),
 /// or a GGUF audio model and predict picked .wav files
-/// (`mmte_predict_audio_json`), when the native library is
+/// (`mmte_predict_audio_json`), or a GGUF forecast model and
+/// predict the next values from recent values typed in
+/// (`mmte_predict_forecast_json`), when the native library is
 /// present; without it, those buttons
 /// explain and the MLP bot keeps working unchanged. Exported JSON is
 /// the same format the Rust CLI (`mm-ai-train`) loads.
@@ -167,6 +169,7 @@ class MmApp extends StatefulWidget {
     this.audioTrainRunner,
     this.pickAudioFiles = pickAudioFilesWithFilePicker,
     this.forecastTrainRunner,
+    this.forecastEngine,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -198,15 +201,17 @@ class MmApp extends StatefulWidget {
   final ImageFilesPicker pickImagesFile;
 
   /// Injectable audio prediction engine / audio training runner
-  /// / multi-.wav picker and forecast training runner for tests.
-  /// Null engines/runners mean: use the Rust engine when its
-  /// native library loaded with audio/forecast support, else
-  /// audio/forecast training and audio prediction are
-  /// unavailable (the pages say so and CSV/MLP keep working).
+  /// / multi-.wav picker, forecast training runner and forecast
+  /// prediction engine for tests. Null engines/runners mean:
+  /// use the Rust engine when its native library loaded with
+  /// audio/forecast support, else audio/forecast training and
+  /// audio/forecast prediction are unavailable (the pages say
+  /// so and CSV/MLP keep working).
   final AudioEngine? audioEngine;
   final AudioTrainRunner? audioTrainRunner;
   final AudioFilesPicker pickAudioFiles;
   final ForecastTrainRunner? forecastTrainRunner;
+  final ForecastEngine? forecastEngine;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -279,6 +284,7 @@ class _MmAppState extends State<MmApp> {
         audioTrainRunner: widget.audioTrainRunner,
         pickAudioFiles: widget.pickAudioFiles,
         forecastTrainRunner: widget.forecastTrainRunner,
+        forecastEngine: widget.forecastEngine,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -305,6 +311,7 @@ class HomePage extends StatefulWidget {
     this.audioTrainRunner,
     this.pickAudioFiles = pickAudioFilesWithFilePicker,
     this.forecastTrainRunner,
+    this.forecastEngine,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -323,15 +330,17 @@ class HomePage extends StatefulWidget {
   final ImageFilesPicker pickImagesFile;
 
   /// Injectable audio prediction engine / audio training runner
-  /// / multi-.wav picker and forecast training runner for tests.
-  /// Null engines/runners mean: use the Rust engine when its
-  /// native library loaded with audio/forecast support, else
-  /// audio/forecast training and audio prediction are
-  /// unavailable (the pages say so and CSV/MLP keep working).
+  /// / multi-.wav picker, forecast training runner and forecast
+  /// prediction engine for tests. Null engines/runners mean:
+  /// use the Rust engine when its native library loaded with
+  /// audio/forecast support, else audio/forecast training and
+  /// audio/forecast prediction are unavailable (the pages say
+  /// so and CSV/MLP keep working).
   final AudioEngine? audioEngine;
   final AudioTrainRunner? audioTrainRunner;
   final AudioFilesPicker pickAudioFiles;
   final ForecastTrainRunner? forecastTrainRunner;
+  final ForecastEngine? forecastEngine;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -371,6 +380,7 @@ class _HomePageState extends State<HomePage> {
           onUseTextInBot: _useTextInBot,
           onUseImageInBot: _useImageInBot,
           onUseAudioInBot: _useAudioInBot,
+          onUseForecastInBot: _useForecastInBot,
         ),
       ),
     );
@@ -428,6 +438,13 @@ class _HomePageState extends State<HomePage> {
   String? _audioModelName;
   int _audioModelRevision = 0;
 
+  // Forecast model trained on the Train page (or opened from
+  // the library), handed to the Bot page for forecast
+  // prediction. Same revision pattern as text.
+  Uint8List? _forecastModelBytes;
+  String? _forecastModelName;
+  int _forecastModelRevision = 0;
+
   @override
   void initState() {
     super.initState();
@@ -482,6 +499,15 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _useForecastInBot(Uint8List ggufBytes, String name) {
+    setState(() {
+      _forecastModelBytes = ggufBytes;
+      _forecastModelName = name;
+      _forecastModelRevision++;
+      _index = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
@@ -490,6 +516,7 @@ class _HomePageState extends State<HomePage> {
         onUseTextInBot: _useTextInBot,
         onUseImageInBot: _useImageInBot,
         onUseAudioInBot: _useAudioInBot,
+        onUseForecastInBot: _useForecastInBot,
         pickTextFile: widget.pickTextFile,
         saveTextFile: widget.saveTextFile,
         saveBytesFile: widget.saveBytesFile,
@@ -511,6 +538,7 @@ class _HomePageState extends State<HomePage> {
         chatEngine: widget.chatEngine,
         imageEngine: widget.imageEngine,
         audioEngine: widget.audioEngine,
+        forecastEngine: widget.forecastEngine,
         externalTextModelBytes: _textModelBytes,
         externalTextModelName: _textModelName,
         externalTextModelRevision: _textModelRevision,
@@ -520,6 +548,9 @@ class _HomePageState extends State<HomePage> {
         externalAudioModelBytes: _audioModelBytes,
         externalAudioModelName: _audioModelName,
         externalAudioModelRevision: _audioModelRevision,
+        externalForecastModelBytes: _forecastModelBytes,
+        externalForecastModelName: _forecastModelName,
+        externalForecastModelRevision: _forecastModelRevision,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -620,6 +651,7 @@ class TrainPage extends StatefulWidget {
     this.onUseTextInBot,
     this.onUseImageInBot,
     this.onUseAudioInBot,
+    this.onUseForecastInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
@@ -649,6 +681,10 @@ class TrainPage extends StatefulWidget {
   /// Hand a trained audio GGUF to the Bot page's audio
   /// prediction mode. Null hides that button.
   final void Function(Uint8List ggufBytes, String name)? onUseAudioInBot;
+
+  /// Hand a trained forecast GGUF to the Bot page's forecast
+  /// prediction mode. Null hides that button.
+  final void Function(Uint8List ggufBytes, String name)? onUseForecastInBot;
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
@@ -2390,6 +2426,16 @@ class _TrainPageState extends State<TrainPage> {
     );
   }
 
+  void _useTrainedForecastInBot() {
+    final bytes = _forecastTrainResult?.ggufBytes;
+    final onUse = widget.onUseForecastInBot;
+    if (bytes == null || onUse == null) return;
+    var name = _forecastModelNameController.text.trim();
+    if (name.isEmpty) name = 'Forecast model';
+    if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+    onUse(bytes, name);
+  }
+
   Widget _buildForecastTrain(BuildContext context) {
     final available = _forecastTrainAvailable;
     final result = _forecastTrainResult;
@@ -2539,6 +2585,12 @@ class _TrainPageState extends State<TrainPage> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
+                      if (widget.onUseForecastInBot != null)
+                        FilledButton.icon(
+                          onPressed: _useTrainedForecastInBot,
+                          icon: const Icon(Icons.chat_bubble),
+                          label: const Text('Use in Bot'),
+                        ),
                       OutlinedButton.icon(
                         onPressed: _saveForecastGguf,
                         icon: const Icon(Icons.archive),
@@ -2691,7 +2743,7 @@ class _TrainPageState extends State<TrainPage> {
         Text(
           _qaArch == 'llama'
               ? 'Llama architecture GGUF — the llama.cpp format '
-                    '(experimental; not yet verified in llama.cpp). '
+                    '(verified in CI in real llama.cpp; tiny model). '
                     'Chat/save work the same in this app.'
               : 'MMTE GPT — this engine\'s own tiny GPT architecture '
                     '(default).',
@@ -3122,6 +3174,7 @@ class BotPage extends StatefulWidget {
     this.chatEngine,
     this.imageEngine,
     this.audioEngine,
+    this.forecastEngine,
     this.externalTextModelBytes,
     this.externalTextModelName,
     this.externalTextModelRevision = 0,
@@ -3131,6 +3184,9 @@ class BotPage extends StatefulWidget {
     this.externalAudioModelBytes,
     this.externalAudioModelName,
     this.externalAudioModelRevision = 0,
+    this.externalForecastModelBytes,
+    this.externalForecastModelName,
+    this.externalForecastModelRevision = 0,
   });
   final MmModel? model;
   final String modelName;
@@ -3192,6 +3248,24 @@ class BotPage extends StatefulWidget {
   final String? externalAudioModelName;
   final int externalAudioModelRevision;
 
+  /// Injectable forecast prediction engine for tests. When
+  /// null, the Rust engine above is used if it loaded with
+  /// forecast support; otherwise forecast prediction is
+  /// unavailable and picking a GGUF forecast model shows a
+  /// clear message while the MLP bot keeps working. There is
+  /// no fake Dart forecast fallback.
+  final ForecastEngine? forecastEngine;
+
+  /// A forecast GGUF trained on the Train page ("Use in Bot")
+  /// or opened from the library: when
+  /// [externalForecastModelRevision] changes and the bytes are
+  /// non-null, the bot validates them and enters forecast
+  /// prediction mode, exactly like a picked GGUF file. Without
+  /// a forecast-capable engine it explains (MY+EN) instead.
+  final Uint8List? externalForecastModelBytes;
+  final String? externalForecastModelName;
+  final int externalForecastModelRevision;
+
   @override
   State<BotPage> createState() => _BotPageState();
 }
@@ -3231,9 +3305,22 @@ class _BotPageState extends State<BotPage> {
   RustModelInfo? _audioModelInfo;
   bool _audioBusy = false;
 
+  // Forecast prediction mode: same stateless-bytes pattern.
+  // Text chat, image, audio and forecast modes are mutually
+  // exclusive; entering one leaves the others. The recent
+  // values are typed comma-separated into
+  // [_forecastValuesController]; there is no Dart forecast
+  // math — prediction only runs in the Rust engine.
+  Uint8List? _forecastModelBytes;
+  String? _forecastModelFileName;
+  RustModelInfo? _forecastModelInfo;
+  bool _forecastBusy = false;
+  final _forecastValuesController = TextEditingController();
+
   bool get _chatMode => _textModelBytes != null;
   bool get _imageMode => _imageModelBytes != null;
   bool get _audioMode => _audioModelBytes != null;
+  bool get _forecastMode => _forecastModelBytes != null;
 
   /// Leave audio mode without touching messages (callers that
   /// enter another mode clear/re-greet themselves).
@@ -3242,6 +3329,15 @@ class _BotPageState extends State<BotPage> {
     _audioModelFileName = null;
     _audioModelInfo = null;
     _audioBusy = false;
+  }
+
+  /// Leave forecast mode without touching messages (callers
+  /// that enter another mode clear/re-greet themselves).
+  void _clearForecastMode() {
+    _forecastModelBytes = null;
+    _forecastModelFileName = null;
+    _forecastModelInfo = null;
+    _forecastBusy = false;
   }
 
   RustEngine? get _engine {
@@ -3288,10 +3384,33 @@ class _BotPageState extends State<BotPage> {
     return (engine != null && engine.canPredictAudio) ? engine : null;
   }
 
+  /// Engine that can predict forecasts, or null when forecast
+  /// prediction is unavailable in this install (no native
+  /// library, or a build predating
+  /// `mmte_predict_forecast_json`).
+  ForecastEngine? get _forecastEngine {
+    final injected = widget.forecastEngine;
+    if (injected != null) {
+      return injected.canPredictForecast ? injected : null;
+    }
+    final engine = _engine;
+    return (engine != null && engine.canPredictForecast) ? engine : null;
+  }
+
+  @override
+  void dispose() {
+    _inputController.dispose();
+    _scrollController.dispose();
+    _forecastValuesController.dispose();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
-    if (widget.externalAudioModelBytes != null) {
+    if (widget.externalForecastModelBytes != null) {
+      _enterExternalForecastModel();
+    } else if (widget.externalAudioModelBytes != null) {
       _enterExternalAudioModel();
     } else if (widget.externalImageModelBytes != null) {
       _enterExternalImageModel();
@@ -3305,6 +3424,14 @@ class _BotPageState extends State<BotPage> {
   @override
   void didUpdateWidget(BotPage old) {
     super.didUpdateWidget(old);
+    if (widget.externalForecastModelRevision !=
+            old.externalForecastModelRevision &&
+        widget.externalForecastModelBytes != null) {
+      // "Use in Bot" from the Train page / library: enter
+      // forecast mode with the GGUF, whatever mode we were in.
+      _enterExternalForecastModel();
+      return;
+    }
     if (widget.externalAudioModelRevision != old.externalAudioModelRevision &&
         widget.externalAudioModelBytes != null) {
       // "Use in Bot" from the Train page: enter audio mode
@@ -3326,7 +3453,7 @@ class _BotPageState extends State<BotPage> {
       _enterExternalTextModel();
       return;
     }
-    if (_chatMode || _imageMode || _audioMode) {
+    if (_chatMode || _imageMode || _audioMode || _forecastMode) {
       // A new MLP model arrived behind text chat mode (e.g. trained
       // on the Train page): keep the chat untouched; leaving chat
       // mode re-greets with the new model.
@@ -3378,7 +3505,13 @@ class _BotPageState extends State<BotPage> {
 
   void _send() {
     final text = _inputController.text.trim();
-    if (text.isEmpty || _chatBusy || _imageMode || _audioMode) return;
+    if (text.isEmpty ||
+        _chatBusy ||
+        _imageMode ||
+        _audioMode ||
+        _forecastMode) {
+      return;
+    }
     if (_chatMode) {
       _sendChat(text);
       return;
@@ -3631,6 +3764,7 @@ class _BotPageState extends State<BotPage> {
       _imageModelInfo = null;
       _imageBusy = false;
       _clearAudioMode();
+      _clearForecastMode();
       _textModelBytes = file.bytes;
       _textModelFileName = file.name;
       _textModelInfo = textInfo;
@@ -3703,6 +3837,7 @@ class _BotPageState extends State<BotPage> {
     _imageModelInfo = null;
     _imageBusy = false;
     _clearAudioMode();
+    _clearForecastMode();
     _textModelBytes = bytes;
     _textModelFileName = name;
     _textModelInfo = textInfo;
@@ -3726,6 +3861,7 @@ class _BotPageState extends State<BotPage> {
   /// that; the picker wraps it in setState).
   void _enterImageMode(Uint8List bytes, String name, RustModelInfo info) {
     _clearAudioMode();
+    _clearForecastMode();
     _textModelBytes = null;
     _textModelFileName = null;
     _textModelInfo = null;
@@ -3996,6 +4132,7 @@ class _BotPageState extends State<BotPage> {
     _imageModelFileName = null;
     _imageModelInfo = null;
     _imageBusy = false;
+    _clearForecastMode();
     _audioModelBytes = bytes;
     _audioModelFileName = name;
     _audioModelInfo = info;
@@ -4243,6 +4380,301 @@ class _BotPageState extends State<BotPage> {
     _scrollToBottom();
   }
 
+  /// Greeting for forecast mode, naming the window/horizon
+  /// when the model info carries them.
+  String _forecastGreeting(String name, RustModelInfo? info) {
+    final window = info?.window;
+    final horizon = info?.horizon;
+    final shape = (window != null && horizon != null)
+        ? 'Window $window past values → forecast $horizon next values.\n'
+        : '';
+    return 'မင်္ဂလာပါ! Hello, I am the $name forecast bot.\n'
+        '$shape'
+        'နောက်ဆုံး တန်ဖိုးတွေကို ကော်မာခြားပြီး ထည့်ပါ။ '
+        'Type the recent values comma-separated below, then '
+        'tap Predict.';
+  }
+
+  /// Enter forecast prediction mode with validated GGUF
+  /// [bytes], leaving the other modes if active. Mutates state
+  /// directly (callers in initState/didUpdateWidget rely on
+  /// that; the picker wraps it in setState).
+  void _enterForecastMode(Uint8List bytes, String name, RustModelInfo info) {
+    _textModelBytes = null;
+    _textModelFileName = null;
+    _textModelInfo = null;
+    _chatBusy = false;
+    _imageModelBytes = null;
+    _imageModelFileName = null;
+    _imageModelInfo = null;
+    _imageBusy = false;
+    _clearAudioMode();
+    _forecastModelBytes = bytes;
+    _forecastModelFileName = name;
+    _forecastModelInfo = info;
+    _forecastBusy = false;
+    _forecastValuesController.clear();
+    _messages.clear();
+    _answers.clear();
+    _messages.add(_Message(_forecastGreeting(name, info), fromBot: true));
+    _scrollToBottom();
+  }
+
+  /// Honest no-engine message for forecast prediction: there
+  /// is no fake Dart forecast fallback.
+  void _forecastUnavailableMessage({required bool trained}) {
+    _messages.add(
+      _Message(
+        'Forecast predict ရန် Rust engine build လိုပါတယ်။ '
+        'ဒီ install မှာ Rust engine မပါသေးလို့ forecast model '
+        'နဲ့ predict မရသေးပါ'
+        '${trained ? ' — GGUF file အဖြစ် သိမ်းထားနိုင်ပါတယ်' : ' — အောက်က MLP bot ကို ဆက်သုံးနိုင်ပါတယ်'}။\n'
+        'Forecast prediction with a GGUF model needs the Rust '
+        'engine build, which is not in this install yet. '
+        '${trained ? 'You can still save it as a GGUF file from the Train page.' : 'The MLP bot below still works.'}',
+        fromBot: true,
+      ),
+    );
+    _scrollToBottom();
+  }
+
+  /// "Pick GGUF forecast model": with a forecast-capable
+  /// engine, pick the file, validate it really is a forecast
+  /// model, and enter forecast mode. Without one, explain
+  /// (MY+EN) and leave the current bot untouched.
+  Future<void> _pickGgufForecastModel() async {
+    final engine = _forecastEngine;
+    if (engine == null) {
+      setState(() => _forecastUnavailableMessage(trained: false));
+      return;
+    }
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(extensions: const ['gguf']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick GGUF file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    if (!isGgufBytes(file.bytes)) {
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က GGUF file မဟုတ်ပါ။ '
+            '"${file.name}" is not a GGUF file — pick a .gguf forecast '
+            'model exported by mm-ai-train (train-forecast / export).',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(file.bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (!mounted) return;
+    if (info == null) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(file.bytes);
+      } catch (_) {
+        detail = null;
+      }
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" ကို ဖွင့်မရပါ။ Could not load "${file.name}"'
+            '${detail != null ? ': $detail' : ''}',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    if (!info.isForecast) {
+      final rejected = info;
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က ${rejected.kind} model ဖြစ်လို့ forecast '
+            'predict မရပါ။ Forecast (mmte-forecast) GGUF ကို ရွေးပါ။\n'
+            '"${file.name}" is a ${rejected.kind} model '
+            '(${rejected.architecture}), not a forecast model — '
+            'pick a forecast (mmte-forecast) GGUF'
+            '${rejected.isText ? ', or use "Pick GGUF text model" for chat' : ''}'
+            '${rejected.isImage ? ', or use "Pick GGUF image model"' : ''}'
+            '${rejected.isAudio ? ', or use "Pick GGUF audio model"' : ''}.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final forecastInfo = info;
+    setState(() => _enterForecastMode(file.bytes, file.name, forecastInfo));
+  }
+
+  /// Enter forecast mode with the GGUF handed over from the
+  /// Train page / library, validating it through the forecast
+  /// engine first — the same checks a picked GGUF file gets.
+  /// Without a forecast-capable engine (or for bytes that do
+  /// not validate), explain in the message list and leave the
+  /// current bot untouched; never throws.
+  void _enterExternalForecastModel() {
+    final bytes = widget.externalForecastModelBytes;
+    if (bytes == null) return;
+    final name = widget.externalForecastModelName ?? 'Forecast model.gguf';
+    final engine = _forecastEngine;
+    if (engine == null) {
+      _forecastUnavailableMessage(trained: true);
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (info == null || !info.isForecast) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(bytes);
+      } catch (_) {
+        detail = null;
+      }
+      _messages.add(
+        _Message(
+          '"$name" ကို ဖွင့်မရပါ။ Could not load the forecast model '
+          '"$name"${detail != null ? ': $detail' : ''}',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    _enterForecastMode(bytes, name, info);
+  }
+
+  /// Leave forecast mode and return to the MLP feature bot,
+  /// re-greeting with the current MLP model.
+  void _exitForecastMode() {
+    setState(() {
+      _clearForecastMode();
+      _messages.clear();
+      _answers.clear();
+      _greetedModel = null;
+      _maybeGreet();
+    });
+    _scrollToBottom();
+  }
+
+  /// One forecast prediction round: parse the recent values
+  /// typed comma/space/newline-separated (bad token, empty, or
+  /// fewer than the model's window = a clear MY+EN message and
+  /// the engine is not called), then show the horizon values
+  /// as a numbered list — or a clear MY+EN error bubble. The
+  /// prediction itself only runs in the Rust engine.
+  Future<void> _predictForecast() async {
+    final engine = _forecastEngine;
+    final bytes = _forecastModelBytes;
+    if (engine == null || bytes == null || _forecastBusy) return;
+    final tokens = _forecastValuesController.text
+        .split(RegExp(r'[,\s;]+'))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final values = <double>[];
+    String? badToken;
+    for (final token in tokens) {
+      final value = double.tryParse(token);
+      if (value == null || !value.isFinite) {
+        badToken = token;
+        break;
+      }
+      values.add(value);
+    }
+    final window = _forecastModelInfo?.window;
+    String? error;
+    if (badToken != null) {
+      error =
+          '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
+          '"$badToken" is not a number — type recent values '
+          'separated by commas, e.g. 12, 15, 14, 18.';
+    } else if (values.isEmpty) {
+      error =
+          'နောက်ဆုံး တန်ဖိုးတွေ အရင် ထည့်ပါ။ '
+          'Type the recent values first, comma-separated'
+          '${window != null ? ' (at least $window values)' : ''}.';
+    } else if (window != null && values.length < window) {
+      error =
+          'တန်ဖိုး ${values.length} ခုပဲ ရှိပါတယ် — ဒီ model က '
+          'နောက်ဆုံး $window ခု လိုပါတယ်။ '
+          'Only ${values.length} value(s) — this model needs '
+          'the last $window values (its window).';
+    }
+    if (error != null) {
+      setState(() {
+        _messages.add(_Message(error!, fromBot: true));
+      });
+      _scrollToBottom();
+      return;
+    }
+    final thinking = _Message('ခန့်မှန်းနေပါတယ်… Predicting…', fromBot: true);
+    setState(() {
+      _forecastBusy = true;
+      _messages.add(
+        _Message(values.map((v) => v.toString()).join(', '), fromBot: false),
+      );
+      _messages.add(thinking);
+    });
+    _scrollToBottom();
+    // Let the bubbles paint before the synchronous native call
+    // blocks this isolate for prediction.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    RustForecastPredictResult result;
+    try {
+      result = engine.predictForecast(bytes, values);
+    } catch (e) {
+      result = RustForecastPredictResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _forecastBusy = false;
+      _messages.remove(thinking);
+      if (result.error != null) {
+        _messages.add(
+          _Message(
+            'Predict မရပါ။ Could not forecast: ${result.error}',
+            fromBot: true,
+          ),
+        );
+      } else {
+        final lines = [
+          for (var i = 0; i < result.forecast.length; i++)
+            '${i + 1}. ${result.forecast[i].toStringAsFixed(4)}',
+        ];
+        _messages.add(
+          _Message(
+            'Forecast (next ${result.horizon} values):\n'
+            '${lines.join('\n')}',
+            fromBot: true,
+          ),
+        );
+      }
+    });
+    _scrollToBottom();
+  }
+
   /// Leave text chat mode and return to the MLP feature bot,
   /// re-greeting with the current MLP model.
   void _exitChatMode() {
@@ -4260,6 +4692,16 @@ class _BotPageState extends State<BotPage> {
   }
 
   void _restart() {
+    if (_forecastMode) {
+      final name = _forecastModelFileName ?? 'forecast model';
+      setState(() {
+        _messages.clear();
+        _messages.add(
+          _Message(_forecastGreeting(name, _forecastModelInfo), fromBot: true),
+        );
+      });
+      return;
+    }
     if (_audioMode) {
       final name = _audioModelFileName ?? 'audio model';
       final info = _audioModelInfo;
@@ -4352,6 +4794,7 @@ class _BotPageState extends State<BotPage> {
       if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
       if (_imageMode) _exitImageMode();
       if (_audioMode) _exitAudioMode();
+      if (_forecastMode) _exitForecastMode();
       widget.onImportModel(model, 'Imported model');
     } catch (e) {
       if (mounted) {
@@ -4382,6 +4825,7 @@ class _BotPageState extends State<BotPage> {
       if (_chatMode) _exitChatMode(); // imported MLP takes over the bot
       if (_imageMode) _exitImageMode();
       if (_audioMode) _exitAudioMode();
+      if (_forecastMode) _exitForecastMode();
       widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
@@ -4398,10 +4842,13 @@ class _BotPageState extends State<BotPage> {
     final chatEngine = _chatEngine;
     final imageEngine = _imageEngine;
     final audioEngine = _audioEngine;
+    final forecastEngine = _forecastEngine;
     // Engine chip names what will actually answer: the chat
     // engine in text mode, the image engine in image mode, else
     // the Rust predictor when loaded, else Dart.
-    final engineLabel = (_audioMode && audioEngine != null)
+    final engineLabel = (_forecastMode && forecastEngine != null)
+        ? '${forecastEngine.label} · forecast'
+        : (_audioMode && audioEngine != null)
         ? '${audioEngine.label} · audio'
         : (_imageMode && imageEngine != null)
         ? '${imageEngine.label} · image'
@@ -4415,6 +4862,8 @@ class _BotPageState extends State<BotPage> {
         ? imageEngine.label
         : audioEngine != null
         ? audioEngine.label
+        : forecastEngine != null
+        ? forecastEngine.label
         : 'Dart engine';
     return Column(
       children: [
@@ -4435,7 +4884,9 @@ class _BotPageState extends State<BotPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      _audioMode
+                      _forecastMode
+                          ? (_forecastModelFileName ?? 'Forecast model')
+                          : _audioMode
                           ? (_audioModelFileName ?? 'Audio model')
                           : _imageMode
                           ? (_imageModelFileName ?? 'Image model')
@@ -4447,7 +4898,11 @@ class _BotPageState extends State<BotPage> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      _audioMode
+                      _forecastMode
+                          ? 'Forecast prediction'
+                                '${_forecastModelInfo?.window == null ? '' : ' · window ${_forecastModelInfo!.window}'}'
+                                '${_forecastModelInfo?.horizon == null ? '' : ' · horizon ${_forecastModelInfo!.horizon}'}'
+                          : _audioMode
                           ? 'Audio classification'
                                 '${_audioModelInfo == null || _audioModelInfo!.classes.isEmpty ? '' : ' · classes: ${_audioModelInfo!.classes.join(', ')}'}'
                           : _imageMode
@@ -4471,7 +4926,11 @@ class _BotPageState extends State<BotPage> {
                 tooltip: 'Restart chat',
                 icon: const Icon(Icons.refresh),
                 onPressed:
-                    (_chatMode || _imageMode || _audioMode || model != null)
+                    (_chatMode ||
+                        _imageMode ||
+                        _audioMode ||
+                        _forecastMode ||
+                        model != null)
                     ? _restart
                     : null,
               ),
@@ -4531,19 +4990,44 @@ class _BotPageState extends State<BotPage> {
                         icon: const Icon(Icons.numbers),
                         label: const Text('Back to MLP bot'),
                       ),
+                    if (_forecastMode)
+                      TextButton.icon(
+                        onPressed: _forecastBusy ? null : _exitForecastMode,
+                        icon: const Icon(Icons.numbers),
+                        label: const Text('Back to MLP bot'),
+                      ),
                     TextButton.icon(
-                      onPressed: (_chatBusy || _imageBusy || _audioBusy)
+                      onPressed:
+                          (_chatBusy ||
+                              _imageBusy ||
+                              _audioBusy ||
+                              _forecastBusy)
                           ? null
                           : _pickGgufImageModel,
                       icon: const Icon(Icons.image),
                       label: const Text('Pick GGUF image model'),
                     ),
                     TextButton.icon(
-                      onPressed: (_chatBusy || _imageBusy || _audioBusy)
+                      onPressed:
+                          (_chatBusy ||
+                              _imageBusy ||
+                              _audioBusy ||
+                              _forecastBusy)
                           ? null
                           : _pickGgufAudioModel,
                       icon: const Icon(Icons.graphic_eq),
                       label: const Text('Pick GGUF audio model'),
+                    ),
+                    TextButton.icon(
+                      onPressed:
+                          (_chatBusy ||
+                              _imageBusy ||
+                              _audioBusy ||
+                              _forecastBusy)
+                          ? null
+                          : _pickGgufForecastModel,
+                      icon: const Icon(Icons.show_chart),
+                      label: const Text('Pick GGUF forecast model'),
                     ),
                     TextButton.icon(
                       onPressed: _importJson,
@@ -4556,14 +5040,21 @@ class _BotPageState extends State<BotPage> {
                         (_engine != null ||
                                 chatEngine != null ||
                                 imageEngine != null ||
-                                audioEngine != null)
+                                audioEngine != null ||
+                                forecastEngine != null)
                             ? Icons.memory
                             : Icons.code,
                         size: 18,
                       ),
                       label: Text(engineLabel),
                     ),
-                    if (_audioMode && _audioModelFileName != null) ...[
+                    if (_forecastMode && _forecastModelFileName != null) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.description, size: 18),
+                        label: Text(_forecastModelFileName!),
+                      ),
+                    ] else if (_audioMode && _audioModelFileName != null) ...[
                       const SizedBox(width: 8),
                       Chip(
                         avatar: const Icon(Icons.description, size: 18),
@@ -4601,6 +5092,7 @@ class _BotPageState extends State<BotPage> {
                   !_chatMode &&
                   !_imageMode &&
                   !_audioMode &&
+                  !_forecastMode &&
                   _messages.isEmpty)
               ? Center(
                   child: Text(widget.loadError ?? 'Loading bundled model…'),
@@ -4612,7 +5104,40 @@ class _BotPageState extends State<BotPage> {
                   itemBuilder: (context, i) => _bubble(context, _messages[i]),
                 ),
         ),
-        if (_audioMode)
+        if (_forecastMode)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _forecastValuesController,
+                    enabled: !_forecastBusy,
+                    minLines: 1,
+                    maxLines: 3,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.send,
+                    decoration: InputDecoration(
+                      labelText: 'Recent values (comma-separated)',
+                      hintText: _forecastModelInfo?.window != null
+                          ? 'Last ${_forecastModelInfo!.window} values, e.g. 12, 15, 14, …'
+                          : 'e.g. 12, 15, 14, 18, …',
+                      border: const OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _predictForecast(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _forecastBusy ? null : _predictForecast,
+                  icon: const Icon(Icons.show_chart),
+                  label: Text(_forecastBusy ? 'Predicting…' : 'Predict'),
+                ),
+              ],
+            ),
+          )
+        else if (_audioMode)
           Padding(
             padding: const EdgeInsets.all(12),
             child: Row(

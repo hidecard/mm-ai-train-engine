@@ -28,18 +28,20 @@
 ///   char* mmte_train_audio_json(const char* input_json); // caller frees
 ///   char* mmte_predict_audio_json(const char* input_json); // caller frees
 ///   char* mmte_train_forecast_json(const char* input_json); // caller frees
+///   char* mmte_predict_forecast_json(const char* input_json); // caller frees
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
-/// pair and the forecast training entry point are looked up
+/// pair and the forecast train/predict pair are looked up
 /// optionally: an older native library without them still
 /// predicts, GGUF export reports unavailable (null) so the UI
 /// can point at JSON save, and text Q&A / text training / image
 /// training / image prediction / audio training / audio
-/// prediction / forecast training report unavailable so the UI
-/// can explain instead of failing silently. Text chat, text
-/// training, the image CNN, audio classification and forecast
-/// training have no pure-Dart fallback — they only run in Rust —
+/// prediction / forecast training / forecast prediction report
+/// unavailable so the UI can explain instead of failing
+/// silently. Text chat, text training, the image CNN, audio
+/// classification and forecast training/prediction have no
+/// pure-Dart fallback — they only run in Rust —
 /// so the Bot page keeps its MLP flow and the Train page keeps
 /// its CSV flow, each showing a clear message when the Rust
 /// build is absent.
@@ -95,6 +97,8 @@ typedef _PredictImageDart =
 typedef _TrainAudioNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _PredictAudioNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _TrainForecastNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _PredictForecastNative =
+    Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -171,6 +175,8 @@ class RustModelInfo {
     required this.isText,
     this.classes = const [],
     this.inputSize,
+    this.window,
+    this.horizon,
   });
 
   /// "text" | "mlp" | "image" | "audio" | "forecast".
@@ -193,6 +199,11 @@ class RustModelInfo {
   /// null.
   final int? inputSize;
 
+  /// Past values a forecast model looks at / next values it
+  /// forecasts, for forecast models; else null.
+  final int? window;
+  final int? horizon;
+
   /// True only for image (tiny CNN) models that can predict
   /// images.
   bool get isImage => kind == 'image';
@@ -201,8 +212,9 @@ class RustModelInfo {
   /// .wav files.
   bool get isAudio => kind == 'audio';
 
-  /// True only for forecast (time-series) models. They have no
-  /// Bot prediction mode; the forecast is shown on Train.
+  /// True only for forecast (time-series) models, which can
+  /// predict the next [horizon] values from the last [window]
+  /// values on the Bot page.
   bool get isForecast => kind == 'forecast';
 }
 
@@ -231,6 +243,8 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
   }
   final classesRaw = decoded['classes'];
   final inputSizeRaw = decoded['input_size'];
+  final windowRaw = decoded['window'];
+  final horizonRaw = decoded['horizon'];
   return RustModelInfo(
     kind: kind,
     name: name,
@@ -243,6 +257,8 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
           ]
         : const [],
     inputSize: inputSizeRaw is num ? inputSizeRaw.toInt() : null,
+    window: windowRaw is num && windowRaw > 0 ? windowRaw.toInt() : null,
+    horizon: horizonRaw is num && horizonRaw > 0 ? horizonRaw.toInt() : null,
   );
 }
 
@@ -1275,6 +1291,126 @@ Future<RustForecastTrainResult> trainForecastInIsolate(String inputJson) {
   });
 }
 
+/// Result of one forecast prediction
+/// (`mmte_predict_forecast_json`): on success [forecast] holds
+/// exactly [horizon] next values (original units) predicted
+/// from the last [window] recent values. On failure [error]
+/// says why.
+class RustForecastPredictResult {
+  const RustForecastPredictResult({
+    required this.forecast,
+    required this.window,
+    required this.horizon,
+  }) : error = null;
+
+  const RustForecastPredictResult.failure(String message)
+    : forecast = const [],
+      window = 0,
+      horizon = 0,
+      error = message;
+
+  /// Forecast values after the recent values, in order.
+  final List<double> forecast;
+
+  /// Past values the model looked at.
+  final int window;
+
+  /// How many next values were forecast ([forecast] length).
+  final int horizon;
+
+  final String? error;
+
+  bool get ok => error == null;
+}
+
+/// Encode one `mmte_predict_forecast_json` request:
+/// `{"gguf_b64":"...","values":[...]}` — the model crosses
+/// base64-encoded in the single JSON argument (the audio
+/// predict convention) and [values] are the recent values,
+/// oldest first. Pure function so the shape is unit-testable.
+String encodeForecastPredictRequest({
+  required Uint8List ggufBytes,
+  required List<double> values,
+}) {
+  return jsonEncode({'gguf_b64': base64Encode(ggufBytes), 'values': values});
+}
+
+/// Parse the JSON reply from `mmte_predict_forecast_json`
+/// (`{"ok":true,"forecast":[...],"window":W,"horizon":H}` or
+/// `{"ok":false,"error":"..."}`). Malformed replies, a forecast
+/// whose length is not the horizon, and non-finite numbers
+/// become an error result, never a crash. Pure, unit-testable.
+RustForecastPredictResult parseRustForecastPredictReply(String jsonText) {
+  const malformed = RustForecastPredictResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustForecastPredictResult.failure(
+      error is String ? error : 'forecast prediction failed in Rust engine',
+    );
+  }
+  final forecastRaw = decoded['forecast'];
+  final window = decoded['window'];
+  final horizon = decoded['horizon'];
+  if (forecastRaw is! List ||
+      forecastRaw.isEmpty ||
+      forecastRaw.any((v) => v is! num || !v.isFinite) ||
+      window is! num ||
+      window <= 0 ||
+      window % 1 != 0 ||
+      horizon is! num ||
+      horizon <= 0 ||
+      horizon % 1 != 0 ||
+      forecastRaw.length != horizon.toInt()) {
+    return malformed;
+  }
+  return RustForecastPredictResult(
+    forecast: [for (final v in forecastRaw) (v as num).toDouble()],
+    window: window.toInt(),
+    horizon: horizon.toInt(),
+  );
+}
+
+/// Forecast prediction engine for the Bot page. [RustEngine] is
+/// the real implementation (native library); widget tests
+/// inject a fake so forecast mode is testable without the
+/// library.
+abstract interface class ForecastEngine {
+  /// Chip label naming the engine that will predict.
+  String get label;
+
+  /// True when this engine build can actually predict forecasts
+  /// (the native library carries `mmte_predict_forecast_json`).
+  bool get canPredictForecast;
+
+  /// Validate/describe GGUF [modelBytes], or null when the file
+  /// is not a loadable Mm AI Train Engine model (or info is
+  /// unavailable in this build). See [modelInfoError] for detail.
+  RustModelInfo? modelInfo(Uint8List modelBytes);
+
+  /// Why [modelInfo] rejected [modelBytes], for display, or null
+  /// when there is no detail (valid model / info unavailable).
+  String? modelInfoError(Uint8List modelBytes);
+
+  /// Predict the next values from [values] (recent values,
+  /// oldest first; at least the model's window of them) with
+  /// the forecast GGUF in [modelBytes]. The model bytes are
+  /// passed on every call (the FFI surface is stateless), so
+  /// the caller keeps owning the file's bytes.
+  RustForecastPredictResult predictForecast(
+    Uint8List modelBytes,
+    List<double> values,
+  );
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -1303,7 +1439,12 @@ abstract interface class ChatEngine {
 }
 
 class RustEngine
-    implements ChatEngine, TextTrainEngine, ImageEngine, AudioEngine {
+    implements
+        ChatEngine,
+        TextTrainEngine,
+        ImageEngine,
+        AudioEngine,
+        ForecastEngine {
   RustEngine._(
     this._predict,
     this._free,
@@ -1318,6 +1459,7 @@ class RustEngine
     this._trainAudio,
     this._predictAudio,
     this._trainForecast,
+    this._predictForecast,
   ]);
 
   final _PredictNative _predict;
@@ -1365,6 +1507,12 @@ class RustEngine
   /// predates `mmte_train_forecast_json` (the Train page then
   /// explains forecast training needs a newer build).
   final _TrainForecastNative? _trainForecast;
+
+  /// Forecast prediction entry point; null when the loaded
+  /// library predates `mmte_predict_forecast_json` (the Bot
+  /// page then explains forecast prediction needs a newer
+  /// build).
+  final _PredictForecastNative? _predictForecast;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -1500,8 +1648,8 @@ class RustEngine
             predictImageFn = null;
           }
           // Optional: an older library without audio train/predict
-          // or forecast training still loads for the rest; those
-          // features report unavailable.
+          // or forecast train/predict still loads for the rest;
+          // those features report unavailable.
           _TrainAudioNative? trainAudioFn;
           try {
             trainAudioFn = lib
@@ -1529,6 +1677,15 @@ class RustEngine
           } catch (_) {
             trainForecastFn = null;
           }
+          _PredictForecastNative? predictForecastFn;
+          try {
+            predictForecastFn = lib
+                .lookupFunction<_PredictForecastNative, _PredictForecastNative>(
+                  'mmte_predict_forecast_json',
+                );
+          } catch (_) {
+            predictForecastFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -1543,6 +1700,7 @@ class RustEngine
             trainAudioFn,
             predictAudioFn,
             trainForecastFn,
+            predictForecastFn,
           );
           return _cached;
         } catch (_) {
@@ -1939,5 +2097,49 @@ class RustEngine
       );
     }
     return parseRustForecastTrainReply(reply);
+  }
+
+  /// True when this library build can predict forecasts.
+  @override
+  bool get canPredictForecast => _predictForecast != null && _modelInfo != null;
+
+  /// Predict the next values from [values] with the forecast
+  /// GGUF in [modelBytes] via Rust
+  /// (`mmte_predict_forecast_json`): the model crosses
+  /// base64-encoded in the single JSON argument, like audio
+  /// prediction. Synchronous native call, so the UI shows a
+  /// busy state before calling. Any failure is an error result
+  /// with a message the UI can show.
+  @override
+  RustForecastPredictResult predictForecast(
+    Uint8List modelBytes,
+    List<double> values,
+  ) {
+    final predictFn = _predictForecast;
+    if (predictFn == null) {
+      return const RustForecastPredictResult.failure(
+        'forecast prediction is unavailable in this Rust engine build',
+      );
+    }
+    if (modelBytes.isEmpty) {
+      return const RustForecastPredictResult.failure(
+        'forecast model file is empty',
+      );
+    }
+    if (values.isEmpty || values.any((v) => !v.isFinite)) {
+      return const RustForecastPredictResult.failure(
+        'recent values must be finite numbers',
+      );
+    }
+    final reply = _callJson(
+      predictFn,
+      encodeForecastPredictRequest(ggufBytes: modelBytes, values: values),
+    );
+    if (reply == null) {
+      return const RustForecastPredictResult.failure(
+        'Rust engine forecast prediction call failed',
+      );
+    }
+    return parseRustForecastPredictReply(reply);
   }
 }

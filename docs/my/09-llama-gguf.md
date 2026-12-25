@@ -100,26 +100,24 @@ training တုန်းက သုံးခဲ့တာနဲ့ မတူတဲ
 llama.cpp ထဲက punctuation များတဲ့ prompt တွေကို အနီးစပ်ဆုံးလို့
 သတ်မှတ်ပါ။
 
-### ရိုးသားတဲ့ အခြေအနေ — llama.cpp မှာ စစ်ဆေးမထားသေးပါ
+### အခြေအနေ — တကယ့် llama.cpp မှာ CI နဲ့ စစ်ဆေးပြီး
 
-Llama mode က အသစ်ဖြစ်ပြီး စမ်းသပ်ဆဲ (experimental) ဖြစ်ပါတယ်။
-GGUF layout က အောက်က ဇယားတွေထဲက မှတ်တမ်းတင်ထားတဲ့ `llama`
-architecture convention တွေကို လိုက်နာပြီး ဒီ engine က ကိုယ်ပိုင်
-llama file တွေကို round-trip လုပ်နိုင်ပါတယ် (train →
-generate/chat/serve/inspect/export၊ quantized export အပါအဝင်)။
-ဒါပေမဲ့ **ဒီ mode က file တစ်ခုမှ တကယ့် llama.cpp binary ထဲ
-ဖြတ်သန်း မrun ရသေးပါ** — အဲဒီ စစ်ဆေးမှု (greedy continuation က
-ဒီ engine နဲ့ token တစ်ခုချင်း ကိုက်ညီမှု၊ အောက်က "စစ်ဆေးနည်း"
-ကို ကြည့်ပါ) က ကျန်နေသေးလို့ "llama.cpp က run နိုင်ပါတယ်" ဆိုတာက
-layout ကိုက်ညီတဲ့ ဒီဇိုင်းရည်မှန်းချက်ဖြစ်ပြီး စမ်းသပ်ပြီးသား
-ကြေညာချက် မဟုတ်ပါ။ llama.cpp က file တစ်ခုကို ငြင်းပယ်ရင်
-ဒါမှမဟုတ် မတူညီစွာ ဖြေရင် llama.cpp version နဲ့ command အတိအကျ
-ပါတဲ့ bug report ကို လိုချင်ပါတယ်။
+v1.4 ကစပြီး ဒါက စမ်းသပ်ပြီးသား ကြေညာချက်ပါ — `llama-cpp-verify`
+CI job က llama.cpp (master, CPU) ကို source ကနေ build လုပ်ပြီး
+ဒီ engine နဲ့ train ထားတဲ့ tiny `--arch llama` model ရဲ့ GGUF ကို
+တကယ့် `llama-cli` မှာ run ပါတယ်။ v1.3 tree မှာ ပထမဆုံး အောင်မြင်ခဲ့ပြီး
+(CI run #102) အခု required gate ဖြစ်ပါတယ် (`continue-on-error` မရှိ)။
 
-ဒီ section အောက်က အရာအားလုံးက မူရင်း spike မှတ်တမ်းပါ —
-default `mmte-gpt` architecture ကို ဘာကြောင့် ပြောင်းလို့ မရလဲ၊
-llama mode ကို တည်ဆောက်ခဲ့တဲ့ metadata/tensor လိုအပ်ချက် အတိအကျနဲ့
-စစ်ဆေးမှု လုပ်ထုံးလုပ်နည်း ဖြစ်ပါတယ်။
+ကျန်နေသေးတဲ့ ရိုးသားတဲ့ ကန့်သတ်ချက်များ:
+
+- Model တွေက **tiny** ပါ (CPU) — llama.cpp run လို့ရတိုင်း LLM မဟုတ်ပါ။
+- **Tokenizer chunking** က llama.cpp ရဲ့ GPT-2 pre-tokenizer regex နဲ့
+  ကွာပါတယ် — စကားလုံးအလွတ်/space တူပေမဲ့ punctuation များတဲ့ prompt
+  တွေမှာ token ကွာနိုင်ပါတယ်။
+- အပြင်က **foreign** llama GGUF import ကို ဒီဇိုင်းအရ ငြင်းပါတယ် —
+  ဒီ mode က ဒီမှာ train ထားတဲ့ model တွေအတွက်ပါ။
+
+ဒီ section အောက်က အရာအားလုံးက မူရင်း spike မှတ်တမ်းပါ။
 
 ## `mmte-gpt` model များအတွက် ရလဒ် (အရင်ဆုံး ဒါကို ဖတ်ပါ)
 
@@ -406,7 +404,7 @@ greedy output ကို token တစ်ခုချင်း နှိုင်�
 ပြောင်းပြီး retrain လုပ်ပါ)။ A ထက် တန်ဖိုး နည်းပါတယ် — legacy
 architecture ဖြစ်ပြီး `llama` လည်း မဟုတ်သေးပါ။
 
-## llama.cpp မှာ စစ်ဆေးနည်း (ကျန်နေသေးသည်)
+## llama.cpp မှာ စစ်ဆေးနည်း (အခု CI မှာ အလိုအလျောက်)
 
 ```sh
 # 1. ဒီ engine၊ greedy၊ llama GGUF ကိုယ်တိုင်ပေါ်မှာ:
@@ -428,13 +426,11 @@ error နဲ့ fail ဖြစ်ပါတယ်။ မျှော်လင့�
 
 ## ရိုးသားတဲ့ ကန့်သတ်ချက်များ
 
-- Development environment မှာ llama.cpp install လုပ်မထားပါ။
-  Spike file ရော llama-mode file ရော တစ်ခုမှ သူ့ထဲ ဖြတ်သန်း
-  မrun ရသေးပါ။ အပေါ်က metadata key များ၊ tensor နာမည်များနဲ့
-  token-type တန်ဖိုးတွေဟာ မှတ်တမ်းတင်ထားတဲ့ convention တွေ
-  ဖြစ်ပြီး pin လုပ်ထားတဲ့ llama.cpp release တစ်ခုနဲ့
-  ပြန်စစ်ဆေးရမှာ ဖြစ်ပါတယ်။ အပေါ်က greedy နှိုင်းယှဉ်မှု
-  မအောင်မြင်သေးသရွေ့ llama mode က စမ်းသပ်ဆဲ ဖြစ်ပါတယ်။
+- Llama-mode file တွေကို llama.cpp master CPU build နဲ့ CI မှာ
+  စစ်ဆေးထားပါတယ် (v1.3 tree run #102 ပထမဆုံး အောင်၊ v1.4 ကစပြီး
+  required gate)။ ဒါက plain prompt တွေမှာ load + run ကို သက်သေပြတာ
+  ဖြစ်ပြီး punctuation များတဲ့ prompt တွေမှာ token တစ်ခုချင်း
+  တူညီမှုကိုတော့ မဟုတ်ပါ (tokenizer chunking ကန့်သတ်ချက်)။
 - Compat report က `mmte-gpt` model တွေအတွက် blocker တွေကို တိုင်းတာတာပါ။ ဘာကိုမှ
   approximate လုပ်တာ၊ distill လုပ်တာ၊ တစ်စိတ်တစ်ပိုင်း
   ပြောင်းတာမျိုး မလုပ်ပါ။

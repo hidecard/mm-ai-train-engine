@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mm AI Train Engine — WASM browser demo</title>
+<meta name="description" content="Train a tiny MLP on pasted CSV and a tiny GPT on pasted text, entirely in your browser. Pure Rust compiled to WebAssembly, no server, no API key.">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --surface: #ffffff; --text: #16181d; --muted: #5b6270;
+    --border: #d8dce3; --accent: #0b6e4f; --accent-text: #ffffff;
+    --code-bg: #eef0f3; --error: #b3261e; --ok: #0b6e4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121418; --surface: #1b1e24; --text: #e8eaee; --muted: #9aa2b1;
+      --border: #333945; --accent: #2ea37c; --accent-text: #0c1512;
+      --code-bg: #23272f; --error: #f28b82; --ok: #5fd3a5;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 880px; margin: 0 auto; padding: 20px 16px 56px; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 8px 0 6px; }
+  h2 { font-size: 1.2rem; margin: 0 0 6px; }
+  p { margin: 6px 0; }
+  .muted { color: var(--muted); }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px; margin: 18px 0;
+  }
+  textarea, input, select {
+    width: 100%; padding: 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: var(--surface); color: var(--text);
+    font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  textarea { min-height: 150px; resize: vertical; }
+  label { display: block; font-size: .85rem; color: var(--muted); margin: 10px 0 4px; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+  button {
+    appearance: none; border: 0; border-radius: 8px; cursor: pointer;
+    background: var(--accent); color: var(--accent-text);
+    font: 600 15px system-ui, sans-serif; padding: 11px 18px; margin-top: 14px;
+  }
+  button.secondary {
+    background: transparent; color: var(--accent);
+    border: 1px solid var(--accent); margin-left: 8px;
+  }
+  button:disabled { opacity: .55; cursor: wait; }
+  .status { margin-top: 12px; font-size: .92rem; }
+  .status.error { color: var(--error); }
+  .status.ok { color: var(--ok); }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 10px 0; font-size: .94rem; }
+  .stats b { font-variant-numeric: tabular-nums; }
+  .table-wrap { overflow-x: auto; margin-top: 10px; }
+  table { border-collapse: collapse; font-size: .9rem; min-width: 320px; }
+  th, td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; }
+  th { background: var(--code-bg); }
+  svg.chart { width: 100%; height: 140px; display: block; margin-top: 8px; }
+  .output {
+    white-space: pre-wrap; word-break: break-word; background: var(--code-bg);
+    border-radius: 8px; padding: 12px; margin-top: 10px;
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: .92em; }
+  ul { padding-left: 20px; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mm AI Train Engine — browser demo</h1>
+  <p>The real engine (pure Rust, std only, zero crates) compiled to
+  WebAssembly. Train a tiny neural net on pasted CSV and a tiny GPT on
+  pasted text, <b>entirely in this tab</b> — no server, no API key, your
+  data never leaves the browser.</p>
+  <p class="muted" id="engine-info">Loading <code>mm_ai_train_engine.wasm</code>…</p>
+
+  <section class="card" aria-labelledby="csv-h">
+    <h2 id="csv-h">1. Train an MLP on CSV</h2>
+    <p class="muted">Header row required. Every column except the last is a
+    numeric feature; the last column is the label (classification) or target
+    (regression). Features are standardized before training.</p>
+    <label for="csv-input">CSV data</label>
+    <textarea id="csv-input" spellcheck="false"></textarea>
+    <div class="row">
+      <div><label for="csv-mode">Task</label>
+        <select id="csv-mode">
+          <option value="0" selected>Auto-detect</option>
+          <option value="1">Classification</option>
+          <option value="2">Regression</option>
+        </select></div>
+      <div><label for="csv-epochs">Epochs</label>
+        <input id="csv-epochs" type="number" value="200" min="1" max="2000"></div>
+      <div><label for="csv-lr">Learning rate</label>
+        <input id="csv-lr" type="number" value="0.03" min="0.0001" max="0.5" step="0.005"></div>
+      <div><label for="csv-hidden">Hidden units</label>
+        <input id="csv-hidden" type="number" value="32" min="4" max="128"></div>
+    </div>
+    <button id="csv-train" disabled>Train MLP</button>
+    <button id="csv-sample" class="secondary" type="button">Load sample CSV</button>
+    <div class="status" id="csv-status" role="status"></div>
+    <div id="csv-result"></div>
+  </section>
+
+  <section class="card" aria-labelledby="gpt-h">
+    <h2 id="gpt-h">2. Train a tiny GPT on text</h2>
+    <p class="muted">A real decoder-only Transformer (2 layers, d_model 32,
+    context 32) with a byte-level BPE tokenizer learned from your text.
+    It is <b>tiny</b> — expect it to memorize phrases and style from a small
+    paste, not to chat like a large model. Training runs synchronously and
+    can pause the tab for several seconds.</p>
+    <label for="gpt-input">Training text</label>
+    <textarea id="gpt-input" spellcheck="false"></textarea>
+    <div class="row">
+      <div><label for="gpt-epochs">Epochs</label>
+        <input id="gpt-epochs" type="number" value="15" min="1" max="80"></div>
+      <div><label for="gpt-lr">Learning rate</label>
+        <input id="gpt-lr" type="number" value="0.005" min="0.0001" max="0.05" step="0.001"></div>
+    </div>
+    <button id="gpt-train" disabled>Train tiny GPT</button>
+    <button id="gpt-sample" class="secondary" type="button">Load sample text</button>
+    <div class="status" id="gpt-status" role="status"></div>
+    <div id="gpt-result"></div>
+
+    <label for="gen-prompt">Prompt (the model continues this)</label>
+    <input id="gen-prompt" type="text" value="The cat">
+    <div class="row">
+      <div><label for="gen-tokens">Max new tokens</label>
+        <input id="gen-tokens" type="number" value="80" min="1" max="256"></div>
+      <div><label for="gen-temp">Temperature (0 = greedy)</label>
+        <input id="gen-temp" type="number" value="0.8" min="0" max="2" step="0.1"></div>
+    </div>
+    <button id="gen-run" disabled>Generate</button>
+    <div class="status" id="gen-status" role="status"></div>
+    <div id="gen-result"></div>
+  </section>
+
+  <section class="card" aria-labelledby="limits-h">
+    <h2 id="limits-h">Honest limits</h2>
+    <ul>
+      <li><b>Demo caps, enforced with errors (never silent truncation):</b>
+        CSV ≤ 256 KB, ≤ 5,000 rows, ≤ 32 features, ≤ 64 classes;
+        text ≤ 64 KB; prompt ≤ 4 KB. Work budgets cap rows×epochs and
+        tokens×epochs so a run stays in the seconds range.</li>
+      <li><b>Synchronous:</b> training blocks this tab's UI thread while it
+        runs. Bigger training belongs to the native CLI / app, which train
+        larger models much faster.</li>
+      <li><b>Metrics are on the training rows themselves</b> (no held-out
+        split), so accuracy/RMSE show fit, not generalization.</li>
+      <li><b>The GPT is ~50k parameters</b> learning from at most 64 KB of
+        text. It memorizes; it does not understand, and it will produce
+        broken words and mixed scripts, especially early in training.</li>
+      <li><b>Nothing is saved.</b> Reloading the page discards both models.
+        Nothing is uploaded anywhere — there is no server side at all.</li>
+      <li>The <code>.wasm</code> is the whole engine crate (~0.9 MB); the
+        browser exports are a thin shell over the same
+        <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>
+        modules the CLI uses.</li>
+    </ul>
+  </section>
+</main>
+
+<script>
+"use strict";
+// Hand-written glue for src/wasm.rs — no wasm-bindgen. Protocol:
+// alloc a buffer, copy UTF-8 in, call an mmte_wasm_* op, read the JSON
+// result from the static output buffer, free the input buffer.
+let ex = null; // wasm exports
+const enc = new TextEncoder(), dec = new TextDecoder();
+const $ = id => document.getElementById(id);
+
+async function loadEngine() {
+  const url = "mm_ai_train_engine.wasm";
+  let instance;
+  try {
+    ({ instance } = await WebAssembly.instantiateStreaming(fetch(url), {}));
+  } catch (_) {
+    const buf = await (await fetch(url)).arrayBuffer();
+    ({ instance } = await WebAssembly.instantiate(buf, {}));
+  }
+  ex = instance.exports;
+  const info = callNoArg("mmte_wasm_version");
+  $("engine-info").textContent =
+    `${info.engine} v${info.version} · WASM demo · caps: CSV ≤ ${info.caps.csv_bytes / 1024} KB / ` +
+    `${info.caps.csv_rows} rows · text ≤ ${info.caps.text_bytes / 1024} KB · ` +
+    `GPT d_model ${info.gpt.d_model}, ${info.gpt.n_layer} layers, context ${info.gpt.context}`;
+  for (const id of ["csv-train", "gpt-train", "gen-run"]) $(id).disabled = false;
+}
+
+function readOutput() {
+  // Re-read memory.buffer every time: growth detaches the old buffer.
+  const bytes = new Uint8Array(ex.memory.buffer, ex.mmte_wasm_output_ptr(), ex.mmte_wasm_output_len());
+  return JSON.parse(dec.decode(bytes.slice()));
+}
+function callNoArg(fn) { ex[fn](); return readOutput(); }
+function callWithText(fn, text, ...args) {
+  const data = enc.encode(text);
+  const ptr = ex.mmte_wasm_alloc(data.length);
+  if (!ptr && data.length) throw new Error("wasm allocation failed");
+  try {
+    new Uint8Array(ex.memory.buffer, ptr, data.length).set(data);
+    ex[fn](ptr, data.length, ...args);
+    return readOutput();
+  } finally {
+    ex.mmte_wasm_free(ptr, data.length);
+  }
+}
+
+// Run a blocking wasm call after letting the "training…" status paint.
+function runBlocking(button, statusEl, busyText, work) {
+  button.disabled = true;
+  statusEl.className = "status";
+  statusEl.textContent = busyText;
+  setTimeout(() => {
+    const t0 = performance.now();
+    try {
+      work((performance.now() - t0) / 1000);
+    } catch (e) {
+      statusEl.className = "status error";
+      statusEl.textContent = "Failed: " + (e && e.message ? e.message : e);
+    } finally {
+      button.disabled = false;
+    }
+  }, 30);
+}
+
+function lossChart(history) {
+  if (!history || history.length < 2) return "";
+  const w = 800, h = 140, pad = 6;
+  const maxEpoch = history[history.length - 1][0];
+  const maxLoss = Math.max(...history.map(p => p[1])) || 1;
+  const pts = history.map(([e, l]) =>
+    `${(pad + (w - 2 * pad) * e / maxEpoch).toFixed(1)},${(h - pad - (h - 2 * pad) * l / maxLoss).toFixed(1)}`
+  ).join(" ");
+  return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img"
+    aria-label="Loss curve from ${history[0][1]} to ${history[history.length - 1][1]}">
+    <polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2"/></svg>
+    <p class="muted">Loss: ${history[0][1]} (epoch ${history[0][0]}) → ${history[history.length - 1][1]} (epoch ${maxEpoch})</p>`;
+}
+const esc = s => String(s).replace(/[&<>"']/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ---- CSV / MLP ----
+function sampleCsv() {
+  let seed = 42;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const centers = [[-2, -2, "alpha"], [2, -1, "beta"], [0, 2.5, "gamma"]];
+  let out = "x1,x2,label\n";
+  for (let i = 0; i < 90; i++) {
+    const c = centers[i % 3];
+    out += `${(c[0] + rnd() - 0.5).toFixed(3)},${(c[1] + rnd() - 0.5).toFixed(3)},${c[2]}\n`;
+  }
+  return out;
+}
+$("csv-sample").addEventListener("click", () => { $("csv-input").value = sampleCsv(); });
+$("csv-input").value = sampleCsv();
+
+$("csv-train").addEventListener("click", () => {
+  runBlocking($("csv-train"), $("csv-status"), "Training MLP in your browser…", () => {
+    const t0 = performance.now();
+    const r = callWithText("mmte_wasm_train_csv", $("csv-input").value,
+      Number($("csv-epochs").value) || 200,
+      Number($("csv-lr").value) || 0.03,
+      Number($("csv-mode").value),
+      Number($("csv-hidden").value) || 32);
+    const secs = ((performance.now() - t0) / 1000).toFixed(2);
+    if (!r.ok) {
+      $("csv-status").className = "status error";
+      $("csv-status").textContent = r.error;
+      $("csv-result").innerHTML = "";
+      return;
+    }
+    $("csv-status").className = "status ok";
+    $("csv-status").textContent = `Trained in ${secs}s, entirely in this tab.`;
+    const metric = r.task === "classification"
+      ? `<span>training accuracy <b>${(r.accuracy * 100).toFixed(1)}%</b></span>`
+      : `<span>training RMSE <b>${r.rmse}</b> (original units)</span>`;
+    const rows = r.predictions.map(p => {
+      const prob = p.probabilities
+        ? `<td>${p.probabilities.map(x => x.toFixed(3)).join(" / ")}</td>` : "";
+      return `<tr><td>${p.row}</td><td>${esc(p.actual)}</td><td>${esc(p.predicted)}</td>${prob}</tr>`;
+    }).join("");
+    $("csv-result").innerHTML = `
+      <div class="stats">
+        <span>task <b>${esc(r.task)}</b></span>
+        <span>rows <b>${r.rows}</b></span>
+        <span>features <b>${r.feature_names.map(esc).join(", ")}</b></span>
+        <span>${r.task === "classification" ? "classes" : "target"} <b>${
+          r.classes ? r.classes.map(esc).join(", ") : esc(r.target_name)}</b></span>
+        <span>params <b>${r.params}</b></span>
+        ${metric}
+      </div>
+      ${lossChart(r.loss_history)}
+      <div class="table-wrap"><table>
+        <tr><th>row</th><th>actual</th><th>predicted</th>${
+          r.task === "classification" ? "<th>probabilities</th>" : ""}</tr>
+        ${rows}
+      </table></div>
+      <p class="muted">First ${r.predictions.length} training rows. Accuracy/RMSE
+      are measured on the training data itself — fit, not generalization.</p>`;
+  });
+});
+
+// ---- GPT ----
+const SAMPLE_TEXT = [
+  "The cat sat on the mat. The dog sat on the mat.",
+  "The cat ate the fish. The dog ate the rice.",
+  "Yangon is a city in Myanmar. Mandalay is a city in Myanmar.",
+  "The engine learns from data. The engine trains a model.",
+  "A model learns patterns from examples. A model predicts new answers.",
+  "Training needs data. Training needs time. Training needs patience.",
+].join("\n").repeat(4);
+$("gpt-sample").addEventListener("click", () => { $("gpt-input").value = SAMPLE_TEXT; });
+$("gpt-input").value = SAMPLE_TEXT;
+
+$("gpt-train").addEventListener("click", () => {
+  runBlocking($("gpt-train"), $("gpt-status"),
+    "Training tiny GPT in your browser… the tab will pause until it finishes.", () => {
+    const t0 = performance.now();
+    const r = callWithText("mmte_wasm_train_gpt", $("gpt-input").value,
+      Number($("gpt-epochs").value) || 15,
+      Number($("gpt-lr").value) || 0.005);
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    if (!r.ok) {
+      $("gpt-status").className = "status error";
+      $("gpt-status").textContent = r.error;
+      $("gpt-result").innerHTML = "";
+      return;
+    }
+    $("gpt-status").className = "status ok";
+    $("gpt-status").textContent =
+      `Trained in ${secs}s. Now give it a prompt below and Generate.`;
+    $("gpt-result").innerHTML = `
+      <div class="stats">
+        <span>characters <b>${r.chars}</b></span>
+        <span>tokens <b>${r.tokens}</b></span>
+        <span>vocab <b>${r.vocab_size}</b> (${r.merges} BPE merges)</span>
+        <span>params <b>${r.params}</b></span>
+        <span>final loss <b>${r.final_loss}</b></span>
+      </div>
+      ${lossChart(r.loss_history)}`;
+  });
+});
+
+$("gen-run").addEventListener("click", () => {
+  runBlocking($("gen-run"), $("gen-status"), "Generating…", () => {
+    const r = callWithText("mmte_wasm_generate", $("gen-prompt").value,
+      Number($("gen-tokens").value) || 80,
+      Number($("gen-temp").value));
+    if (!r.ok) {
+      $("gen-status").className = "status error";
+      $("gen-status").textContent = r.error;
+      $("gen-result").innerHTML = "";
+      return;
+    }
+    $("gen-status").className = "status ok";
+    $("gen-status").textContent = `Generated ${r.generated_tokens} tokens.`;
+    $("gen-result").innerHTML =
+      `<div class="output"><b>${esc(r.prompt)}</b>${esc(r.completion)}</div>`;
+  });
+});
+
+loadEngine().catch(e => {
+  $("engine-info").textContent =
+    "Could not load mm_ai_train_engine.wasm (" + e.message + "). " +
+    "Build it first — see web/README.md — and serve this folder over HTTP.";
+});
+</script>
+</body>
+</html>

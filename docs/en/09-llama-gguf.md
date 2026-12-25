@@ -87,26 +87,36 @@ by its own regex (for example `hello,world` is one chunk in training
 but three pieces under the GPT-2 regex). For plain words and spaces
 the two agree, but for some inputs llama.cpp may feed the model
 different token ids than training used. Treat punctuation-heavy
-prompts in llama.cpp as approximate until this is measured against a
-real llama.cpp build.
+prompts in llama.cpp as approximate: CI verification (below) runs
+plain prompts, it does not prove token-for-token identity on
+punctuation-heavy input.
 
-### Honest status: not yet verified in llama.cpp
+### Status: verified in CI against real llama.cpp
 
-The llama mode is new and experimental. The GGUF layout follows the
-documented `llama`-architecture conventions in the tables below, and
-this engine round-trips its own llama files (train → generate/chat/
-serve/inspect/export, including quantized export). But **no file from
-this mode has been run through a real llama.cpp binary yet** — that
-verification (greedy continuation matching this engine token for
-token, see "How to verify" below) is still owed, so "llama.cpp runs
-it" is a design goal with the layout to match, not a tested claim. If
-llama.cpp rejects a file or answers differently, that is a bug report
-we want, with the llama.cpp version and the exact command.
+Since v1.4 this is a tested claim, not a design goal: the
+`llama-cpp-verify` CI job builds llama.cpp (master, CPU) from source,
+trains a tiny `--arch llama` model with this engine, and runs the
+resulting GGUF in the real `llama-cli`. It first passed on the v1.3
+tree (CI run #102, job 3m57s) and the job is now a required gate
+(no `continue-on-error`). This engine also round-trips its own llama
+files (train → generate/chat/serve/inspect/export, quantized export,
+tied embeddings omitting `output.weight`).
+
+Honest caveats that remain:
+
+- Models are **tiny** (CPU, ~hundreds of thousands of parameters) —
+  llama.cpp running the file does not make it an LLM.
+- **Tokenizer chunking** differs from llama.cpp's GPT-2 pre-tokenizer
+  regex (above): plain words/spaces agree, punctuation-heavy prompts
+  may tokenize differently in llama.cpp than in training.
+- Importing **foreign** llama GGUFs is refused by design (tiny caps +
+  our gpt2 byte-unicode tokenizer); this mode is for models trained
+  here, not for running downloaded LLMs.
 
 Everything below this section is the original spike record: why the
 default `mmte-gpt` architecture cannot be converted, the exact
 metadata/tensor requirements the llama mode was built against, and the
-verification procedure.
+verification procedure (now automated in CI).
 
 ## Verdict for `mmte-gpt` models (read this first)
 
@@ -314,7 +324,7 @@ option (below), not a claim.
 
 This is the mode documented at the top of this page. The original
 roadmap text is kept below as the design record; item 6 (verification
-against a real llama.cpp binary) is the part still owed. Add a second
+against a real llama.cpp binary) is now done in CI (`llama-cpp-verify`). Add a second
 text architecture that *is* llama-shaped from the first training step,
 then export is a pure rename/copy. Engine work:
 
@@ -364,7 +374,7 @@ difference (document it, or change our pre-tokenizer to the GPT-2
 regex and retrain). Lower value than A: legacy architecture, still not
 `llama`.
 
-## How to verify in llama.cpp (still owed)
+## How to verify in llama.cpp (now automated in CI)
 
 ```sh
 # 1. This engine, greedy, on the llama GGUF itself:
@@ -385,12 +395,11 @@ preferable to a file that loads and answers nonsense.
 
 ## Honest limits
 
-- llama.cpp is not installed in the development environment; no file
-  — spike or llama-mode — has been run through it yet. Metadata keys,
-  tensor names and token-type values above are the documented
-  conventions, to be re-verified against a pinned llama.cpp release.
-  Until the greedy comparison above passes, llama mode is
-  experimental.
+- Llama-mode files are verified in CI against a llama.cpp master CPU
+  build (first green on the v1.3 tree, run #102; required gate since
+  v1.4). That proves load + run on plain prompts, not token-for-token
+  identity on punctuation-heavy prompts (tokenizer chunking caveat),
+  and not compatibility with every llama.cpp version.
 - The compat report measures blockers for `mmte-gpt` models; it does
   not approximate, distill, or partially convert anything.
 - Existing `.gguf` files are unchanged: `mmte-gpt` exports are

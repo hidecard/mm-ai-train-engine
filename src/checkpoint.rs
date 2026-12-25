@@ -30,7 +30,10 @@
 //! exactly the old format and load as before; files with it still load
 //! through the plain loaders (which ignore the section), and the
 //! `*_with_resume` loaders return it. GGUF export does not carry resume
-//! state. See [`save_model_with_resume`].
+//! state. See [`save_model_with_resume`]. GPT/llama text training
+//! resumes from a separate MMTC checkpoint file instead
+//! ([`save_gpt_train_checkpoint`] / [`save_llama_train_checkpoint`] /
+//! [`load_text_train_checkpoint`]).
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -400,37 +403,7 @@ fn write_resume_section(buf: &mut Vec<u8>, resume: &ResumeState, params: &[Param
     }
     body.push(resume.schedule.is_some() as u8);
     if let Some(schedule) = &resume.schedule {
-        match *schedule {
-            LrSchedule::Constant => body.push(0),
-            LrSchedule::Cosine {
-                total_steps,
-                min_lr_ratio,
-            } => {
-                body.push(1);
-                body.extend_from_slice(&total_steps.to_le_bytes());
-                body.extend_from_slice(&min_lr_ratio.to_le_bytes());
-            }
-            LrSchedule::WarmupCosine {
-                warmup_steps,
-                total_steps,
-                min_lr_ratio,
-            } => {
-                body.push(2);
-                body.extend_from_slice(&warmup_steps.to_le_bytes());
-                body.extend_from_slice(&total_steps.to_le_bytes());
-                body.extend_from_slice(&min_lr_ratio.to_le_bytes());
-            }
-            LrSchedule::Step {
-                step_size,
-                gamma,
-                min_lr_ratio,
-            } => {
-                body.push(3);
-                body.extend_from_slice(&step_size.to_le_bytes());
-                body.extend_from_slice(&gamma.to_le_bytes());
-                body.extend_from_slice(&min_lr_ratio.to_le_bytes());
-            }
-        }
+        write_schedule(&mut body, schedule);
     }
     body.push(resume.grad_clip.is_some() as u8);
     if let Some(grad_clip) = resume.grad_clip {
@@ -454,39 +427,169 @@ fn write_resume_section(buf: &mut Vec<u8>, resume: &ResumeState, params: &[Param
     }
     body.push(resume.adamw.is_some() as u8);
     if let Some(adamw) = &resume.adamw {
-        for value in [
-            adamw.lr,
-            adamw.beta1,
-            adamw.beta2,
-            adamw.eps,
-            adamw.weight_decay,
-        ] {
-            body.extend_from_slice(&value.to_le_bytes());
-        }
-        body.extend_from_slice(&adamw.t.to_le_bytes());
-        // Moment buffers are stored with parameter names so a resume
-        // section can never be silently applied to a different model.
-        // A never-stepped optimizer has no buffers; store zero params.
-        if adamw.m.is_empty() {
-            body.extend_from_slice(&0u32.to_le_bytes());
-        } else {
-            body.extend_from_slice(&(params.len() as u32).to_le_bytes());
-            for (i, param) in params.iter().enumerate() {
-                write_string(&mut body, &param.name);
-                body.extend_from_slice(&(param.numel() as u32).to_le_bytes());
-                for &v in &adamw.m[i] {
-                    body.extend_from_slice(&v.to_le_bytes());
-                }
-                for &v in &adamw.v[i] {
-                    body.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
+        write_adamw(&mut body, adamw, params);
     }
     buf.extend_from_slice(RESUME_MAGIC);
     buf.extend_from_slice(&RESUME_VERSION.to_le_bytes());
     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
     buf.extend_from_slice(&body);
+}
+
+/// Schedule encoding shared by the MLP resume section and the text
+/// training checkpoint: tag u8 (0 constant, 1 cosine,
+/// 2 warmup-cosine, 3 step) + that variant's fields.
+fn write_schedule(buf: &mut Vec<u8>, schedule: &LrSchedule) {
+    match *schedule {
+        LrSchedule::Constant => buf.push(0),
+        LrSchedule::Cosine {
+            total_steps,
+            min_lr_ratio,
+        } => {
+            buf.push(1);
+            buf.extend_from_slice(&total_steps.to_le_bytes());
+            buf.extend_from_slice(&min_lr_ratio.to_le_bytes());
+        }
+        LrSchedule::WarmupCosine {
+            warmup_steps,
+            total_steps,
+            min_lr_ratio,
+        } => {
+            buf.push(2);
+            buf.extend_from_slice(&warmup_steps.to_le_bytes());
+            buf.extend_from_slice(&total_steps.to_le_bytes());
+            buf.extend_from_slice(&min_lr_ratio.to_le_bytes());
+        }
+        LrSchedule::Step {
+            step_size,
+            gamma,
+            min_lr_ratio,
+        } => {
+            buf.push(3);
+            buf.extend_from_slice(&step_size.to_le_bytes());
+            buf.extend_from_slice(&gamma.to_le_bytes());
+            buf.extend_from_slice(&min_lr_ratio.to_le_bytes());
+        }
+    }
+}
+
+fn read_schedule(cursor: &mut Cursor) -> Result<LrSchedule> {
+    Ok(match cursor.u8()? {
+        0 => LrSchedule::Constant,
+        1 => LrSchedule::Cosine {
+            total_steps: cursor.u64()?,
+            min_lr_ratio: cursor.f32()?,
+        },
+        2 => LrSchedule::WarmupCosine {
+            warmup_steps: cursor.u64()?,
+            total_steps: cursor.u64()?,
+            min_lr_ratio: cursor.f32()?,
+        },
+        3 => LrSchedule::Step {
+            step_size: cursor.u64()?,
+            gamma: cursor.f32()?,
+            min_lr_ratio: cursor.f32()?,
+        },
+        other => {
+            return Err(Error::Checkpoint(format!(
+                "unknown schedule tag {other} in checkpoint"
+            )))
+        }
+    })
+}
+
+/// AdamW encoding shared by the MLP resume section and the text
+/// training checkpoint: lr/beta1/beta2/eps/weight_decay f32, t u64,
+/// num_params u32 (0 for a never-stepped optimizer), then per param
+/// name string, numel u32, m numel*f32, v numel*f32. Moment buffers
+/// are stored with parameter names so a checkpoint can never be
+/// silently applied to a different model.
+fn write_adamw(buf: &mut Vec<u8>, adamw: &AdamWState, params: &[Param]) {
+    for value in [
+        adamw.lr,
+        adamw.beta1,
+        adamw.beta2,
+        adamw.eps,
+        adamw.weight_decay,
+    ] {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+    buf.extend_from_slice(&adamw.t.to_le_bytes());
+    if adamw.m.is_empty() {
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&(params.len() as u32).to_le_bytes());
+        for (i, param) in params.iter().enumerate() {
+            write_string(buf, &param.name);
+            buf.extend_from_slice(&(param.numel() as u32).to_le_bytes());
+            for &v in &adamw.m[i] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &adamw.v[i] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn read_adamw(cursor: &mut Cursor, params: &[Param]) -> Result<AdamWState> {
+    let lr = cursor.f32()?;
+    let beta1 = cursor.f32()?;
+    let beta2 = cursor.f32()?;
+    let eps = cursor.f32()?;
+    let weight_decay = cursor.f32()?;
+    let t = cursor.u64()?;
+    let num_params = cursor.u32()? as usize;
+    let (m, v) = if num_params == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        if num_params != params.len() {
+            return Err(Error::Checkpoint(format!(
+                "checkpoint adamw state has {num_params} params, model has {}",
+                params.len()
+            )));
+        }
+        let mut m = Vec::with_capacity(num_params);
+        let mut v = Vec::with_capacity(num_params);
+        for param in params {
+            let name = cursor.string()?;
+            if name != param.name {
+                return Err(Error::Checkpoint(format!(
+                    "checkpoint adamw param name mismatch: checkpoint has {name:?}, \
+                     model expects {:?}",
+                    param.name
+                )));
+            }
+            let numel = cursor.u32()? as usize;
+            if numel != param.numel() {
+                return Err(Error::Checkpoint(format!(
+                    "checkpoint adamw param {name} numel mismatch: checkpoint {numel}, \
+                     model {}",
+                    param.numel()
+                )));
+            }
+            let mut m_buf = Vec::with_capacity(numel);
+            for _ in 0..numel {
+                m_buf.push(cursor.f32()?);
+            }
+            let mut v_buf = Vec::with_capacity(numel);
+            for _ in 0..numel {
+                v_buf.push(cursor.f32()?);
+            }
+            m.push(m_buf);
+            v.push(v_buf);
+        }
+        (m, v)
+    };
+    Ok(AdamWState {
+        lr,
+        beta1,
+        beta2,
+        eps,
+        weight_decay,
+        t,
+        m,
+        v,
+    })
 }
 
 /// Read the optional resume section at the cursor. `Ok(None)` at clean
@@ -527,28 +630,7 @@ fn read_resume_section(cursor: &mut Cursor, params: &[Param]) -> Result<Option<R
         resume.base_lr = Some(cursor.f32()?);
     }
     if cursor.flag()? {
-        resume.schedule = Some(match cursor.u8()? {
-            0 => LrSchedule::Constant,
-            1 => LrSchedule::Cosine {
-                total_steps: cursor.u64()?,
-                min_lr_ratio: cursor.f32()?,
-            },
-            2 => LrSchedule::WarmupCosine {
-                warmup_steps: cursor.u64()?,
-                total_steps: cursor.u64()?,
-                min_lr_ratio: cursor.f32()?,
-            },
-            3 => LrSchedule::Step {
-                step_size: cursor.u64()?,
-                gamma: cursor.f32()?,
-                min_lr_ratio: cursor.f32()?,
-            },
-            other => {
-                return Err(Error::Checkpoint(format!(
-                    "unknown schedule tag {other} in resume section"
-                )))
-            }
-        });
+        resume.schedule = Some(read_schedule(cursor)?);
     }
     if cursor.flag()? {
         resume.grad_clip = Some(cursor.f32()?);
@@ -580,64 +662,7 @@ fn read_resume_section(cursor: &mut Cursor, params: &[Param]) -> Result<Option<R
         )?);
     }
     if cursor.flag()? {
-        let lr = cursor.f32()?;
-        let beta1 = cursor.f32()?;
-        let beta2 = cursor.f32()?;
-        let eps = cursor.f32()?;
-        let weight_decay = cursor.f32()?;
-        let t = cursor.u64()?;
-        let num_params = cursor.u32()? as usize;
-        let (m, v) = if num_params == 0 {
-            (Vec::new(), Vec::new())
-        } else {
-            if num_params != params.len() {
-                return Err(Error::Checkpoint(format!(
-                    "resume adamw state has {num_params} params, model has {}",
-                    params.len()
-                )));
-            }
-            let mut m = Vec::with_capacity(num_params);
-            let mut v = Vec::with_capacity(num_params);
-            for param in params {
-                let name = cursor.string()?;
-                if name != param.name {
-                    return Err(Error::Checkpoint(format!(
-                        "resume adamw param name mismatch: checkpoint has {name:?}, \
-                         model expects {:?}",
-                        param.name
-                    )));
-                }
-                let numel = cursor.u32()? as usize;
-                if numel != param.numel() {
-                    return Err(Error::Checkpoint(format!(
-                        "resume adamw param {name} numel mismatch: checkpoint {numel}, \
-                         model {}",
-                        param.numel()
-                    )));
-                }
-                let mut m_buf = Vec::with_capacity(numel);
-                for _ in 0..numel {
-                    m_buf.push(cursor.f32()?);
-                }
-                let mut v_buf = Vec::with_capacity(numel);
-                for _ in 0..numel {
-                    v_buf.push(cursor.f32()?);
-                }
-                m.push(m_buf);
-                v.push(v_buf);
-            }
-            (m, v)
-        };
-        resume.adamw = Some(AdamWState {
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            t,
-            m,
-            v,
-        });
+        resume.adamw = Some(read_adamw(cursor, params)?);
     }
     if cursor.pos != section_end {
         return Err(Error::Checkpoint(format!(
@@ -1666,7 +1691,7 @@ pub fn load_model_any_with_resume(
 // JSON twin: {"format": "mm-ai-train-engine-text-model", ...} with the
 // same fields; `.json` extension selects JSON, anything else binary.
 
-use crate::gpt::{Gpt, GptConfig};
+use crate::gpt::{validate_order, Gpt, GptConfig, GptTrainOptions, TextTrainState};
 use crate::tokenizer::Tokenizer;
 
 const TEXT_MODEL_MAGIC: &[u8; 4] = b"MMG1";
@@ -1701,8 +1726,20 @@ impl TextModelFile {
         Ok(tok)
     }
 
+    /// Whether this is a tied-embedding model (no `head.weight`
+    /// param; the output head reuses `tok_emb`). The param list is
+    /// the record, so binary/JSON/GGUF round-trips preserve it
+    /// without a format change.
+    pub fn tied_embeddings(&self) -> bool {
+        !self.params.iter().any(|p| p.name == "head.weight")
+    }
+
     pub fn to_gpt(&self) -> Result<Gpt> {
-        Gpt::from_params(self.config, self.params.clone())
+        Gpt::from_params_with_tied_embeddings(
+            self.config,
+            self.params.clone(),
+            self.tied_embeddings(),
+        )
     }
 }
 
@@ -2204,6 +2241,407 @@ pub fn llama_model_from_gguf(file: &crate::gguf::GgufFile) -> Result<LlamaModelF
     model.tokenizer()?;
     model.to_llama()?;
     Ok(model)
+}
+
+// ------------------------------------------- text training checkpoint
+//
+// Resume state for GPT/llama text training. GGUF cannot carry it
+// (and the MMG1 text model file is a finished-model format), so a
+// resumable run saves this separate binary checkpoint alongside the
+// model: `--checkpoint-out` writes it, `--resume` reads it.
+// Magic "MMTC", version 1 (little-endian):
+//   arch u8 (0 = gpt, 1 = llama)
+//   config: gpt   vocab_size, context, d_model, n_layer, n_head (u32
+//                 each), tied_embeddings u8
+//           llama vocab_size, context, d_model, n_layer, n_head,
+//                 n_kv_head, ffn_dim (u32 each), rope_theta f32,
+//                 rms_eps f32, tied_embeddings u8
+//   merges: u32 count, then (u32, u32) pairs (the tokenizer)
+//   params: as in write_params (names/shapes/data)
+//   epoch u64 (epochs completed)
+//   options: schedule (see write_schedule), base_lr f32,
+//            grad_clip f32, weight_decay f32, step u64
+//   rng: state u64, has_spare u8 [, spare_normal f32]
+//   order: u32 count, then count * u32 (sequence permutation of the
+//          last epoch; empty before the first)
+//   adamw: as in write_adamw (hyper-parameters, t, m/v per param)
+// The file must end exactly there; trailing bytes are rejected.
+// Loading validates the config, that the tokenizer vocab and the
+// params agree with the config (including tied-ness), the order
+// permutation, and the optimizer buffers against the params — a
+// corrupt or mismatched checkpoint is a clear error, never a
+// silently half-restored run.
+
+const TEXT_CKPT_MAGIC: &[u8; 4] = b"MMTC";
+const TEXT_CKPT_VERSION: u32 = 1;
+
+/// A resumable GPT training run: model + tokenizer + full
+/// [`TextTrainState`]. Rebuild with [`GptTrainCheckpoint::to_gpt`],
+/// then continue with
+/// [`Gpt::train_on_masked_sequences_with_state`] on the same
+/// sequences for a bit-identical continuation.
+#[derive(Debug, Clone)]
+pub struct GptTrainCheckpoint {
+    pub config: GptConfig,
+    pub tied_embeddings: bool,
+    /// Byte-BPE merges in rank order (the whole tokenizer).
+    pub merges: Vec<(usize, usize)>,
+    pub params: Vec<Param>,
+    pub state: TextTrainState,
+}
+
+impl GptTrainCheckpoint {
+    pub fn tokenizer(&self) -> Result<Tokenizer> {
+        check_tokenizer_vocab(&self.merges, self.config.vocab_size)
+    }
+
+    pub fn to_gpt(&self) -> Result<Gpt> {
+        Gpt::from_params_with_tied_embeddings(
+            self.config,
+            self.params.clone(),
+            self.tied_embeddings,
+        )
+    }
+}
+
+/// A resumable llama training run; the llama twin of
+/// [`GptTrainCheckpoint`]. Continue with
+/// [`Llama::train_on_masked_sequences_with_state`].
+#[derive(Debug, Clone)]
+pub struct LlamaTrainCheckpoint {
+    pub config: LlamaConfig,
+    /// Byte-BPE merges in rank order (the whole tokenizer).
+    pub merges: Vec<(usize, usize)>,
+    pub params: Vec<Param>,
+    pub state: TextTrainState,
+}
+
+impl LlamaTrainCheckpoint {
+    pub fn tokenizer(&self) -> Result<Tokenizer> {
+        check_tokenizer_vocab(&self.merges, self.config.vocab_size)
+    }
+
+    pub fn to_llama(&self) -> Result<Llama> {
+        Llama::from_params(self.config, self.params.clone())
+    }
+}
+
+/// A text training checkpoint of either architecture, as loaded by
+/// [`load_text_train_checkpoint`].
+#[derive(Debug, Clone)]
+pub enum TextTrainCheckpoint {
+    Gpt(GptTrainCheckpoint),
+    Llama(LlamaTrainCheckpoint),
+}
+
+impl TextTrainCheckpoint {
+    /// `"mmte"` for GPT, `"llama"` for llama (the `--arch` names).
+    pub fn arch(&self) -> &'static str {
+        match self {
+            TextTrainCheckpoint::Gpt(_) => "mmte",
+            TextTrainCheckpoint::Llama(_) => "llama",
+        }
+    }
+
+    pub fn tied_embeddings(&self) -> bool {
+        match self {
+            TextTrainCheckpoint::Gpt(ckpt) => ckpt.tied_embeddings,
+            TextTrainCheckpoint::Llama(ckpt) => ckpt.config.tied_embeddings,
+        }
+    }
+
+    pub fn merges(&self) -> &[(usize, usize)] {
+        match self {
+            TextTrainCheckpoint::Gpt(ckpt) => &ckpt.merges,
+            TextTrainCheckpoint::Llama(ckpt) => &ckpt.merges,
+        }
+    }
+
+    pub fn state(&self) -> &TextTrainState {
+        match self {
+            TextTrainCheckpoint::Gpt(ckpt) => &ckpt.state,
+            TextTrainCheckpoint::Llama(ckpt) => &ckpt.state,
+        }
+    }
+}
+
+fn check_tokenizer_vocab(merges: &[(usize, usize)], vocab_size: usize) -> Result<Tokenizer> {
+    let tok = Tokenizer::from_merges(merges.to_vec())?;
+    if tok.vocab_size() != vocab_size {
+        return Err(Error::Checkpoint(format!(
+            "tokenizer vocab {} does not match model vocab {vocab_size}",
+            tok.vocab_size()
+        )));
+    }
+    Ok(tok)
+}
+
+/// Validate a state against the params it will resume with, before
+/// writing (so a checkpoint this engine writes always loads).
+fn validate_text_state(state: &TextTrainState, params: &[Param]) -> Result<()> {
+    state.options.validate()?;
+    if !state.order.is_empty() {
+        validate_order(&state.order, state.order.len())?;
+    }
+    if let Some(spare) = state.rng.state().spare_normal {
+        if !spare.is_finite() {
+            return Err(Error::Checkpoint(
+                "train checkpoint rng spare_normal is not finite".into(),
+            ));
+        }
+    }
+    let mut scratch = crate::optim::AdamW::new(0.0);
+    scratch.restore_state(state.optimizer.state(), params)?;
+    Ok(())
+}
+
+fn write_text_state(buf: &mut Vec<u8>, state: &TextTrainState, params: &[Param]) {
+    buf.extend_from_slice(&state.epoch.to_le_bytes());
+    write_schedule(buf, &state.options.schedule);
+    buf.extend_from_slice(&state.options.base_lr.to_le_bytes());
+    buf.extend_from_slice(&state.options.grad_clip.to_le_bytes());
+    buf.extend_from_slice(&state.options.weight_decay.to_le_bytes());
+    buf.extend_from_slice(&state.options.step.to_le_bytes());
+    let rng = state.rng.state();
+    buf.extend_from_slice(&rng.state.to_le_bytes());
+    buf.push(rng.spare_normal.is_some() as u8);
+    if let Some(spare) = rng.spare_normal {
+        buf.extend_from_slice(&spare.to_le_bytes());
+    }
+    buf.extend_from_slice(&(state.order.len() as u32).to_le_bytes());
+    for &index in &state.order {
+        buf.extend_from_slice(&(index as u32).to_le_bytes());
+    }
+    write_adamw(buf, &state.optimizer.state(), params);
+}
+
+fn read_text_state(cursor: &mut Cursor, params: &[Param]) -> Result<TextTrainState> {
+    let epoch = cursor.u64()?;
+    let options = GptTrainOptions {
+        schedule: read_schedule(cursor)?,
+        base_lr: cursor.f32()?,
+        grad_clip: cursor.f32()?,
+        weight_decay: cursor.f32()?,
+        step: cursor.u64()?,
+    };
+    let rng_state = RngState {
+        state: cursor.u64()?,
+        spare_normal: if cursor.flag()? {
+            Some(cursor.f32()?)
+        } else {
+            None
+        },
+    };
+    let order_len = cursor.u32()? as usize;
+    let mut order = Vec::with_capacity(cursor.capped_capacity(order_len, 4));
+    for _ in 0..order_len {
+        order.push(cursor.u32()? as usize);
+    }
+    let adamw = read_adamw(cursor, params)?;
+    let mut optimizer = crate::optim::AdamW::new(0.0);
+    optimizer.restore_state(adamw, params)?;
+    let state = TextTrainState {
+        options,
+        optimizer,
+        rng: Rng::from_state(rng_state),
+        epoch,
+        order,
+    };
+    validate_text_state(&state, params)?;
+    Ok(state)
+}
+
+fn write_merges(buf: &mut Vec<u8>, merges: &[(usize, usize)]) {
+    buf.extend_from_slice(&(merges.len() as u32).to_le_bytes());
+    for &(a, b) in merges {
+        buf.extend_from_slice(&(a as u32).to_le_bytes());
+        buf.extend_from_slice(&(b as u32).to_le_bytes());
+    }
+}
+
+fn read_merges(cursor: &mut Cursor) -> Result<Vec<(usize, usize)>> {
+    let count = cursor.u32()? as usize;
+    let mut merges = Vec::with_capacity(cursor.capped_capacity(count, 8));
+    for _ in 0..count {
+        merges.push((cursor.u32()? as usize, cursor.u32()? as usize));
+    }
+    Ok(merges)
+}
+
+fn write_ckpt_file(path: &Path, buf: &[u8]) -> Result<()> {
+    create_parent_dirs(path)?;
+    let mut file = File::create(path)?;
+    file.write_all(buf)?;
+    Ok(())
+}
+
+/// Save a resumable GPT training checkpoint (weights + tokenizer +
+/// optimizer/RNG/schedule/order state) to `path`. This is a
+/// separate file from the finished model: GGUF and the MMG1/JSON
+/// model files do not carry resume state.
+pub fn save_gpt_train_checkpoint(
+    path: impl AsRef<Path>,
+    model: &Gpt,
+    merges: &[(usize, usize)],
+    state: &TextTrainState,
+) -> Result<()> {
+    let config = model.config();
+    check_tokenizer_vocab(merges, config.vocab_size)?;
+    validate_text_state(state, model.params())?;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(TEXT_CKPT_MAGIC);
+    buf.extend_from_slice(&TEXT_CKPT_VERSION.to_le_bytes());
+    buf.push(0); // arch: gpt
+    for value in [
+        config.vocab_size,
+        config.context,
+        config.d_model,
+        config.n_layer,
+        config.n_head,
+    ] {
+        buf.extend_from_slice(&(value as u32).to_le_bytes());
+    }
+    buf.push(model.tied_embeddings() as u8);
+    write_merges(&mut buf, merges);
+    write_params(&mut buf, model.params());
+    write_text_state(&mut buf, state, model.params());
+    write_ckpt_file(path.as_ref(), &buf)
+}
+
+/// Save a resumable llama training checkpoint; the llama twin of
+/// [`save_gpt_train_checkpoint`]. The finished llama model itself
+/// is GGUF (which cannot carry resume state), so this checkpoint
+/// is what `--resume` reads.
+pub fn save_llama_train_checkpoint(
+    path: impl AsRef<Path>,
+    model: &Llama,
+    merges: &[(usize, usize)],
+    state: &TextTrainState,
+) -> Result<()> {
+    let config = model.config();
+    check_tokenizer_vocab(merges, config.vocab_size)?;
+    validate_text_state(state, model.params())?;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(TEXT_CKPT_MAGIC);
+    buf.extend_from_slice(&TEXT_CKPT_VERSION.to_le_bytes());
+    buf.push(1); // arch: llama
+    for value in [
+        config.vocab_size,
+        config.context,
+        config.d_model,
+        config.n_layer,
+        config.n_head,
+        config.n_kv_head,
+        config.ffn_dim,
+    ] {
+        buf.extend_from_slice(&(value as u32).to_le_bytes());
+    }
+    buf.extend_from_slice(&config.rope_theta.to_le_bytes());
+    buf.extend_from_slice(&config.rms_eps.to_le_bytes());
+    buf.push(config.tied_embeddings as u8);
+    write_merges(&mut buf, merges);
+    write_params(&mut buf, model.params());
+    write_text_state(&mut buf, state, model.params());
+    write_ckpt_file(path.as_ref(), &buf)
+}
+
+/// Load a text training checkpoint saved by
+/// [`save_gpt_train_checkpoint`] / [`save_llama_train_checkpoint`].
+/// A model file (MMG1/JSON/GGUF) is refused with a pointer at
+/// `--checkpoint-out`: finished models carry no resume state.
+pub fn load_text_train_checkpoint(path: impl AsRef<Path>) -> Result<TextTrainCheckpoint> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    let mut cursor = Cursor {
+        bytes: &bytes,
+        pos: 0,
+    };
+    let magic = cursor.take(4).map_err(|_| {
+        Error::Checkpoint(format!(
+            "{} is not a text training checkpoint (too short); \
+             save one with train-text --checkpoint-out",
+            path.display()
+        ))
+    })?;
+    if magic != TEXT_CKPT_MAGIC {
+        return Err(Error::Checkpoint(format!(
+            "{} is not a text training checkpoint (bad magic); finished \
+             model files (bin/json/gguf) carry no resume state — save one \
+             with train-text --checkpoint-out",
+            path.display()
+        )));
+    }
+    let version = cursor.u32()?;
+    if version != TEXT_CKPT_VERSION {
+        return Err(Error::Checkpoint(format!(
+            "unsupported text training checkpoint version {version}"
+        )));
+    }
+    let checkpoint = match cursor.u8()? {
+        0 => {
+            let config = GptConfig {
+                vocab_size: cursor.u32()? as usize,
+                context: cursor.u32()? as usize,
+                d_model: cursor.u32()? as usize,
+                n_layer: cursor.u32()? as usize,
+                n_head: cursor.u32()? as usize,
+            };
+            config.validate()?;
+            let tied_embeddings = cursor.flag()?;
+            let merges = read_merges(&mut cursor)?;
+            let params = read_params(&mut cursor)?;
+            let state = read_text_state(&mut cursor, &params)?;
+            let ckpt = GptTrainCheckpoint {
+                config,
+                tied_embeddings,
+                merges,
+                params,
+                state,
+            };
+            ckpt.tokenizer()?;
+            ckpt.to_gpt()?;
+            TextTrainCheckpoint::Gpt(ckpt)
+        }
+        1 => {
+            let config = LlamaConfig {
+                vocab_size: cursor.u32()? as usize,
+                context: cursor.u32()? as usize,
+                d_model: cursor.u32()? as usize,
+                n_layer: cursor.u32()? as usize,
+                n_head: cursor.u32()? as usize,
+                n_kv_head: cursor.u32()? as usize,
+                ffn_dim: cursor.u32()? as usize,
+                rope_theta: cursor.f32()?,
+                rms_eps: cursor.f32()?,
+                tied_embeddings: cursor.flag()?,
+            };
+            config.validate()?;
+            let merges = read_merges(&mut cursor)?;
+            let params = read_params(&mut cursor)?;
+            let state = read_text_state(&mut cursor, &params)?;
+            let ckpt = LlamaTrainCheckpoint {
+                config,
+                merges,
+                params,
+                state,
+            };
+            ckpt.tokenizer()?;
+            ckpt.to_llama()?;
+            TextTrainCheckpoint::Llama(ckpt)
+        }
+        other => {
+            return Err(Error::Checkpoint(format!(
+                "text training checkpoint has unknown arch tag {other}"
+            )))
+        }
+    };
+    if cursor.pos != bytes.len() {
+        return Err(Error::Checkpoint(format!(
+            "{} trailing bytes after text training checkpoint",
+            bytes.len() - cursor.pos
+        )));
+    }
+    Ok(checkpoint)
 }
 
 /// Either kind of model file this engine saves.

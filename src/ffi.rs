@@ -7,8 +7,9 @@
 //! - [`mmte_predict_json`], [`mmte_chat_json`],
 //!   [`mmte_model_info_json`], [`mmte_train_text_json`],
 //!   [`mmte_train_image_json`], [`mmte_predict_image_json`],
-//!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`] and
-//!   [`mmte_train_forecast_json`] return
+//!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`],
+//!   [`mmte_train_forecast_json`] and
+//!   [`mmte_predict_forecast_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -1726,6 +1727,15 @@ const MAX_AUDIO_CLASSES: usize = 20;
 const MAX_TRAIN_AUDIO_FILES: usize = 500;
 const MAX_AUDIO_EPOCHS: usize = 300;
 const MAX_FORECAST_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Largest whole input JSON accepted by
+/// [`mmte_predict_forecast_json`]: the base64 GGUF model dominates
+/// (same ceiling as the audio predict request, whose model also
+/// crosses base64-encoded in the single JSON argument).
+const MAX_FORECAST_PREDICT_INPUT_BYTES: usize = 48 * 1024 * 1024;
+/// Most recent values accepted by [`mmte_predict_forecast_json`]
+/// (the same series-length ceiling forecast training uses; only
+/// the last `window` values are actually read).
+const MAX_FORECAST_PREDICT_VALUES: usize = 100_000;
 
 fn train_audio_inner(input_json: &str) -> Result<String, String> {
     if input_json.len() > MAX_AUDIO_TRAIN_INPUT_BYTES {
@@ -2058,6 +2068,106 @@ fn train_forecast_inner(input_json: &str) -> Result<String, String> {
 #[no_mangle]
 pub extern "C" fn mmte_train_forecast_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_train_forecast_json", train_forecast_inner)
+}
+
+fn predict_forecast_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_FORECAST_PREDICT_INPUT_BYTES {
+        return Err(format!(
+            "predict request is {} bytes, over the \
+             {MAX_FORECAST_PREDICT_INPUT_BYTES}-byte limit",
+            input_json.len()
+        ));
+    }
+    let value =
+        parse_json_document(input_json).map_err(|e| format!("predict request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("predict request: expected a JSON object".into()),
+    };
+    let gguf_b64 =
+        match object_field(entries, "gguf_b64").or_else(|| object_field(entries, "gguf_base64")) {
+            Some(Json::Str(s)) => s.as_str(),
+            _ => return Err("predict request: \"gguf_b64\" is required".into()),
+        };
+    // Canonical field is "values" (the recent values, oldest
+    // first); "recent" / "series" are accepted spellings, mirroring
+    // the gguf_b64/gguf_base64 alias above.
+    let value_items = match object_field(entries, "values")
+        .or_else(|| object_field(entries, "recent"))
+        .or_else(|| object_field(entries, "series"))
+    {
+        Some(Json::Arr(items)) if !items.is_empty() => items,
+        _ => return Err("predict request: \"values\" must be a non-empty array of numbers".into()),
+    };
+    if value_items.len() > MAX_FORECAST_PREDICT_VALUES {
+        return Err(format!(
+            "predict request: {} values, over the {MAX_FORECAST_PREDICT_VALUES}-value limit",
+            value_items.len()
+        ));
+    }
+    let mut values: Vec<f32> = Vec::with_capacity(value_items.len());
+    for (index, item) in value_items.iter().enumerate() {
+        match item {
+            Json::Num(n) if n.is_finite() && (*n as f32).is_finite() => values.push(*n as f32),
+            _ => {
+                return Err(format!(
+                    "predict request: \"values\"[{index}] must be a finite number"
+                ))
+            }
+        }
+    }
+    let gguf = base64_decode(gguf_b64, "model", MAX_MODEL_BYTES)?;
+    let (model, _arch) = any_model_from_gguf_bytes(&gguf)?;
+    let file = match model {
+        AnyModelFile::Forecast(file) => file,
+        _ => {
+            return Err("this GGUF is not a forecast (mmte-forecast) model; \
+                 pick a forecast model GGUF"
+                .into())
+        }
+    };
+    let window = file.model.window();
+    let horizon = file.model.horizon();
+    if values.len() < window {
+        return Err(format!(
+            "predict request: need at least {window} recent values \
+             (this model's window), got {}",
+            values.len()
+        ));
+    }
+    // Extra older values are ignored: predict reads the last
+    // `window` values (the CLI `predict-forecast` behaviour).
+    let forecast = file.model.predict(&values).map_err(|e| e.to_string())?;
+    if forecast.len() != horizon || forecast.iter().any(|v| !v.is_finite()) {
+        return Err("prediction produced invalid forecast values".into());
+    }
+    let forecast_json: Vec<String> = forecast.iter().map(|v| format!("{v:?}")).collect();
+    Ok(format!(
+        "{{\"ok\":true,\"forecast\":[{}],\"window\":{window},\"horizon\":{horizon}}}",
+        forecast_json.join(",")
+    ))
+}
+
+/// Predict the next `horizon` values with an mmte-forecast GGUF
+/// (app Bot page; FFI twin of CLI `predict-forecast`).
+/// Input: `{"gguf_b64":"...","values":[1.0,...]}` — the model
+/// crosses base64-encoded in the single JSON argument (the
+/// [`mmte_predict_audio_json`] convention), and `values` are the
+/// recent values oldest-first: at least the model's `window` of
+/// them, at most 100,000, all finite; extra older values are
+/// ignored. Returns `{"ok":true,"forecast":[...],"window":W,
+/// "horizon":H}` (exactly `horizon` values, original units) or
+/// `{"ok":false,"error":"..."}` on any bad input: oversized
+/// request, missing/invalid base64, not GGUF, a non-forecast
+/// model, or too few / non-finite values. Caller frees with
+/// [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_predict_forecast_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(
+        input_json,
+        "mmte_predict_forecast_json",
+        predict_forecast_inner,
+    )
 }
 
 /// Shared null/panic-safe entry for single-JSON-argument functions.

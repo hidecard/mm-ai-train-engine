@@ -10,6 +10,11 @@
 //! logits = layer_norm(x) @ head.weight + head.bias [T, vocab]
 //! ```
 //!
+//! With tied embeddings ([`Gpt::new_with_tied_embeddings`]) there is
+//! no `head.weight`: logits are `layer_norm(x) @ tok_emb^T +
+//! head.bias`, so the embedding table doubles as the output head
+//! (saving `d_model * vocab_size` parameters). The bias is kept.
+//!
 //! Attention is scaled dot-product with a causal mask, computed with the
 //! tape ops (matmul / transpose / scale / add-mask / row-softmax), split
 //! into heads with column slices and rejoined by concatenation. Training
@@ -229,7 +234,7 @@ impl GptTrainOptions {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         self.schedule.validate()?;
         if !self.base_lr.is_finite() || self.base_lr < 0.0 {
             return shape_err(format!(
@@ -251,6 +256,84 @@ impl GptTrainOptions {
         }
         Ok(())
     }
+}
+
+/// Stateful text-training run: everything besides the weights that
+/// determines the next update, kept across calls so a run can be
+/// checkpointed and resumed bit-exactly (see
+/// [`crate::checkpoint::save_gpt_train_checkpoint`]).
+///
+/// The plain `train_*_with_options` helpers build a fresh state from
+/// `(options, seed)` per call; the `*_with_state` helpers take this
+/// struct instead, so the AdamW moments, the shuffle/window RNG, the
+/// schedule step, the completed-epoch count and the current sequence
+/// order all survive between calls. `order` is the permutation the
+/// last epoch trained in (the next epoch shuffles *it*, not the
+/// identity, exactly as an uninterrupted run does); it is empty
+/// before the first epoch and must be a permutation of
+/// `0..sequences.len()` afterwards — resuming onto a different
+/// number of sequences is an error, not a silent reshuffle.
+#[derive(Debug, Clone)]
+pub struct TextTrainState {
+    /// Schedule / base lr / clipping / weight decay / step counter.
+    pub options: GptTrainOptions,
+    /// AdamW optimizer with its moment buffers and step count.
+    pub optimizer: AdamW,
+    /// Shuffle + random-window RNG.
+    pub rng: Rng,
+    /// Epochs completed so far in this run.
+    pub epoch: u64,
+    /// Sequence order of the last epoch (empty before the first).
+    pub order: Vec<usize>,
+}
+
+impl TextTrainState {
+    /// Fresh state: AdamW at the scheduled rate for `options.step`,
+    /// RNG seeded with `seed`, no epochs done, identity order.
+    pub fn new(options: GptTrainOptions, seed: u64) -> Self {
+        let optimizer = AdamW::new(options.schedule.lr_at(options.step, options.base_lr))
+            .with_weight_decay(options.weight_decay);
+        Self {
+            options,
+            optimizer,
+            rng: Rng::new(seed),
+            epoch: 0,
+            order: Vec::new(),
+        }
+    }
+
+    /// Validate (or initialize) `order` for `num_sequences`
+    /// sequences. An empty order becomes the identity; a non-empty
+    /// one must be a permutation of `0..num_sequences`.
+    pub(crate) fn prepare_order(&mut self, num_sequences: usize) -> Result<()> {
+        if self.order.is_empty() {
+            self.order = (0..num_sequences).collect();
+            return Ok(());
+        }
+        validate_order(&self.order, num_sequences)
+    }
+}
+
+/// `order` must be a permutation of `0..num_sequences`.
+pub(crate) fn validate_order(order: &[usize], num_sequences: usize) -> Result<()> {
+    if order.len() != num_sequences {
+        return shape_err(format!(
+            "train state order has {} entries but {} sequences were given; \
+             exact resume needs the same sequences in the same order",
+            order.len(),
+            num_sequences
+        ));
+    }
+    let mut seen = vec![false; num_sequences];
+    for &index in order {
+        if index >= num_sequences || seen[index] {
+            return shape_err(format!(
+                "train state order {order:?} is not a permutation of 0..{num_sequences}"
+            ));
+        }
+        seen[index] = true;
+    }
+    Ok(())
 }
 
 /// Per-layer key/value cache for incremental decoding.
@@ -329,7 +412,8 @@ pub struct Gpt {
     pos_emb: usize,
     ln_f_w: usize,
     ln_f_b: usize,
-    head_w: usize,
+    /// `None` when embeddings are tied (no `head.weight` param).
+    head_w: Option<usize>,
     head_b: usize,
 }
 
@@ -339,6 +423,19 @@ impl Gpt {
     /// Build a randomly initialized model (GPT-2 style init: normal(0, 0.02),
     /// residual projections scaled by `1/sqrt(2 * n_layer)`).
     pub fn new(config: GptConfig, rng: &mut Rng) -> Result<Self> {
+        Self::new_with_tied_embeddings(config, rng, false)
+    }
+
+    /// Like [`Gpt::new`], optionally with tied embeddings: no
+    /// `head.weight` parameter, logits computed as
+    /// `layer_norm(x) @ tok_emb^T + head.bias`. Every other
+    /// parameter is initialized exactly as in the untied model for
+    /// the same seed (the head weight was the last RNG draw).
+    pub fn new_with_tied_embeddings(
+        config: GptConfig,
+        rng: &mut Rng,
+        tied_embeddings: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let d = config.d_model;
         let mut params: Vec<Param> = Vec::new();
@@ -430,12 +527,16 @@ impl Gpt {
 
         let ln_f_w = add(&mut params, "ln_f.weight".into(), vec![d], vec![1.0; d]);
         let ln_f_b = add(&mut params, "ln_f.bias".into(), vec![d], vec![0.0; d]);
-        let head_w = add(
-            &mut params,
-            "head.weight".into(),
-            vec![d, config.vocab_size],
-            normal(rng, d * config.vocab_size, 0.02),
-        );
+        let head_w = if tied_embeddings {
+            None
+        } else {
+            Some(add(
+                &mut params,
+                "head.weight".into(),
+                vec![d, config.vocab_size],
+                normal(rng, d * config.vocab_size, 0.02),
+            ))
+        };
         let head_b = add(
             &mut params,
             "head.bias".into(),
@@ -459,7 +560,18 @@ impl Gpt {
     /// Rebuild a model from a config + saved parameters, validating every
     /// name and shape against a fresh model of that config.
     pub fn from_params(config: GptConfig, params: Vec<Param>) -> Result<Self> {
-        let mut model = Self::new(config, &mut Rng::new(0))?;
+        Self::from_params_with_tied_embeddings(config, params, false)
+    }
+
+    /// [`Gpt::from_params`] for a tied-embedding model (params have
+    /// no `head.weight`). Passing untied params here, or tied params
+    /// to [`Gpt::from_params`], is a param-count/name error.
+    pub fn from_params_with_tied_embeddings(
+        config: GptConfig,
+        params: Vec<Param>,
+        tied_embeddings: bool,
+    ) -> Result<Self> {
+        let mut model = Self::new_with_tied_embeddings(config, &mut Rng::new(0), tied_embeddings)?;
         if model.params.len() != params.len() {
             return shape_err(format!(
                 "gpt params: file has {}, config {config:?} needs {}",
@@ -482,6 +594,11 @@ impl Gpt {
 
     pub fn config(&self) -> GptConfig {
         self.config
+    }
+
+    /// Whether the output head reuses `tok_emb` (no `head.weight`).
+    pub fn tied_embeddings(&self) -> bool {
+        self.head_w.is_none()
     }
 
     pub fn params(&self) -> &[Param] {
@@ -541,7 +658,16 @@ impl Gpt {
         }
 
         let x = tape.layer_norm(x, leaf[self.ln_f_w], leaf[self.ln_f_b], LN_EPS)?;
-        let logits = tape.matmul(x, leaf[self.head_w])?;
+        let logits = match self.head_w {
+            Some(head_w) => tape.matmul(x, leaf[head_w])?,
+            // Tied: logits = x @ tok_emb^T. The embedding leaf is
+            // shared with the input lookup, so both gradient paths
+            // accumulate into the one parameter.
+            None => {
+                let emb_t = tape.transpose(leaf[self.tok_emb])?;
+                tape.matmul(x, emb_t)?
+            }
+        };
         let logits = tape.add(logits, leaf[self.head_b])?;
         Ok((logits, leaf))
     }
@@ -851,15 +977,43 @@ impl Gpt {
     /// options.base_lr)` and `options.step` advances. That makes the
     /// schedule span the whole run (all epochs), and a resumed run only
     /// needs its saved step counter to continue at the right rate.
+    ///
+    /// Note this builds a *fresh* optimizer and RNG from `seed` per
+    /// call, so splitting a run across calls is not an exact resume;
+    /// use [`Gpt::train_on_masked_sequences_with_state`] (and a
+    /// checkpoint) for that.
     pub fn train_on_masked_sequences_with_options(
         &mut self,
         sequences: &[MaskedSequence],
         epochs: usize,
         options: &mut GptTrainOptions,
         seed: u64,
+        on_epoch: impl FnMut(usize, f64),
+    ) -> Result<f64> {
+        let mut state = TextTrainState::new(*options, seed);
+        let loss =
+            self.train_on_masked_sequences_with_state(sequences, epochs, &mut state, on_epoch)?;
+        *options = state.options;
+        Ok(loss)
+    }
+
+    /// [`Gpt::train_on_masked_sequences`] driven by a persistent
+    /// [`TextTrainState`]: optimizer moments, RNG, schedule step,
+    /// epoch count and sequence order carry across calls, so
+    /// training `N` epochs, checkpointing the state (see
+    /// [`crate::checkpoint::save_gpt_train_checkpoint`]), and later
+    /// resuming for `M` more epochs on the same sequences produces
+    /// bit-identical weights to one uninterrupted `N + M` epoch run.
+    /// `on_epoch` receives the absolute epoch number
+    /// (`state.epoch` after that epoch) and its mean loss.
+    pub fn train_on_masked_sequences_with_state(
+        &mut self,
+        sequences: &[MaskedSequence],
+        epochs: usize,
+        state: &mut TextTrainState,
         mut on_epoch: impl FnMut(usize, f64),
     ) -> Result<f64> {
-        options.validate()?;
+        state.options.validate()?;
         for sequence in sequences {
             if sequence.loss_mask.len() != sequence.tokens.len() {
                 return shape_err(format!(
@@ -874,38 +1028,44 @@ impl Gpt {
                 "gpt training needs at least one sequence with an unmasked target token",
             );
         }
+        state.prepare_order(sequences.len())?;
+        // `options` is authoritative for the hyper-parameters; the
+        // optimizer carries the moments/step. (The lr itself is set
+        // from the schedule before every update.)
+        state.optimizer.weight_decay = state.options.weight_decay;
         let window = self.config.context + 1;
-        let mut optimizer = AdamW::new(options.schedule.lr_at(options.step, options.base_lr))
-            .with_weight_decay(options.weight_decay);
-        let mut rng = Rng::new(seed);
-        let mut order: Vec<usize> = (0..sequences.len()).collect();
         let mut final_loss = f64::NAN;
-        for epoch in 1..=epochs {
-            rng.shuffle(&mut order);
+        for _ in 0..epochs {
+            state.rng.shuffle(&mut state.order);
             let mut total = 0.0f64;
             let mut steps = 0usize;
-            for &index in &order {
-                let sequence = &sequences[index];
+            for index in 0..state.order.len() {
+                let sequence = &sequences[state.order[index]];
                 if sequence.tokens.len() < 2 {
                     continue;
                 }
                 if sequence.tokens.len() <= window {
                     if sequence.contributing_targets() > 0 {
-                        total +=
-                            self.train_step_with_options(sequence, &mut optimizer, options)? as f64;
+                        total += self.train_step_with_options(
+                            sequence,
+                            &mut state.optimizer,
+                            &mut state.options,
+                        )? as f64;
                         steps += 1;
                     }
                 } else {
                     // Random-offset windows so positions do not memorize
                     // one fixed chunking of a long text.
-                    let offset = rng.below(window);
+                    let offset = state.rng.below(window);
                     let mut start = offset;
                     if start > 0 {
                         let first = sequence.window(0, start + 1);
                         if first.contributing_targets() > 0 {
-                            total +=
-                                self.train_step_with_options(&first, &mut optimizer, options)?
-                                    as f64;
+                            total += self.train_step_with_options(
+                                &first,
+                                &mut state.optimizer,
+                                &mut state.options,
+                            )? as f64;
                             steps += 1;
                         }
                     }
@@ -914,9 +1074,11 @@ impl Gpt {
                         if end - start >= 2 {
                             let chunk = sequence.window(start, end);
                             if chunk.contributing_targets() > 0 {
-                                total +=
-                                    self.train_step_with_options(&chunk, &mut optimizer, options)?
-                                        as f64;
+                                total += self.train_step_with_options(
+                                    &chunk,
+                                    &mut state.optimizer,
+                                    &mut state.options,
+                                )? as f64;
                                 steps += 1;
                             }
                         }
@@ -924,8 +1086,9 @@ impl Gpt {
                     }
                 }
             }
+            state.epoch += 1;
             final_loss = total / steps.max(1) as f64;
-            on_epoch(epoch, final_loss);
+            on_epoch(state.epoch as usize, final_loss);
         }
         Ok(final_loss)
     }
@@ -1099,7 +1262,20 @@ impl Gpt {
         cache.len += 1;
 
         let x = layer_norm_row(&x, param(self.ln_f_w), param(self.ln_f_b));
-        linear_row(&x, param(self.head_w), param(self.head_b), cfg.vocab_size)
+        match self.head_w {
+            Some(head_w) => linear_row(&x, param(head_w), param(self.head_b), cfg.vocab_size),
+            // Tied: logits[v] = x . tok_emb[v] + head.bias[v].
+            None => {
+                let tok_emb = param(self.tok_emb);
+                let head_b = param(self.head_b);
+                (0..cfg.vocab_size)
+                    .map(|v| {
+                        let row = &tok_emb[v * d..(v + 1) * d];
+                        x.iter().zip(row).map(|(a, b)| a * b).sum::<f32>() + head_b[v]
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// Generate up to `max_tokens` new tokens continuing `prompt`,

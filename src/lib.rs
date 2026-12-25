@@ -113,3 +113,5 @@ pub mod tape;
 pub mod telegram;
 pub mod tokenizer;
 pub mod train;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;

@@ -48,7 +48,7 @@
 //! longer on a laptop.
 
 use crate::error::{shape_err, Error, Result};
-use crate::gpt::{sample_token, GptTrainOptions, MaskedSequence};
+use crate::gpt::{sample_token, GptTrainOptions, MaskedSequence, TextTrainState};
 use crate::nn::{check_param_total, Param};
 use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
@@ -61,6 +61,12 @@ use crate::tokenizer::EOS_ID;
 /// [`GptTrainOptions`]; defaults are constant rate, clipping at global
 /// norm 1.0, AdamW weight decay 0.01).
 pub type LlamaTrainOptions = GptTrainOptions;
+
+/// Stateful llama training run (optimizer/RNG/schedule/order), the
+/// same type as the GPT model's — see
+/// [`TextTrainState`](crate::gpt::TextTrainState) and
+/// [`Llama::train_on_masked_sequences_with_state`].
+pub type LlamaTrainState = TextTrainState;
 
 /// Hyper-parameters of a [`Llama`] model.
 ///
@@ -882,15 +888,43 @@ impl Llama {
     /// options.base_lr)` and `options.step` advances. That makes the
     /// schedule span the whole run (all epochs), and a resumed run
     /// only needs its saved step counter to continue at the right rate.
+    ///
+    /// Note this builds a *fresh* optimizer and RNG from `seed` per
+    /// call, so splitting a run across calls is not an exact resume;
+    /// use [`Llama::train_on_masked_sequences_with_state`] (and a
+    /// checkpoint) for that.
     pub fn train_on_masked_sequences_with_options(
         &mut self,
         sequences: &[MaskedSequence],
         epochs: usize,
         options: &mut LlamaTrainOptions,
         seed: u64,
+        on_epoch: impl FnMut(usize, f64),
+    ) -> Result<f64> {
+        let mut state = TextTrainState::new(*options, seed);
+        let loss =
+            self.train_on_masked_sequences_with_state(sequences, epochs, &mut state, on_epoch)?;
+        *options = state.options;
+        Ok(loss)
+    }
+
+    /// [`Llama::train_on_masked_sequences`] driven by a persistent
+    /// [`LlamaTrainState`]: optimizer moments, RNG, schedule step,
+    /// epoch count and sequence order carry across calls, so
+    /// training `N` epochs, checkpointing the state (see
+    /// [`crate::checkpoint::save_llama_train_checkpoint`]), and later
+    /// resuming for `M` more epochs on the same sequences produces
+    /// bit-identical weights to one uninterrupted `N + M` epoch run.
+    /// `on_epoch` receives the absolute epoch number
+    /// (`state.epoch` after that epoch) and its mean loss.
+    pub fn train_on_masked_sequences_with_state(
+        &mut self,
+        sequences: &[MaskedSequence],
+        epochs: usize,
+        state: &mut LlamaTrainState,
         mut on_epoch: impl FnMut(usize, f64),
     ) -> Result<f64> {
-        validate_train_options(options)?;
+        validate_train_options(&state.options)?;
         for sequence in sequences {
             if sequence.loss_mask.len() != sequence.tokens.len() {
                 return shape_err(format!(
@@ -905,38 +939,44 @@ impl Llama {
                 "llama training needs at least one sequence with an unmasked target token",
             );
         }
+        state.prepare_order(sequences.len())?;
+        // `options` is authoritative for the hyper-parameters; the
+        // optimizer carries the moments/step. (The lr itself is set
+        // from the schedule before every update.)
+        state.optimizer.weight_decay = state.options.weight_decay;
         let window = self.config.context + 1;
-        let mut optimizer = AdamW::new(options.schedule.lr_at(options.step, options.base_lr))
-            .with_weight_decay(options.weight_decay);
-        let mut rng = Rng::new(seed);
-        let mut order: Vec<usize> = (0..sequences.len()).collect();
         let mut final_loss = f64::NAN;
-        for epoch in 1..=epochs {
-            rng.shuffle(&mut order);
+        for _ in 0..epochs {
+            state.rng.shuffle(&mut state.order);
             let mut total = 0.0f64;
             let mut steps = 0usize;
-            for &index in &order {
-                let sequence = &sequences[index];
+            for index in 0..state.order.len() {
+                let sequence = &sequences[state.order[index]];
                 if sequence.tokens.len() < 2 {
                     continue;
                 }
                 if sequence.tokens.len() <= window {
                     if sequence.contributing_targets() > 0 {
-                        total +=
-                            self.train_step_with_options(sequence, &mut optimizer, options)? as f64;
+                        total += self.train_step_with_options(
+                            sequence,
+                            &mut state.optimizer,
+                            &mut state.options,
+                        )? as f64;
                         steps += 1;
                     }
                 } else {
                     // Random-offset windows so positions do not
                     // memorize one fixed chunking of a long text.
-                    let offset = rng.below(window);
+                    let offset = state.rng.below(window);
                     let mut start = offset;
                     if start > 0 {
                         let first = window_of(sequence, 0, start + 1);
                         if first.contributing_targets() > 0 {
-                            total +=
-                                self.train_step_with_options(&first, &mut optimizer, options)?
-                                    as f64;
+                            total += self.train_step_with_options(
+                                &first,
+                                &mut state.optimizer,
+                                &mut state.options,
+                            )? as f64;
                             steps += 1;
                         }
                     }
@@ -945,9 +985,11 @@ impl Llama {
                         if end - start >= 2 {
                             let chunk = window_of(sequence, start, end);
                             if chunk.contributing_targets() > 0 {
-                                total +=
-                                    self.train_step_with_options(&chunk, &mut optimizer, options)?
-                                        as f64;
+                                total += self.train_step_with_options(
+                                    &chunk,
+                                    &mut state.optimizer,
+                                    &mut state.options,
+                                )? as f64;
                                 steps += 1;
                             }
                         }
@@ -955,8 +997,9 @@ impl Llama {
                     }
                 }
             }
+            state.epoch += 1;
             final_loss = total / steps.max(1) as f64;
-            on_epoch(epoch, final_loss);
+            on_epoch(state.epoch as usize, final_loss);
         }
         Ok(final_loss)
     }

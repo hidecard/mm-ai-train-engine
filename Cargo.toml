@@ -1,10 +1,19 @@
 [package]
 name = "mm-ai-train-engine"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.70"
 license = "MIT"
 description = "Mm AI Train Engine — free offline AI training engine and CLI tool written from scratch in pure Rust. Train models from CSV/JSONL/SQLite/text/PDF/images with custom output, no framework, no API key."
+repository = "https://github.com/hidecard/mm-ai-train-engine"
+homepage = "https://github.com/hidecard/mm-ai-train-engine"
+documentation = "https://docs.rs/mm-ai-train-engine"
+readme = "README.md"
+keywords = ["machine-learning", "neural-network", "training", "offline", "cli"]
+categories = ["science::machine-learning", "command-line-utilities", "algorithms"]
+# The Flutter app (app/, ~61 MB with build output) is not part of the
+# crate; web/ is the tiny browser WASM demo and stays in.
+exclude = ["app/**", ".github/**"]
 
 [lib]
 name = "mm_ai_train_engine"

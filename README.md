@@ -18,9 +18,9 @@ Train small models on your own data, on your own machine:
   (`llama-cpp-verify` job). Tiny models; see the tokenizer caveat
   in `docs/en/09-llama-gguf.md`
 - **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class
-- **Audio classifier** from WAV folders — own WAV decoder + FFT/log-mel
+- **Audio classifier** from WAV/FLAC folders — own WAV + FLAC decoders, FFT/log-mel
   features + MLP (`train-audio` / `predict-audio` / `demo-audio`)
-- **Time-series forecast** from a CSV series — window MLP with honest
+- **Time-series forecast** from a CSV series — window MLP or GRU (`--model gru`), honest
   naive-baseline metrics (`train-forecast` / `predict-forecast`)
 - **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold added,
   device-unverified) with a Train page and a Bot page; models move freely
@@ -28,7 +28,7 @@ Train small models on your own data, on your own machine:
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT in the browser,
   own JS glue, nothing uploaded
 
-Engine **v1.4.0** · App **1.11.0** · MIT license
+Engine **v1.5.0** · App **1.12.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -47,9 +47,9 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
 - **Image** — `train-image` folder-per-class image (`.png`/`.jpg`/`.pgm`/`.ppm`)
   small CNN train, `predict-image` predict လို့ရပါတယ်။
-- **Audio** — `train-audio` WAV folder-per-class log-mel classifier,
+- **Audio** — `train-audio` WAV/FLAC folder-per-class log-mel classifier,
   `predict-audio` / `demo-audio` ပါပါတယ်။
-- **Forecast** — `train-forecast` CSV time-series window-MLP,
+- **Forecast** — `train-forecast` CSV time-series MLP/GRU,
   naive baseline နဲ့ နှိုင်းယှဉ်ပြပေးပါတယ်။
 - **Flutter app** — Train page နဲ့ Bot page ပါပါတယ်။ Device ပေါ်မှာပဲ တကယ်
   train လို့ရပြီး train ပြီးသား model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။

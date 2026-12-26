@@ -4,6 +4,24 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.5.0
+
+GRU forecast + FLAC audio + Pages demo. Engine 1.5.0, app 1.12.0.
+
+- GRU forecast: `train-forecast --model gru` (single-layer GRU, BPTT,
+  app MLP/GRU toggle, FFI `model` field). Same `mmte-forecast` GGUF;
+  old files load as MLP. Sine example val MAE 0.021 vs naive 5.369.
+- FLAC: own native FLAC decoder (CRC-8/16 verified, LPC/fixed/Rice,
+  decorrelation, 4-32 bps); `train-audio`/`predict-audio`/app/FFI
+  accept `.flac`. Ogg-FLAC/MP3 still convert-first.
+- GitHub Pages workflow for the WASM demo (owner must set Pages
+  source to GitHub Actions once); page EN/MY toggle + Web Worker
+  cancel/timeout.
+- Real app icon set (Android/iOS/macOS/Windows, stdlib generator
+  script); `scripts/build-ios-ffi.sh` (Mac-unverified, not linked yet).
+- crates.io metadata + `cargo package` verify (not published).
+- CI: `onnx-verify` + `ios` now required gates.
+
 ## v1.4.0
 
 llama.cpp verified + WASM demo + text resume. Engine 1.4.0,

@@ -57,6 +57,19 @@ jobs:
           "$BIN" train --data examples/sample.csv --label label --config smoke.conf --out smoke-cfg.bin
           "$BIN" serve --help
           "$BIN" telegram --help
+          # v1.6: tune search, multivariate forecast, image augmentation
+          "$BIN" tune --data examples/sample.csv --label label --search grid --lrs 0.01,0.05 --hidden 16 --epochs 30 --out smoke-tuned.bin
+          "$BIN" predict --model smoke-tuned.bin --input "-2,-2"
+          "$BIN" tune --help
+          { echo "sales,temp"; for i in $(seq 1 80); do echo "$((10 + i % 7)),$((20 + i % 5))"; done; } > smoke-multi.csv
+          "$BIN" train-forecast --data smoke-multi.csv --columns sales,temp --target sales --window 8 --horizon 3 --epochs 20 --hidden 16 --out smoke-multi.gguf
+          "$BIN" predict-forecast --model smoke-multi.gguf --data smoke-multi.csv
+          mkdir -p smoke-imgs/dark smoke-imgs/bright
+          for i in 1 2 3 4 5 6; do
+            printf "P2\n4 4\n255\n0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n" > "smoke-imgs/dark/$i.pgm"
+            printf "P2\n4 4\n255\n255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255\n" > "smoke-imgs/bright/$i.pgm"
+          done
+          "$BIN" train-image --data smoke-imgs --size 8 --epochs 3 --augment --aug-copies 2 --out smoke-aug.bin
 
   flutter:
     name: Flutter app (analyze + test)
@@ -262,7 +275,8 @@ jobs:
           for sym in mmte_wasm_alloc mmte_wasm_free mmte_wasm_output_ptr \
                      mmte_wasm_output_len mmte_wasm_version \
                      mmte_wasm_train_csv mmte_wasm_train_gpt \
-                     mmte_wasm_generate mmte_wasm_gpt_status; do
+                     mmte_wasm_generate mmte_wasm_gpt_status \
+                     mmte_wasm_forecast; do
             grep -aq "$sym" "$WASM" || { echo "missing export: $sym"; exit 1; }
           done
           echo "all mmte_wasm_* exports present"

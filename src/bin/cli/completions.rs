@@ -142,6 +142,52 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "tune",
+        help: "Hyperparameter search (grid/random) for a tabular MLP",
+        positional: &[],
+        flags: &[
+            flag("data", "CSV training file", ValueKind::File),
+            flag(
+                "label",
+                "Label/target column(s), comma-separated",
+                ValueKind::Free,
+            ),
+            flag(
+                "task",
+                "Task kind",
+                ValueKind::Choices(&["classification", "regression"]),
+            ),
+            flag(
+                "search",
+                "Search kind",
+                ValueKind::Choices(&["grid", "random"]),
+            ),
+            flag("trials", "Random-search draws", ValueKind::Free),
+            flag("lrs", "Candidate learning rates", ValueKind::Free),
+            flag("hidden", "Candidate hidden widths", ValueKind::Free),
+            flag("epochs", "Candidate epoch counts", ValueKind::Free),
+            flag(
+                "val-fraction",
+                "Held-out validation fraction",
+                ValueKind::Free,
+            ),
+            flag("seed", "Random seed", ValueKind::Free),
+            flag("batch-size", "Mini-batch size", ValueKind::Free),
+            flag(
+                "log-uniform-lr",
+                "Random search: sample lr log-uniformly",
+                ValueKind::None,
+            ),
+            flag("lr-range", "Log-uniform lr range lo,hi", ValueKind::Free),
+            flag(
+                "activation",
+                "Activation function",
+                ValueKind::Choices(&["relu", "tanh", "sigmoid"]),
+            ),
+            flag("out", "Model file to write", ValueKind::File),
+        ],
+    },
+    CommandSpec {
         name: "tables",
         help: "List tables/columns in a SQLite file",
         positional: &[],
@@ -274,6 +320,16 @@ pub const COMMANDS: &[CommandSpec] = &[
             flag("lr", "Learning rate", ValueKind::Free),
             flag("batch", "Batch size", ValueKind::Free),
             flag("seed", "Random seed", ValueKind::Free),
+            flag(
+                "augment",
+                "Augment the training split only",
+                ValueKind::None,
+            ),
+            flag(
+                "aug-copies",
+                "Augmented copies per training image (implies --augment)",
+                ValueKind::Free,
+            ),
             CONFIG_FLAG,
         ],
     },
@@ -341,10 +397,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &[
             flag("data", "CSV file with a numeric series", ValueKind::File),
             flag("column", "Numeric column name", ValueKind::Free),
+            flag(
+                "columns",
+                "Multivariate input columns, comma-separated",
+                ValueKind::Free,
+            ),
+            flag(
+                "target",
+                "Multivariate target column (one of --columns)",
+                ValueKind::Free,
+            ),
             flag("out", "GGUF model file to write", ValueKind::File),
             flag("window", "Past values per input", ValueKind::Free),
             flag("horizon", "Future values to predict", ValueKind::Free),
             flag("epochs", "Training epochs", ValueKind::Free),
+            flag("model", "Model kind", ValueKind::Choices(&["mlp", "gru"])),
             flag("hidden", "Hidden layers, e.g. 64,32", ValueKind::Free),
             flag("lr", "Learning rate", ValueKind::Free),
             flag("seed", "Random seed", ValueKind::Free),
@@ -367,6 +434,11 @@ pub const COMMANDS: &[CommandSpec] = &[
                 ValueKind::File,
             ),
             flag("column", "Numeric column name for --data", ValueKind::Free),
+            flag(
+                "columns",
+                "Column names for --data (multivariate)",
+                ValueKind::Free,
+            ),
         ],
     },
     CommandSpec {

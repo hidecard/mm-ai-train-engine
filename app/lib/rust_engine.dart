@@ -30,20 +30,26 @@
 ///   char* mmte_train_forecast_json(const char* input_json); // caller frees
 ///   char* mmte_predict_forecast_json(const char* input_json); // caller frees
 ///   char* mmte_tune_json(const char* input_json); // caller frees
+///   char* mmte_cv_json(const char* input_json); // caller frees
+///   char* mmte_train_ensemble_json(const char* input_json);
+///     // caller frees
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
-/// pair, the forecast train/predict pair and the CSV tune entry
-/// point are looked up
+/// pair, the forecast train/predict pair, the CSV tune entry
+/// point and the CSV cross-validation / ensemble entry points
+/// are looked up
 /// optionally: an older native library without them still
 /// predicts, GGUF export reports unavailable (null) so the UI
 /// can point at JSON save, and text Q&A / text training / image
 /// training / image prediction / audio training / audio
-/// prediction / forecast training / forecast prediction / tune
+/// prediction / forecast training / forecast prediction / tune /
+/// cross-validation / ensemble training
 /// report
 /// unavailable so the UI can explain instead of failing
 /// silently. Text chat, text training, the image CNN, audio
-/// classification, forecast training/prediction and tune have no
+/// classification, forecast training/prediction, tune,
+/// cross-validation and ensemble training have no
 /// pure-Dart fallback — they only run in Rust —
 /// so the Bot page keeps its MLP flow and the Train page keeps
 /// its CSV flow, each showing a clear message when the Rust
@@ -103,6 +109,8 @@ typedef _TrainForecastNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _PredictForecastNative =
     Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _TuneNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _CvNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _TrainEnsembleNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -1870,6 +1878,333 @@ Future<RustTuneResult> tuneInIsolate(String inputJson) {
   });
 }
 
+/// Result of one CSV cross-validation run (`mmte_cv_json`):
+/// on success [foldMetrics] holds one validation metric per
+/// fold (in fold order), [meanMetric]/[stdMetric] their mean
+/// and standard deviation as computed by the engine, and
+/// [metric] names the metric (`accuracy` for classification,
+/// `rmse` for regression — the engine decides; the UI labels
+/// it generically when absent). CV trains throwaway fold
+/// models only — it returns no model. On failure [error]
+/// says why (including no Rust engine / older build without
+/// `mmte_cv_json`).
+class RustCvResult {
+  const RustCvResult({
+    required this.folds,
+    required this.metric,
+    required this.foldMetrics,
+    required this.meanMetric,
+    required this.stdMetric,
+  }) : error = null;
+
+  const RustCvResult.failure(String message)
+    : folds = 0,
+      metric = 'metric',
+      foldMetrics = const [],
+      meanMetric = 0,
+      stdMetric = 0,
+      error = message;
+
+  /// Number of folds the engine ran (= [foldMetrics] length).
+  final int folds;
+
+  /// Metric name from the engine, e.g. `accuracy` / `rmse`.
+  final String metric;
+
+  /// Validation metric of each fold, in fold order.
+  final List<double> foldMetrics;
+
+  /// Mean of [foldMetrics] as computed by the engine.
+  final double meanMetric;
+
+  /// Standard deviation of [foldMetrics] (engine-computed).
+  final double stdMetric;
+
+  final String? error;
+
+  bool get ok => error == null && folds > 0 && foldMetrics.length == folds;
+}
+
+/// Encode one `mmte_cv_json` request:
+/// `{"csv":"x1,x2,label\n...","label":"label","folds":5,
+/// "seed":42,"task":"classification","hidden":[16],
+/// "epochs":60,"lr":0.01}` — the pasted CSV crosses verbatim
+/// (same convention as `mmte_tune_json`), [label] names its
+/// label/target column, [task] is `classification` or
+/// `regression`, and `hidden`/`epochs`/`lr` are the Train
+/// page's current hyper-parameters, used for every fold model.
+/// The engine splits the rows into [folds] folds (seeded by
+/// `seed`), trains on folds-1 and validates on the held-out
+/// fold, once per fold. Pure function so the request shape is
+/// unit-testable.
+String encodeCvRequest({
+  required String csv,
+  required String label,
+  int folds = 5,
+  int seed = 42,
+  String task = 'classification',
+  List<int> hidden = const [16],
+  int epochs = 60,
+  double lr = 0.01,
+}) {
+  return jsonEncode({
+    'csv': csv,
+    'label': label,
+    'folds': folds,
+    'seed': seed,
+    'task': task,
+    'hidden': hidden,
+    'epochs': epochs,
+    'lr': lr,
+  });
+}
+
+/// Parse the JSON reply from `mmte_cv_json`
+/// (`{"ok":true,"folds":5,"metric":"accuracy",
+/// "fold_metrics":[0.9,0.92,...],"mean_metric":0.91,
+/// "std_metric":0.02}` or `{"ok":false,"error":"..."}`).
+/// `fold_metrics` must carry exactly `folds` finite numbers;
+/// `mean_metric`/`std_metric` must be finite (std >= 0);
+/// `metric` may be absent (labelled generically as `metric`).
+/// Malformed replies become an error result, never a crash,
+/// and no metric is ever computed in Dart to fill a gap.
+/// Pure, unit-testable.
+RustCvResult parseRustCvReply(String jsonText) {
+  const malformed = RustCvResult.failure('malformed reply from Rust engine');
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustCvResult.failure(
+      error is String ? error : 'cross-validation failed in Rust engine',
+    );
+  }
+  final folds = decoded['folds'];
+  final foldMetricsRaw = decoded['fold_metrics'];
+  final meanMetric = decoded['mean_metric'];
+  final stdMetric = decoded['std_metric'];
+  final metricRaw = decoded['metric'];
+  if (folds is! num ||
+      folds % 1 != 0 ||
+      folds <= 0 ||
+      foldMetricsRaw is! List ||
+      foldMetricsRaw.length != folds ||
+      foldMetricsRaw.any((v) => v is! num || !v.isFinite) ||
+      meanMetric is! num ||
+      !meanMetric.isFinite ||
+      stdMetric is! num ||
+      !stdMetric.isFinite ||
+      stdMetric < 0 ||
+      (metricRaw != null &&
+          (metricRaw is! String || metricRaw.trim().isEmpty))) {
+    return malformed;
+  }
+  return RustCvResult(
+    folds: folds.toInt(),
+    metric: metricRaw is String ? metricRaw.trim() : 'metric',
+    foldMetrics: [for (final v in foldMetricsRaw) (v as num).toDouble()],
+    meanMetric: meanMetric.toDouble(),
+    stdMetric: stdMetric.toDouble(),
+  );
+}
+
+/// Runs one cross-validation request and returns its result.
+/// Injectable so widget tests can fake CV without a native
+/// library; the default ([cvInIsolate]) runs the real Rust
+/// CV in a background isolate.
+typedef CvRunner = Future<RustCvResult> Function(String inputJson);
+
+/// Default [CvRunner]: load the Rust engine *inside* a
+/// background isolate and run CV there. No native library /
+/// older build without `mmte_cv_json` = a failure result the
+/// UI explains — there is no fake Dart cross-validation.
+Future<RustCvResult> cvInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canCv) {
+      return const RustCvResult.failure(
+        'cross-validation is unavailable in this Rust engine build',
+      );
+    }
+    return engine.cv(inputJson);
+  });
+}
+
+/// Result of one CSV ensemble training run
+/// (`mmte_train_ensemble_json`): on success [members] is the
+/// number of member models the engine trained and combined,
+/// [ggufBytes] the combined ensemble as GGUF, [metric] /
+/// [valMetric] its validation metric when the engine sends
+/// one, and [modelJson] the same ensemble in the app/CLI JSON
+/// format when sent — that is what "Use in Bot" and the
+/// library companion run, exactly like a normal trained
+/// model; without it the GGUF can still be saved, and the UI
+/// says so. On failure [error] says why (including no Rust
+/// engine / older build without `mmte_train_ensemble_json`).
+class RustEnsembleResult {
+  const RustEnsembleResult({
+    required this.members,
+    required this.ggufBytes,
+    this.metric = 'metric',
+    this.valMetric,
+    this.modelJson,
+  }) : error = null;
+
+  const RustEnsembleResult.failure(String message)
+    : members = 0,
+      ggufBytes = null,
+      metric = 'metric',
+      valMetric = null,
+      modelJson = null,
+      error = message;
+
+  /// Member models in the ensemble, as echoed by the engine.
+  final int members;
+
+  /// Combined ensemble as GGUF bytes, or null on failure.
+  final Uint8List? ggufBytes;
+
+  /// Validation metric name, e.g. `accuracy` / `rmse`.
+  final String metric;
+
+  /// Validation metric of the ensemble, when sent.
+  final double? valMetric;
+
+  /// Ensemble model JSON (app/CLI format), when sent.
+  final String? modelJson;
+
+  final String? error;
+
+  bool get ok => error == null && members > 0 && ggufBytes != null;
+}
+
+/// Encode one `mmte_train_ensemble_json` request:
+/// `{"csv":"x1,x2,label\n...","label":"label","members":5,
+/// "seed":42,"task":"classification","hidden":[16],
+/// "epochs":60,"lr":0.01}` — same CSV/label/task/hyper-
+/// parameter conventions as `mmte_cv_json`; the engine trains
+/// [members] member models (seeded by `seed`, e.g. bagging /
+/// different inits — the engine decides) and combines them
+/// into one ensemble model. Pure function so the request
+/// shape is unit-testable.
+String encodeEnsembleRequest({
+  required String csv,
+  required String label,
+  int members = 5,
+  int seed = 42,
+  String task = 'classification',
+  List<int> hidden = const [16],
+  int epochs = 60,
+  double lr = 0.01,
+}) {
+  return jsonEncode({
+    'csv': csv,
+    'label': label,
+    'members': members,
+    'seed': seed,
+    'task': task,
+    'hidden': hidden,
+    'epochs': epochs,
+    'lr': lr,
+  });
+}
+
+/// Parse the JSON reply from `mmte_train_ensemble_json`
+/// (`{"ok":true,"members":5,"metric":"accuracy",
+/// "val_metric":0.95,"model_gguf_base64":"...",
+/// "model_json":"..."}` or `{"ok":false,"error":"..."}`).
+/// `members` must echo a positive count and the GGUF payload
+/// must really be GGUF (the `gguf_b64`/`gguf_base64`
+/// spellings are also accepted, like tune); `metric`,
+/// `val_metric` and `model_json` are optional. Malformed
+/// replies become an error result, never a crash.
+/// Pure, unit-testable.
+RustEnsembleResult parseRustEnsembleReply(String jsonText) {
+  const malformed = RustEnsembleResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustEnsembleResult.failure(
+      error is String ? error : 'ensemble training failed in Rust engine',
+    );
+  }
+  final members = decoded['members'];
+  final metricRaw = decoded['metric'];
+  final valMetricRaw = decoded['val_metric'] ?? decoded['validation_metric'];
+  final modelJson = decoded['model_json'];
+  if (members is! num ||
+      members % 1 != 0 ||
+      members <= 0 ||
+      (metricRaw != null &&
+          (metricRaw is! String || metricRaw.trim().isEmpty)) ||
+      (valMetricRaw != null &&
+          (valMetricRaw is! num || !valMetricRaw.isFinite)) ||
+      (modelJson != null && modelJson is! String)) {
+    return malformed;
+  }
+  final ggufRaw =
+      decoded['model_gguf_base64'] ??
+      decoded['gguf_b64'] ??
+      decoded['gguf_base64'];
+  if (ggufRaw is! String) return malformed;
+  final Uint8List ggufBytes;
+  try {
+    ggufBytes = base64Decode(ggufRaw);
+  } on FormatException {
+    return malformed;
+  }
+  if (!isGgufBytes(ggufBytes)) {
+    return const RustEnsembleResult.failure(
+      'Rust engine returned a model that is not GGUF',
+    );
+  }
+  return RustEnsembleResult(
+    members: members.toInt(),
+    ggufBytes: ggufBytes,
+    metric: metricRaw is String ? metricRaw.trim() : 'metric',
+    valMetric: valMetricRaw is num ? valMetricRaw.toDouble() : null,
+    modelJson: modelJson is String && modelJson.trim().isNotEmpty
+        ? modelJson
+        : null,
+  );
+}
+
+/// Runs one ensemble training request and returns its
+/// result. Injectable so widget tests can fake training
+/// without a native library; the default
+/// ([trainEnsembleInIsolate]) runs the real Rust training in
+/// a background isolate.
+typedef EnsembleRunner = Future<RustEnsembleResult> Function(String inputJson);
+
+/// Default [EnsembleRunner]: load the Rust engine *inside* a
+/// background isolate and train there. No native library /
+/// older build without `mmte_train_ensemble_json` = a failure
+/// result the UI explains — there is no fake Dart ensemble.
+Future<RustEnsembleResult> trainEnsembleInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canTrainEnsemble) {
+      return const RustEnsembleResult.failure(
+        'ensemble training is unavailable in this Rust engine build',
+      );
+    }
+    return engine.trainEnsemble(inputJson);
+  });
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -1921,6 +2256,8 @@ class RustEngine
     this._trainForecast,
     this._predictForecast,
     this._tune,
+    this._cv,
+    this._trainEnsemble,
   ]);
 
   final _PredictNative _predict;
@@ -1980,6 +2317,18 @@ class RustEngine
   /// tune needs a newer build; normal CSV training still
   /// works in Dart).
   final _TuneNative? _tune;
+
+  /// CSV cross-validation entry point; null when the loaded
+  /// library predates `mmte_cv_json` (the Train page then
+  /// explains CV needs a newer build; normal CSV training
+  /// still works in Dart).
+  final _CvNative? _cv;
+
+  /// CSV ensemble training entry point; null when the loaded
+  /// library predates `mmte_train_ensemble_json` (the Train
+  /// page then explains ensemble training needs a newer
+  /// build; normal CSV training still works in Dart).
+  final _TrainEnsembleNative? _trainEnsemble;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -2161,6 +2510,21 @@ class RustEngine
           } catch (_) {
             tuneFn = null;
           }
+          _CvNative? cvFn;
+          try {
+            cvFn = lib.lookupFunction<_CvNative, _CvNative>('mmte_cv_json');
+          } catch (_) {
+            cvFn = null;
+          }
+          _TrainEnsembleNative? trainEnsembleFn;
+          try {
+            trainEnsembleFn = lib
+                .lookupFunction<_TrainEnsembleNative, _TrainEnsembleNative>(
+                  'mmte_train_ensemble_json',
+                );
+          } catch (_) {
+            trainEnsembleFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -2177,6 +2541,8 @@ class RustEngine
             trainForecastFn,
             predictForecastFn,
             tuneFn,
+            cvFn,
+            trainEnsembleFn,
           );
           return _cached;
         } catch (_) {
@@ -2685,5 +3051,55 @@ class RustEngine
       );
     }
     return parseRustTuneReply(reply);
+  }
+
+  /// True when this library build can run CSV
+  /// cross-validation.
+  bool get canCv => _cv != null;
+
+  /// Cross-validate the CSV in the request via Rust
+  /// (`mmte_cv_json`). Synchronous native call that trains
+  /// one model per fold — call it from a background isolate
+  /// ([cvInIsolate]), never on the UI isolate. Any failure
+  /// is an error result with a message the UI can show.
+  RustCvResult cv(String inputJson) {
+    final cvFn = _cv;
+    if (cvFn == null) {
+      return const RustCvResult.failure(
+        'cross-validation is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(cvFn, inputJson);
+    if (reply == null) {
+      return const RustCvResult.failure(
+        'Rust engine cross-validation call failed',
+      );
+    }
+    return parseRustCvReply(reply);
+  }
+
+  /// True when this library build can train CSV ensembles.
+  bool get canTrainEnsemble => _trainEnsemble != null;
+
+  /// Train an ensemble on the CSV in the request via Rust
+  /// (`mmte_train_ensemble_json`). Synchronous native call
+  /// that trains several member models — call it from a
+  /// background isolate ([trainEnsembleInIsolate]), never on
+  /// the UI isolate. Any failure is an error result with a
+  /// message the UI can show.
+  RustEnsembleResult trainEnsemble(String inputJson) {
+    final trainEnsembleFn = _trainEnsemble;
+    if (trainEnsembleFn == null) {
+      return const RustEnsembleResult.failure(
+        'ensemble training is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(trainEnsembleFn, inputJson);
+    if (reply == null) {
+      return const RustEnsembleResult.failure(
+        'Rust engine ensemble training call failed',
+      );
+    }
+    return parseRustEnsembleReply(reply);
   }
 }

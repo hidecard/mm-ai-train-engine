@@ -1,8 +1,10 @@
 /// Mm AI Train Engine app: Train page + Bot page.
 ///
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
-/// (see trainer.dart), with an optional Tune search through the
-/// Rust engine (`mmte_tune_json`); Text Q&A mode trains a tiny GPT through the
+/// (see trainer.dart), with an optional Tune search, cross-validation
+/// and ensemble training through the
+/// Rust engine (`mmte_tune_json`, `mmte_cv_json`,
+/// `mmte_train_ensemble_json`); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
 /// Image mode trains a tiny CNN on labelled image classes
 /// (`mmte_train_image_json`), Audio mode trains a classifier on
@@ -172,6 +174,8 @@ class MmApp extends StatefulWidget {
     this.forecastTrainRunner,
     this.forecastEngine,
     this.tuneRunner,
+    this.cvRunner,
+    this.ensembleRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -221,6 +225,15 @@ class MmApp extends StatefulWidget {
   /// Train page says tune needs a newer build and normal CSV
   /// training keeps working.
   final TuneRunner? tuneRunner;
+
+  /// Injectable CSV cross-validation / ensemble training
+  /// runners for tests. Null means: run with the Rust engine
+  /// in a background isolate when its native library loaded
+  /// with `mmte_cv_json` / `mmte_train_ensemble_json`, else
+  /// the Train page says CV / ensemble training needs a newer
+  /// build and normal CSV training keeps working.
+  final CvRunner? cvRunner;
+  final EnsembleRunner? ensembleRunner;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -295,6 +308,8 @@ class _MmAppState extends State<MmApp> {
         forecastTrainRunner: widget.forecastTrainRunner,
         forecastEngine: widget.forecastEngine,
         tuneRunner: widget.tuneRunner,
+        cvRunner: widget.cvRunner,
+        ensembleRunner: widget.ensembleRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -323,6 +338,8 @@ class HomePage extends StatefulWidget {
     this.forecastTrainRunner,
     this.forecastEngine,
     this.tuneRunner,
+    this.cvRunner,
+    this.ensembleRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -353,6 +370,8 @@ class HomePage extends StatefulWidget {
   final ForecastTrainRunner? forecastTrainRunner;
   final ForecastEngine? forecastEngine;
   final TuneRunner? tuneRunner;
+  final CvRunner? cvRunner;
+  final EnsembleRunner? ensembleRunner;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -540,6 +559,8 @@ class _HomePageState extends State<HomePage> {
         pickAudioFiles: widget.pickAudioFiles,
         forecastTrainRunner: widget.forecastTrainRunner,
         tuneRunner: widget.tuneRunner,
+        cvRunner: widget.cvRunner,
+        ensembleRunner: widget.ensembleRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
@@ -681,6 +702,10 @@ class TrainPage extends StatefulWidget {
     this.forecastTrainAvailable,
     this.tuneRunner,
     this.tuneAvailable,
+    this.cvRunner,
+    this.cvAvailable,
+    this.ensembleRunner,
+    this.ensembleAvailable,
     this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
@@ -766,6 +791,27 @@ class TrainPage extends StatefulWidget {
   /// no-Rust-engine fallback deterministically.
   final bool? tuneAvailable;
 
+  /// CSV cross-validation runner; null = the Rust engine in a
+  /// background isolate ([cvInIsolate]). Injectable for
+  /// widget tests.
+  final CvRunner? cvRunner;
+
+  /// Override for whether CV is available; null = available
+  /// when a runner is injected or the Rust library loaded
+  /// with `mmte_cv_json`. Tests use this to show the
+  /// no-Rust-engine fallback deterministically.
+  final bool? cvAvailable;
+
+  /// CSV ensemble training runner; null = the Rust engine in
+  /// a background isolate ([trainEnsembleInIsolate]).
+  /// Injectable for widget tests.
+  final EnsembleRunner? ensembleRunner;
+
+  /// Override for whether ensemble training is available;
+  /// null = available when a runner is injected or the Rust
+  /// library loaded with `mmte_train_ensemble_json`.
+  final bool? ensembleAvailable;
+
   /// Model library storage: "Save to library" and file saves
   /// (JSON/GGUF) add the trained model here. Injectable for tests.
   final LibraryStoreLoader libraryStoreLoader;
@@ -800,6 +846,22 @@ class _TrainPageState extends State<TrainPage> {
   bool _tuneTraining = false;
   RustTuneResult? _tuneResult;
   String? _tuneError;
+
+  // CSV cross-validation state (Rust `mmte_cv_json`).
+  bool _cvEnabled = false;
+  int _cvFolds = 5;
+  bool _cvTraining = false;
+  RustCvResult? _cvResult;
+  String? _cvError;
+
+  // CSV ensemble training state (Rust
+  // `mmte_train_ensemble_json`). Mutually exclusive with
+  // Tune: both replace what the main Train button does.
+  bool _ensembleEnabled = false;
+  int _ensembleMembers = 5;
+  bool _ensembleTraining = false;
+  RustEnsembleResult? _ensembleResult;
+  String? _ensembleError;
 
   // Text Q&A mode state.
   _TrainMode _mode = _TrainMode.csv;
@@ -892,6 +954,25 @@ class _TrainPageState extends State<TrainPage> {
       (widget.tuneRunner != null || (RustEngine.tryLoad()?.canTune ?? false));
 
   TuneRunner get _tuneRunner => widget.tuneRunner ?? tuneInIsolate;
+
+  bool get _cvAvailable =>
+      widget.cvAvailable ??
+      (widget.cvRunner != null || (RustEngine.tryLoad()?.canCv ?? false));
+
+  CvRunner get _cvRunner => widget.cvRunner ?? cvInIsolate;
+
+  bool get _ensembleAvailable =>
+      widget.ensembleAvailable ??
+      (widget.ensembleRunner != null ||
+          (RustEngine.tryLoad()?.canTrainEnsemble ?? false));
+
+  EnsembleRunner get _ensembleRunner =>
+      widget.ensembleRunner ?? trainEnsembleInIsolate;
+
+  /// Any CSV-mode work in flight (Dart train / tune / CV /
+  /// ensemble): the CSV controls lock while one runs.
+  bool get _csvBusy =>
+      _training || _tuneTraining || _cvTraining || _ensembleTraining;
 
   @override
   void dispose() {
@@ -991,6 +1072,8 @@ class _TrainPageState extends State<TrainPage> {
       _trainError = null;
       _tuneResult = null;
       _tuneError = null;
+      _ensembleResult = null;
+      _ensembleError = null;
     });
     try {
       final trainer = Trainer.fromCsv(
@@ -1065,6 +1148,8 @@ class _TrainPageState extends State<TrainPage> {
       _tuneError = null;
       _trainedModel = null;
       _trainError = null;
+      _ensembleResult = null;
+      _ensembleError = null;
     });
     RustTuneResult result;
     try {
@@ -1181,6 +1266,270 @@ class _TrainPageState extends State<TrainPage> {
         SnackBar(
           content: Text(
             'Bot မှာ သုံးမရပါ။ Could not use the tuned model in Bot: $e',
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Shared hyper-parameter check for the Rust CSV paths
+  /// (CV / ensemble): the Train page's hidden/epochs/lr
+  /// fields, validated for an instant MY+EN message instead
+  /// of a round trip. Returns the error, or null when valid.
+  String? _csvHyperParamError(List<int> hidden, int? epochs, double? lr) {
+    if (hidden.isEmpty) {
+      return 'Hidden units ထည့်ပါ (ဥပမာ 16)။ '
+          'Enter hidden units (e.g. 16).';
+    } else if (epochs == null || epochs < 1) {
+      return 'Epochs က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ '
+          'Epochs must be at least 1.';
+    } else if (lr == null || !lr.isFinite || lr <= 0) {
+      return 'Learning rate က 0 ထက် ကြီးရပါမယ်။ '
+          'Learning rate must be greater than 0.';
+    }
+    return null;
+  }
+
+  List<int> get _csvHidden => _hiddenController.text
+      .split(',')
+      .map((s) => int.tryParse(s.trim()))
+      .whereType<int>()
+      .where((n) => n > 0)
+      .toList();
+
+  /// Cross-validation (`mmte_cv_json`): train/validate one
+  /// model per fold on the pasted CSV, in a background
+  /// isolate. No Dart fallback and no Dart-computed metrics
+  /// — without the Rust engine the toggle card already
+  /// explained, and a failure here shows the engine's own
+  /// error after a MY+EN prefix.
+  Future<void> _runCv() async {
+    final label = _labelColumn;
+    final hidden = _csvHidden;
+    final epochs = int.tryParse(_epochsController.text.trim());
+    final lr = double.tryParse(_lrController.text.trim());
+    String? error;
+    if (_table == null || label == null) {
+      error =
+          'CSV data အရင် ထည့်ပါ။ '
+          'Paste CSV data (with a header row) first.';
+    } else if (_cvFolds > _table!.rows.length) {
+      error =
+          'Folds ($_cvFolds) က data row (${_table!.rows.length}) '
+          'ထက် များနေပါတယ်။ Folds ($_cvFolds) must not exceed '
+          'the number of data rows (${_table!.rows.length}).';
+    } else {
+      error = _csvHyperParamError(hidden, epochs, lr);
+    }
+    if (error != null) {
+      setState(() => _cvError = error);
+      return;
+    }
+    setState(() {
+      _cvTraining = true;
+      _cvResult = null;
+      _cvError = null;
+    });
+    RustCvResult result;
+    try {
+      result = await _cvRunner(
+        encodeCvRequest(
+          csv: _csvController.text,
+          label: label!,
+          folds: _cvFolds,
+          seed: 42,
+          task: _classification ? 'classification' : 'regression',
+          hidden: hidden,
+          epochs: epochs!,
+          lr: lr!,
+        ),
+      );
+      // The reply must echo the folds asked for; anything
+      // else is not the CV run the user requested.
+      if (result.ok && result.folds != _cvFolds) {
+        result = RustCvResult.failure(
+          'engine ran ${result.folds} folds, not the '
+          '$_cvFolds requested',
+        );
+      }
+    } catch (e) {
+      result = RustCvResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _cvTraining = false;
+      if (result.ok) {
+        _cvResult = result;
+      } else {
+        _cvError =
+            'Cross-validation မရပါ။ Could not run '
+            'cross-validation: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  /// Ensemble training (`mmte_train_ensemble_json`): train
+  /// several member models on the pasted CSV and combine
+  /// them, in a background isolate. Replaces the normal Dart
+  /// Train while the Ensemble toggle is on. No Dart fallback
+  /// — without the Rust engine the toggle card already
+  /// explained, and a failure here shows the engine's own
+  /// error after a MY+EN prefix.
+  Future<void> _trainEnsemble() async {
+    final label = _labelColumn;
+    final hidden = _csvHidden;
+    final epochs = int.tryParse(_epochsController.text.trim());
+    final lr = double.tryParse(_lrController.text.trim());
+    String? error;
+    if (_table == null || label == null) {
+      error =
+          'CSV data အရင် ထည့်ပါ။ '
+          'Paste CSV data (with a header row) first.';
+    } else {
+      error = _csvHyperParamError(hidden, epochs, lr);
+    }
+    if (error != null) {
+      setState(() => _ensembleError = error);
+      return;
+    }
+    setState(() {
+      _ensembleTraining = true;
+      _ensembleResult = null;
+      _ensembleError = null;
+      _trainedModel = null;
+      _trainError = null;
+      _tuneResult = null;
+      _tuneError = null;
+      _history.clear();
+    });
+    RustEnsembleResult result;
+    try {
+      result = await _ensembleRunner(
+        encodeEnsembleRequest(
+          csv: _csvController.text,
+          label: label!,
+          members: _ensembleMembers,
+          seed: 42,
+          task: _classification ? 'classification' : 'regression',
+          hidden: hidden,
+          epochs: epochs!,
+          lr: lr!,
+        ),
+      );
+      // The reply must echo the member count asked for;
+      // anything else is not the ensemble the user requested.
+      if (result.ok && result.members != _ensembleMembers) {
+        result = RustEnsembleResult.failure(
+          'engine trained ${result.members} members, not the '
+          '$_ensembleMembers requested',
+        );
+      }
+    } catch (e) {
+      result = RustEnsembleResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _ensembleTraining = false;
+      if (result.ok) {
+        _ensembleResult = result;
+      } else {
+        _ensembleError =
+            'Ensemble train မရပါ။ Could not train the '
+            'ensemble: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  Future<void> _saveEnsembleGguf() async {
+    final bytes = _ensembleResult?.ggufBytes;
+    if (bytes == null) return;
+    final fileName = '${_suggestedBaseName()}.gguf';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    final modelJson = _ensembleResult?.modelJson;
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'gguf',
+      bytes: bytes,
+      companionJsonBytes: modelJson == null
+          ? null
+          : Uint8List.fromList(utf8.encode(modelJson)),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
+  }
+
+  Future<void> _saveEnsembleToLibrary() async {
+    final bytes = _ensembleResult?.ggufBytes;
+    if (bytes == null) return;
+    final modelJson = _ensembleResult?.modelJson;
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'gguf',
+      bytes: bytes,
+      companionJsonBytes: modelJson == null
+          ? null
+          : Uint8List.fromList(utf8.encode(modelJson)),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_modelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
+        ),
+      ),
+    );
+  }
+
+  /// Use the ensemble model in the Bot MLP flow, exactly like
+  /// a normal trained model. That flow runs the model JSON,
+  /// so it needs the reply's `model_json`; without it, say so
+  /// honestly instead of faking a bot model from the GGUF
+  /// (Save GGUF / library still work).
+  void _useEnsembleInBot() {
+    final modelJson = _ensembleResult?.modelJson;
+    if (modelJson == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 6),
+          content: Text(
+            'ဒီ engine reply မှာ model JSON မပါလို့ Bot မှာ သုံးမရသေးပါ — '
+            'GGUF အဖြစ် သိမ်းထားနိုင်ပါတယ်။ '
+            'This engine reply carried no model JSON, so the Bot '
+            'cannot run the ensemble model yet — Save GGUF still works.',
+          ),
+        ),
+      );
+      return;
+    }
+    try {
+      widget.onUseInBot(
+        MmModel.fromJsonString(modelJson),
+        _modelNameController.text,
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Bot မှာ သုံးမရပါ။ Could not use the ensemble model in Bot: $e',
           ),
         ),
       );
@@ -3355,10 +3704,13 @@ class _TrainPageState extends State<TrainPage> {
             'instead of the values above.',
           ),
           value: _tuneEnabled,
-          onChanged: (_training || _tuneTraining)
+          onChanged: _csvBusy
               ? null
               : (v) => setState(() {
                   _tuneEnabled = v;
+                  // Tune and Ensemble both replace the main
+                  // Train action; only one can be on.
+                  if (v) _ensembleEnabled = false;
                   _tuneError = null;
                 }),
         ),
@@ -3371,28 +3723,126 @@ class _TrainPageState extends State<TrainPage> {
           ),
           const SizedBox(height: 8),
           if (!_tuneAvailable)
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(Icons.memory),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        'Tune ရန် Rust engine build လိုပါတယ်။ '
-                        'ဒီ install မှာ Rust engine မပါသေးလို့ tune '
-                        'မရသေးပါ — ပုံမှန် Train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
-                        'Tune needs the Rust engine build, which is '
-                        'not in this install yet. '
-                        'Normal Train still works.',
-                        style: Theme.of(context).textTheme.bodyMedium,
-                      ),
-                    ),
-                  ],
-                ),
+            _rustUnavailableCard(
+              'Tune ရန် Rust engine build လိုပါတယ်။ '
+              'ဒီ install မှာ Rust engine မပါသေးလို့ tune '
+              'မရသေးပါ — ပုံမှန် Train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+              'Tune needs the Rust engine build, which is '
+              'not in this install yet. '
+              'Normal Train still works.',
+            ),
+        ],
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Cross-validation (CV)'),
+          subtitle: const Text(
+            'Data ကို fold ခွဲပြီး fold တိုင်းမှာ train/validate လုပ်ကာ '
+            'ပျမ်းမျှ ရလဒ် ပြပါတယ် (Rust engine)။ '
+            'Split the data into folds, train and validate per '
+            'fold, and show the mean score.',
+          ),
+          value: _cvEnabled,
+          onChanged: _csvBusy
+              ? null
+              : (v) => setState(() {
+                  _cvEnabled = v;
+                  _cvError = null;
+                }),
+        ),
+        if (_cvEnabled) ...[
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text('Folds'),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 3, label: Text('3 folds')),
+                  ButtonSegment(value: 5, label: Text('5 folds')),
+                  ButtonSegment(value: 10, label: Text('10 folds')),
+                ],
+                selected: {_cvFolds},
+                onSelectionChanged: _csvBusy
+                    ? null
+                    : (s) => setState(() {
+                        _cvFolds = s.first;
+                        _cvError = null;
+                      }),
               ),
+              FilledButton.tonalIcon(
+                onPressed: (_table == null || _csvBusy || !_cvAvailable)
+                    ? null
+                    : _runCv,
+                icon: const Icon(Icons.fact_check),
+                label: Text(_cvTraining ? 'Running CV…' : 'Run CV'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (!_cvAvailable)
+            _rustUnavailableCard(
+              'Cross-validation ရန် Rust engine build လိုပါတယ်။ '
+              'ဒီ install မှာ Rust engine မပါသေးလို့ CV '
+              'မရသေးပါ — ပုံမှန် Train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+              'Cross-validation needs the Rust engine build, '
+              'which is not in this install yet. '
+              'Normal Train still works.',
+            ),
+        ],
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Ensemble (many models)'),
+          subtitle: const Text(
+            'Model အများကြီး train ပြီး ပေါင်းစပ်ထားတဲ့ model '
+            'တစ်ခု ထုတ်ပါတယ် (Rust engine)။ Train several '
+            'member models and combine them into one model — '
+            'the Train button below trains the ensemble.',
+          ),
+          value: _ensembleEnabled,
+          onChanged: _csvBusy
+              ? null
+              : (v) => setState(() {
+                  _ensembleEnabled = v;
+                  // Tune and Ensemble both replace the main
+                  // Train action; only one can be on.
+                  if (v) _tuneEnabled = false;
+                  _ensembleError = null;
+                }),
+        ),
+        if (_ensembleEnabled) ...[
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text('Members'),
+              SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 3, label: Text('3 members')),
+                  ButtonSegment(value: 5, label: Text('5 members')),
+                  ButtonSegment(value: 7, label: Text('7 members')),
+                ],
+                selected: {_ensembleMembers},
+                onSelectionChanged: _csvBusy
+                    ? null
+                    : (s) => setState(() {
+                        _ensembleMembers = s.first;
+                        _ensembleError = null;
+                      }),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (!_ensembleAvailable)
+            _rustUnavailableCard(
+              'Ensemble train ရန် Rust engine build လိုပါတယ်။ '
+              'ဒီ install မှာ Rust engine မပါသေးလို့ ensemble '
+              'မရသေးပါ — Ensemble ကို ပိတ်ပြီး ပုံမှန် Train ကို '
+              'ဆက်သုံးနိုင်ပါတယ်။\n'
+              'Ensemble training needs the Rust engine build, '
+              'which is not in this install yet. Turn Ensemble '
+              'off and normal Train still works.',
             ),
         ],
         const SizedBox(height: 16),
@@ -3400,19 +3850,22 @@ class _TrainPageState extends State<TrainPage> {
           children: [
             FilledButton.icon(
               onPressed: _tuneEnabled
-                  ? ((_table == null ||
-                            _tuneTraining ||
-                            _training ||
-                            !_tuneAvailable)
+                  ? ((_table == null || _csvBusy || !_tuneAvailable)
                         ? null
                         : _trainTune)
-                  : (_table == null || _training || _tuneTraining
+                  : _ensembleEnabled
+                  ? ((_table == null || _csvBusy || !_ensembleAvailable)
                         ? null
-                        : _train),
+                        : _trainEnsemble)
+                  : (_table == null || _csvBusy ? null : _train),
               icon: const Icon(Icons.play_arrow),
               label: Text(
                 _tuneEnabled
                     ? (_tuneTraining ? 'Tuning…' : 'Run tune search')
+                    : _ensembleEnabled
+                    ? (_ensembleTraining
+                          ? 'Training ensemble…'
+                          : 'Train ensemble')
                     : (_training ? 'Training…' : 'Train'),
               ),
             ),
@@ -3509,6 +3962,116 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
+        if (_cvTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ cross-validation လုပ်နေပါတယ်၊ စောင့်ပါ… '
+            'Running cross-validation on this device — please wait.',
+          ),
+        ],
+        if (_cvError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _cvError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (_cvResult != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Cross-validation: ${_cvResult!.folds} folds',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'Mean ${_cvResult!.metric}: '
+                    '${_cvResult!.meanMetric.toStringAsFixed(4)} '
+                    '± ${_cvResult!.stdMetric.toStringAsFixed(4)}',
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Fold results (${_cvResult!.foldMetrics.length}):',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  for (var i = 0; i < _cvResult!.foldMetrics.length; i++)
+                    Text(
+                      'Fold ${i + 1}: '
+                      '${_cvResult!.foldMetrics[i].toStringAsFixed(4)}',
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+        if (_ensembleTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ ensemble train နေပါတယ်၊ စောင့်ပါ… '
+            'Training the ensemble on this device — please wait.',
+          ),
+        ],
+        if (_ensembleError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _ensembleError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (_ensembleResult != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Ensemble trained: ${_modelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    '${_ensembleResult!.members} members'
+                    '${_ensembleResult!.valMetric != null ? ' · validation ${_ensembleResult!.metric} ${_ensembleResult!.valMetric!.toStringAsFixed(4)}' : ''}'
+                    ' · GGUF ${((_ensembleResult!.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _useEnsembleInBot,
+                        icon: const Icon(Icons.chat_bubble),
+                        label: const Text('Use in Bot'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveEnsembleGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveEnsembleToLibrary,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('Save to library'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (_history.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
@@ -3587,6 +4150,26 @@ class _TrainPageState extends State<TrainPage> {
           ),
         ],
       ],
+    );
+  }
+
+  /// Honest MY+EN card for a Rust-only CSV feature whose
+  /// symbol is missing from this install's engine build.
+  Widget _rustUnavailableCard(String text) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Icon(Icons.memory),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(text, style: Theme.of(context).textTheme.bodyMedium),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

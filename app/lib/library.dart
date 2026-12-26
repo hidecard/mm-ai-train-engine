@@ -34,9 +34,9 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.13.0+15`); a widget test asserts this string.
-const String appVersion = '1.13.0';
-const String appBuildNumber = '15';
+/// (`version: 1.14.0+16`); a widget test asserts this string.
+const String appVersion = '1.14.0';
+const String appBuildNumber = '16';
 
 enum SavedModelKind { mlp, text, image, audio, forecast }
 

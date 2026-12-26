@@ -112,7 +112,7 @@ typedef AudioFilesPicker = Future<List<PickedBytesFile>?> Function();
 Future<List<PickedBytesFile>?> pickAudioFilesWithFilePicker() async {
   final result = await FilePicker.platform.pickFiles(
     type: FileType.custom,
-    allowedExtensions: const ['wav'],
+    allowedExtensions: const ['wav', 'flac'],
     allowMultiple: true,
     withData: true,
   );
@@ -815,6 +815,7 @@ class _TrainPageState extends State<TrainPage> {
   final _forecastModelNameController = TextEditingController(
     text: 'My forecast model',
   );
+  String _forecastModelKind = 'mlp';
   bool _forecastTraining = false;
   RustForecastTrainResult? _forecastTrainResult;
   String? _forecastTrainError;
@@ -1889,7 +1890,7 @@ class _TrainPageState extends State<TrainPage> {
     } else if (_audioClasses.any((c) => c.files.isEmpty)) {
       final empty = names[_audioClasses.indexWhere((c) => c.files.isEmpty)];
       error =
-          '"$empty" အတွက် .wav ဖိုင် ထည့်ပါ။ Add .wav files for '
+          '"$empty" အတွက် .wav ဖိုင် ထည့်ပါ။ Add .wav/.flac files for '
           '"$empty" (at least 1 per class; 10 or more is better).';
     }
     final totalFiles = _audioClasses.fold(0, (sum, c) => sum + c.files.length);
@@ -2225,7 +2226,7 @@ class _TrainPageState extends State<TrainPage> {
                       ? null
                       : () => _pickAudioForClass(cls),
                   icon: const Icon(Icons.audio_file),
-                  label: const Text('Add .wav files'),
+                  label: const Text('Add .wav/.flac files'),
                 ),
                 Text(
                   count == 0
@@ -2266,7 +2267,7 @@ class _TrainPageState extends State<TrainPage> {
               const SizedBox(height: 8),
               Text(
                 'Tip: 10+ short .wav clips per class is better. '
-                '.wav only.',
+                '.wav/.flac only.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
@@ -2358,6 +2359,7 @@ class _TrainPageState extends State<TrainPage> {
           window: window!,
           horizon: horizon!,
           epochs: epochs!,
+          model: _forecastModelKind,
         ),
       );
     } catch (e) {
@@ -2522,9 +2524,30 @@ class _TrainPageState extends State<TrainPage> {
           ],
         ),
         const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          children: [
+            ChoiceChip(
+              label: const Text('MLP'),
+              selected: _forecastModelKind == 'mlp',
+              onSelected: _forecastTraining
+                  ? null
+                  : (_) => setState(() => _forecastModelKind = 'mlp'),
+            ),
+            ChoiceChip(
+              label: const Text('GRU'),
+              selected: _forecastModelKind == 'gru',
+              onSelected: _forecastTraining
+                  ? null
+                  : (_) => setState(() => _forecastModelKind = 'gru'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
         const Text(
           'Window = past values the model looks at; horizon = how '
-          'many next values to forecast.',
+          'many next values to forecast. GRU reads the window one '
+          'value at a time (slower, can fit trends better).',
         ),
         const SizedBox(height: 16),
         Row(
@@ -4326,7 +4349,7 @@ class _BotPageState extends State<BotPage> {
     if (engine == null || bytes == null || _audioBusy) return;
     final PickedBytesFile? picked;
     try {
-      picked = await widget.pickBytesFile(extensions: const ['wav']);
+      picked = await widget.pickBytesFile(extensions: const ['wav', 'flac']);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -5147,7 +5170,7 @@ class _BotPageState extends State<BotPage> {
                     onPressed: _audioBusy ? null : _pickWavToPredict,
                     icon: const Icon(Icons.audio_file),
                     label: Text(
-                      _audioBusy ? 'Predicting…' : 'Pick .wav to predict',
+                      _audioBusy ? 'Predicting…' : 'Pick .wav/.flac to predict',
                     ),
                   ),
                 ),

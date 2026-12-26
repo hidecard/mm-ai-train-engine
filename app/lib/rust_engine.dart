@@ -1203,12 +1203,14 @@ String encodeForecastTrainRequest({
   int window = 24,
   int horizon = 6,
   int epochs = 100,
+  String model = 'mlp',
 }) {
   return jsonEncode({
     'series': series,
     'window': window,
     'horizon': horizon,
     'epochs': epochs,
+    'model': model,
   });
 }
 

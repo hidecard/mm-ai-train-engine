@@ -4,6 +4,26 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.7.0
+
+Audio augmentation + cross-validation + ensembles.
+Engine 1.7.0, app 1.14.0.
+
+- Audio augmentation: `train-audio --augment [--aug-copies N]` adds
+  deterministic noise (SNR) / gain / WSOLA-lite time-stretch /
+  pitch-shift / time-shift copies of TRAIN clips only; validation
+  stays clean. Own DSP, no MP3/Opus decoder (convert to WAV/FLAC).
+- Cross-validation: `mm-ai-train cv` k-fold (2..=20, stratified
+  classification, shuffled/contiguous regression), per-fold +
+  mean ± std accuracy/RMSE/MAE, work budget. App CSV CV toggle via
+  FFI `mmte_cv_json` (folds 3/5/10, honest no-engine fallback).
+- Ensembles: `train --ensemble N [--no-bootstrap]` bagged
+  single-hidden-layer MLPs averaged (mean probs/outputs) in one
+  `mmte-ensemble` GGUF bundle; `predict`/`inspect` read it directly.
+  App ensemble toggle via FFI `mmte_train_ensemble_json` (held-out
+  val_metric, GGUF bundle, deliberately no model_json).
+- Docs EN+MY 16-audio-augment-cv-ensemble.
+
 ## v1.6.0
 
 Tune search + multivariate forecast + image augmentation.

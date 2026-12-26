@@ -19,10 +19,13 @@ Train small models on your own data, on your own machine:
   in `docs/en/09-llama-gguf.md`
 - **Hyperparameter search** — `tune` grid/random over lr × hidden width ×
   epochs with held-out validation, best retrained on all rows
+- **Cross-validation + ensembles** — `cv` k-fold mean ± std (stratified),
+  `train --ensemble N` bagged members averaged in one GGUF bundle
 - **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class,
   optional `--augment` training-split augmentation
 - **Audio classifier** from WAV/FLAC folders — own WAV + FLAC decoders, FFT/log-mel
-  features + MLP (`train-audio` / `predict-audio` / `demo-audio`)
+  features + MLP (`train-audio` / `predict-audio` / `demo-audio`), optional
+  `--augment` (noise/gain/stretch/pitch/shift, train split only)
 - **Time-series forecast** from a CSV series — window MLP or GRU (`--model gru`),
   univariate or multivariate (`--columns a,b,c --target a`, target-only
   horizon), honest naive-baseline metrics (`train-forecast` / `predict-forecast`)
@@ -32,7 +35,7 @@ Train small models on your own data, on your own machine:
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
   in the browser, own JS glue, nothing uploaded
 
-Engine **v1.6.0** · App **1.13.0** · MIT license
+Engine **v1.7.0** · App **1.14.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -51,6 +54,8 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
 - **Tune** — `tune` grid/random search နဲ့ lr/hidden/epochs အကောင်းဆုံး
   setting ရှာပြီး best model ကို data အကုန်နဲ့ ပြန် train ပေးပါတယ်။
+- **CV + Ensemble** — `cv` k-fold mean ± std၊ `train --ensemble N` bagged
+  member တွေ ပျမ်းမျှတဲ့ GGUF bundle တစ်ဖိုင်။
 - **Image** — `train-image` folder-per-class image (`.png`/`.jpg`/`.pgm`/`.ppm`)
   small CNN train, `--augment` နဲ့ training split ကိုပဲ ချဲ့လို့ရပြီး
   `predict-image` predict လို့ရပါတယ်။

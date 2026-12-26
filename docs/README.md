@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v1.6.0 · App 1.13.0**
+**Engine v1.7.0 · App 1.14.0**
 
 ## English
 
@@ -23,6 +23,7 @@ account, no network needed for training or prediction.
 13. [WASM demo, resume, tied embeddings, iOS](en/13-wasm-resume-ios.md) — browser demo, `--resume`/`--checkpoint-out`, `--tied-embeddings`, iOS scaffold status
 14. [GRU forecast, FLAC, Pages, icons, crates.io](en/14-gru-flac-pages.md) — `--model gru`, `.flac` audio, GitHub Pages demo, app icon, publish readiness
 15. [Tune search, multivariate forecast, image augmentation](en/15-tune-multivariate-augment.md) — `tune` grid/random, `--columns/--target` forecast, `train-image --augment`
+16. [Audio augmentation, cross-validation, ensembles](en/16-audio-augment-cv-ensemble.md) — `train-audio --augment`, `cv`, `train --ensemble`
 
 ## မြန်မာ
 
@@ -41,10 +42,11 @@ account, no network needed for training or prediction.
 13. [WASM demo, resume, tied embeddings, iOS](my/13-wasm-resume-ios.md) — browser demo, `--resume`, iOS အခြေအနေ
 14. [GRU forecast, FLAC, Pages, icon, crates.io](my/14-gru-flac-pages.md) — `--model gru`, `.flac`, Pages demo
 15. [Tune search, multivariate forecast, image augmentation](my/15-tune-multivariate-augment.md) — `tune` grid/random, `--columns/--target` forecast, `train-image --augment`
+16. [Audio augmentation, cross-validation, ensemble](my/16-audio-augment-cv-ensemble.md) — `train-audio --augment`, `cv`, `train --ensemble`
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v1.6.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v1.7.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

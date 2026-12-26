@@ -8,8 +8,8 @@
 //!   [`mmte_model_info_json`], [`mmte_train_text_json`],
 //!   [`mmte_train_image_json`], [`mmte_predict_image_json`],
 //!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`],
-//!   [`mmte_train_forecast_json`] and
-//!   [`mmte_predict_forecast_json`] return
+//!   [`mmte_train_forecast_json`],
+//!   [`mmte_predict_forecast_json`] and [`mmte_tune_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -1974,6 +1974,72 @@ pub extern "C" fn mmte_predict_audio_json(input_json: *const c_char) -> *mut c_c
     json_ffi_entry(input_json, "mmte_predict_audio_json", predict_audio_inner)
 }
 
+/// Largest CSV accepted by [`mmte_tune_json`] (bytes of UTF-8 in the
+/// `csv` field; the whole input JSON is capped separately).
+const MAX_TUNE_CSV_BYTES: usize = 256 * 1024;
+/// Largest whole input JSON accepted by [`mmte_tune_json`].
+const MAX_TUNE_INPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Most trials one app tune search may run (the CLI allows more).
+const MAX_TUNE_TRIALS: usize = 100;
+/// Tune work budget in row-epochs across all trials (plus the final
+/// retrain): rows x (sum of trial epochs + best epochs). Bounds a
+/// phone run to seconds; over-budget requests are a clear error.
+const MAX_TUNE_WORK: f64 = 2_000_000.0;
+
+/// Optional `columns` field of a forecast request: trimmed non-empty
+/// names, at most 64, no duplicates. Absent/null = `None`.
+fn forecast_columns_field(entries: &[(String, Json)]) -> Result<Option<Vec<String>>, String> {
+    match object_field(entries, "columns") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 64 => {
+            let mut columns: Vec<String> = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Str(s) if !s.trim().is_empty() && s.trim().chars().count() <= 128 => {
+                        let name = s.trim().to_string();
+                        if columns.contains(&name) {
+                            return Err(format!("train request: duplicate column name {name:?}"));
+                        }
+                        columns.push(name);
+                    }
+                    _ => {
+                        return Err(
+                            "train request: \"columns\" must be non-empty name strings".into()
+                        )
+                    }
+                }
+            }
+            Ok(Some(columns))
+        }
+        Some(_) => Err("train request: \"columns\" must be 1..=64 name strings".into()),
+    }
+}
+
+/// Optional `target` field of a forecast request.
+fn forecast_target_field(entries: &[(String, Json)]) -> Result<Option<String>, String> {
+    match object_field(entries, "target") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
+        Some(_) => Err("train request: \"target\" must be a non-empty string".into()),
+    }
+}
+
+/// `"columns":[...],"target":"..."` echo fragment (no leading comma),
+/// or empty when there is nothing to echo.
+fn forecast_echo_json(columns: Option<&[String]>, target: Option<&str>) -> String {
+    match (columns, target) {
+        (Some(columns), Some(target)) => {
+            let names: Vec<String> = columns.iter().map(|c| json_escape(c)).collect();
+            format!(
+                ",\"columns\":[{}],\"target\":{}",
+                names.join(","),
+                json_escape(target)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
 fn train_forecast_inner(input_json: &str) -> Result<String, String> {
     if input_json.len() > MAX_FORECAST_INPUT_BYTES {
         return Err(format!(
@@ -1986,17 +2052,72 @@ fn train_forecast_inner(input_json: &str) -> Result<String, String> {
         Json::Obj(entries) => entries,
         _ => return Err("train request: expected a JSON object".into()),
     };
-    let series: Vec<f32> = match object_field(entries, "series") {
+    // Multivariate shape: {"rows":[[...],...],"columns":[...],
+    // "target":"..."} (one row per time step, values in columns
+    // order). Legacy shape: {"series":[...]} optionally naming its
+    // single column via columns/target. Both present is ambiguous.
+    let columns = forecast_columns_field(entries)?;
+    let target = forecast_target_field(entries)?;
+    let rows_field = object_field(entries, "rows");
+    let series_field = object_field(entries, "series");
+    if rows_field.is_some() && series_field.is_some() {
+        return Err(
+            "train request: send either \"series\" (univariate) or \"rows\" \
+             (multivariate), not both"
+                .into(),
+        );
+    }
+    let multi_rows: Option<Vec<Vec<f32>>> = match rows_field {
+        None | Some(Json::Null) => None,
+        Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 100_000 => {
+            let width = columns.as_ref().map_or(0, |c| c.len());
+            if width == 0 {
+                return Err("train request: \"rows\" needs \"columns\" naming each value".into());
+            }
+            let mut rows = Vec::with_capacity(items.len());
+            for (r, item) in items.iter().enumerate() {
+                let cells = match item {
+                    Json::Arr(cells) if cells.len() == width => cells,
+                    _ => {
+                        return Err(format!(
+                            "train request: \"rows\"[{r}] must hold {width} numbers \
+                             (one per column)"
+                        ))
+                    }
+                };
+                let mut row = Vec::with_capacity(width);
+                for cell in cells {
+                    match cell {
+                        Json::Num(n) if n.is_finite() && (*n as f32).is_finite() => {
+                            row.push(*n as f32)
+                        }
+                        _ => {
+                            return Err(
+                                "train request: \"rows\" values must be finite numbers".into()
+                            )
+                        }
+                    }
+                }
+                rows.push(row);
+            }
+            Some(rows)
+        }
+        Some(_) => {
+            return Err("train request: \"rows\" must be a non-empty array of number rows".into())
+        }
+    };
+    let series: Vec<f32> = match series_field {
         Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 100_000 => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    Json::Num(n) if n.is_finite() => out.push(*n as f32),
+                    Json::Num(n) if n.is_finite() && (*n as f32).is_finite() => out.push(*n as f32),
                     _ => return Err("train request: \"series\" must be finite numbers".into()),
                 }
             }
             out
         }
+        _ if multi_rows.is_some() => Vec::new(),
         _ => return Err("train request: \"series\" must be a non-empty number array".into()),
     };
     let window = train_int_field(entries, "window", 24, 1, 512)?;
@@ -2041,18 +2162,81 @@ fn train_forecast_inner(input_json: &str) -> Result<String, String> {
     } else {
         hidden
     };
-    let (model, report) = crate::forecast::ForecastModel::train_with_kind(
-        kind, &series, window, horizon, &hidden, epochs, lr, seed,
-    )
-    .map_err(|e| e.to_string())?;
-    let forecast = model.predict(&series).map_err(|e| e.to_string())?;
+    let (model, report, forecast, train_points, echo) = if let Some(rows) = &multi_rows {
+        let columns = columns.clone().expect("rows validated with columns");
+        let target = target.clone().ok_or(
+            "train request: multivariate \"rows\" needs \"target\" naming the \
+             column to forecast",
+        )?;
+        let target_idx = columns.iter().position(|c| c == &target).ok_or_else(|| {
+            format!("train request: \"target\" {target:?} is not one of \"columns\"")
+        })?;
+        // Column-major for the core trainer.
+        let multi: Vec<Vec<f32>> = (0..columns.len())
+            .map(|c| rows.iter().map(|row| row[c]).collect())
+            .collect();
+        let (mut model, report) = crate::forecast::ForecastModel::train_multi_with_kind(
+            kind, &multi, target_idx, window, horizon, &hidden, epochs, lr, seed,
+        )
+        .map_err(|e| e.to_string())?;
+        model
+            .set_column_names(columns.clone())
+            .map_err(|e| e.to_string())?;
+        let forecast = model
+            .predict_multi_columns(&multi)
+            .map_err(|e| e.to_string())?;
+        let echo = forecast_echo_json(Some(&columns), Some(&target));
+        (model, report, forecast, rows.len(), echo)
+    } else {
+        // Legacy univariate. columns/target may name the single
+        // column; when they do, echo them back (and store the name)
+        // so the app can tell a named model from an old build. A
+        // multi-column list with a flat series is an error, never a
+        // silent univariate train.
+        let (mut model, report) = crate::forecast::ForecastModel::train_with_kind(
+            kind, &series, window, horizon, &hidden, epochs, lr, seed,
+        )
+        .map_err(|e| e.to_string())?;
+        let forecast = model.predict(&series).map_err(|e| e.to_string())?;
+        let echo = match (&columns, &target) {
+            (None, None) => String::new(),
+            (Some(columns), target) if columns.len() == 1 => {
+                let target = target.clone().unwrap_or_else(|| columns[0].clone());
+                if target != columns[0] {
+                    return Err(format!(
+                        "train request: \"target\" {target:?} is not the single \
+                         \"columns\" entry {:?}",
+                        columns[0]
+                    ));
+                }
+                model
+                    .set_column_names(columns.clone())
+                    .map_err(|e| e.to_string())?;
+                forecast_echo_json(Some(columns), Some(&target))
+            }
+            (Some(columns), _) => {
+                return Err(format!(
+                    "train request: {} \"columns\" with a flat \"series\"; \
+                     send \"rows\" for multivariate training",
+                    columns.len()
+                ))
+            }
+            (None, Some(target)) => {
+                model
+                    .set_column_names(vec![target.clone()])
+                    .map_err(|e| e.to_string())?;
+                forecast_echo_json(Some(std::slice::from_ref(target)), Some(target))
+            }
+        };
+        (model, report, forecast, series.len(), echo)
+    };
     let model_file = crate::checkpoint::ForecastModelFile {
         model,
         val_mae: report.val_mae as f64,
         val_rmse: report.val_rmse as f64,
         naive_val_mae: report.naive_val_mae as f64,
         naive_val_rmse: report.naive_val_rmse as f64,
-        train_points: series.len(),
+        train_points,
     };
     let gguf = crate::gguf::forecast_gguf_bytes_quantized(&model_file, Quantization::F32)
         .map_err(|e| e.to_string())?;
@@ -2062,7 +2246,7 @@ fn train_forecast_inner(input_json: &str) -> Result<String, String> {
     let encoded = base64_encode(&gguf);
     Ok(format!(
         "{{\"ok\":true,\"val_mae\":{:?},\"val_rmse\":{:?},\"naive_val_mae\":{:?},\
-         \"naive_val_rmse\":{:?},\"train_mae\":{:?},\"forecast\":[{}],\
+         \"naive_val_rmse\":{:?},\"train_mae\":{:?},\"forecast\":[{}]{echo},\
          \"gguf_b64\":\"{encoded}\",\"gguf_base64\":\"{encoded}\"}}",
         report.val_mae,
         report.val_rmse,
@@ -2073,12 +2257,19 @@ fn train_forecast_inner(input_json: &str) -> Result<String, String> {
     ))
 }
 
-/// Train a window-MLP forecast model on-device (app Train page
-/// Forecast mode; FFI twin of CLI `train-forecast`).
-/// Input: `{"series":[1.0,...],"window":24,"horizon":6,"epochs":100}`.
+/// Train a forecast model on-device (app Train page Forecast mode;
+/// FFI twin of CLI `train-forecast`).
+/// Univariate input: `{"series":[1.0,...],"window":24,"horizon":6,
+/// "epochs":100}` (optionally `"columns":["sales"],"target":"sales"`
+/// naming the single column). Multivariate input:
+/// `{"rows":[[12.0,30.0],...],"columns":["sales","temp"],
+/// "target":"sales",...}` — one row per time step, values in
+/// `columns` order; the model forecasts the target column only.
 /// Returns `{"ok":true,"val_mae":f,"naive_val_mae":f,"forecast":[...],
-/// "gguf_b64":"..."}` (mmte-forecast GGUF) or error shape.
-/// Caller frees with [`mmte_free_string`].
+/// "gguf_b64":"..."}` (mmte-forecast GGUF), echoing
+/// `"columns"`/`"target"` whenever the request named them, or the
+/// `{"ok":false,"error":"..."}` shape. Caller frees with
+/// [`mmte_free_string`].
 #[no_mangle]
 pub extern "C" fn mmte_train_forecast_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_train_forecast_json", train_forecast_inner)
@@ -2103,33 +2294,6 @@ fn predict_forecast_inner(input_json: &str) -> Result<String, String> {
             Some(Json::Str(s)) => s.as_str(),
             _ => return Err("predict request: \"gguf_b64\" is required".into()),
         };
-    // Canonical field is "values" (the recent values, oldest
-    // first); "recent" / "series" are accepted spellings, mirroring
-    // the gguf_b64/gguf_base64 alias above.
-    let value_items = match object_field(entries, "values")
-        .or_else(|| object_field(entries, "recent"))
-        .or_else(|| object_field(entries, "series"))
-    {
-        Some(Json::Arr(items)) if !items.is_empty() => items,
-        _ => return Err("predict request: \"values\" must be a non-empty array of numbers".into()),
-    };
-    if value_items.len() > MAX_FORECAST_PREDICT_VALUES {
-        return Err(format!(
-            "predict request: {} values, over the {MAX_FORECAST_PREDICT_VALUES}-value limit",
-            value_items.len()
-        ));
-    }
-    let mut values: Vec<f32> = Vec::with_capacity(value_items.len());
-    for (index, item) in value_items.iter().enumerate() {
-        match item {
-            Json::Num(n) if n.is_finite() && (*n as f32).is_finite() => values.push(*n as f32),
-            _ => {
-                return Err(format!(
-                    "predict request: \"values\"[{index}] must be a finite number"
-                ))
-            }
-        }
-    }
     let gguf = base64_decode(gguf_b64, "model", MAX_MODEL_BYTES)?;
     let (model, _arch) = any_model_from_gguf_bytes(&gguf)?;
     let file = match model {
@@ -2142,29 +2306,142 @@ fn predict_forecast_inner(input_json: &str) -> Result<String, String> {
     };
     let window = file.model.window();
     let horizon = file.model.horizon();
-    if values.len() < window {
-        return Err(format!(
-            "predict request: need at least {window} recent values \
-             (this model's window), got {}",
-            values.len()
-        ));
+    // Multivariate shape: {"rows":[[...],...]} — one row per time
+    // step, values in the model's stored columns order. Legacy
+    // shape: {"values":[...]} (aliases "recent"/"series"). The two
+    // never mix, and each model kind accepts only its own shape, so
+    // a multi-column model can never silently predict from one
+    // column (or the reverse).
+    let rows_field = object_field(entries, "rows");
+    let values_field = object_field(entries, "values")
+        .or_else(|| object_field(entries, "recent"))
+        .or_else(|| object_field(entries, "series"));
+    if rows_field.is_some() && values_field.is_some() {
+        return Err(
+            "predict request: send either \"values\" (univariate) or \"rows\" \
+             (multivariate), not both"
+                .into(),
+        );
     }
-    // Extra older values are ignored: predict reads the last
-    // `window` values (the CLI `predict-forecast` behaviour).
-    let forecast = file.model.predict(&values).map_err(|e| e.to_string())?;
+    let (forecast, echo) = if let Some(rows_field) = rows_field {
+        if !file.model.is_multivariate() {
+            return Err(
+                "predict request: \"rows\" needs a multivariate forecast model; \
+                 this model is univariate (send \"values\")"
+                    .into(),
+            );
+        }
+        let items = match rows_field {
+            Json::Arr(items) if !items.is_empty() => items,
+            _ => {
+                return Err(
+                    "predict request: \"rows\" must be a non-empty array of number rows".into(),
+                )
+            }
+        };
+        if items.len() > MAX_FORECAST_PREDICT_VALUES {
+            return Err(format!(
+                "predict request: {} rows, over the {MAX_FORECAST_PREDICT_VALUES}-row limit",
+                items.len()
+            ));
+        }
+        let width = file.model.n_columns();
+        let mut rows: Vec<Vec<f32>> = Vec::with_capacity(items.len());
+        for (r, item) in items.iter().enumerate() {
+            let cells = match item {
+                Json::Arr(cells) if cells.len() == width => cells,
+                _ => {
+                    return Err(format!(
+                        "predict request: \"rows\"[{r}] must hold {width} numbers \
+                         (columns {})",
+                        file.model.column_names().join(", ")
+                    ))
+                }
+            };
+            let mut row = Vec::with_capacity(width);
+            for cell in cells {
+                match cell {
+                    Json::Num(n) if n.is_finite() && (*n as f32).is_finite() => row.push(*n as f32),
+                    _ => {
+                        return Err("predict request: \"rows\" values must be finite numbers".into())
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        if rows.len() < window {
+            return Err(format!(
+                "predict request: need at least {window} recent rows \
+                 (this model's window), got {}",
+                rows.len()
+            ));
+        }
+        // Extra older rows are ignored (predict_multi reads the tail).
+        let forecast = file.model.predict_multi(&rows).map_err(|e| e.to_string())?;
+        let echo = forecast_echo_json(Some(file.model.column_names()), file.model.target_name());
+        (forecast, echo)
+    } else {
+        if file.model.is_multivariate() {
+            return Err(format!(
+                "predict request: this is a multivariate forecast model \
+                 (columns {}, target {}); send \"rows\" with one row per time step",
+                file.model.column_names().join(", "),
+                file.model.target_name().unwrap_or("?")
+            ));
+        }
+        let value_items = match values_field {
+            Some(Json::Arr(items)) if !items.is_empty() => items,
+            _ => {
+                return Err(
+                    "predict request: \"values\" must be a non-empty array of numbers".into(),
+                )
+            }
+        };
+        if value_items.len() > MAX_FORECAST_PREDICT_VALUES {
+            return Err(format!(
+                "predict request: {} values, over the {MAX_FORECAST_PREDICT_VALUES}-value limit",
+                value_items.len()
+            ));
+        }
+        let mut values: Vec<f32> = Vec::with_capacity(value_items.len());
+        for (index, item) in value_items.iter().enumerate() {
+            match item {
+                Json::Num(n) if n.is_finite() && (*n as f32).is_finite() => values.push(*n as f32),
+                _ => {
+                    return Err(format!(
+                        "predict request: \"values\"[{index}] must be a finite number"
+                    ))
+                }
+            }
+        }
+        if values.len() < window {
+            return Err(format!(
+                "predict request: need at least {window} recent values \
+                 (this model's window), got {}",
+                values.len()
+            ));
+        }
+        // Extra older values are ignored: predict reads the last
+        // `window` values (the CLI `predict-forecast` behaviour).
+        let forecast = file.model.predict(&values).map_err(|e| e.to_string())?;
+        (forecast, String::new())
+    };
     if forecast.len() != horizon || forecast.iter().any(|v| !v.is_finite()) {
         return Err("prediction produced invalid forecast values".into());
     }
     let forecast_json: Vec<String> = forecast.iter().map(|v| format!("{v:?}")).collect();
     Ok(format!(
-        "{{\"ok\":true,\"forecast\":[{}],\"window\":{window},\"horizon\":{horizon}}}",
+        "{{\"ok\":true,\"forecast\":[{}],\"window\":{window},\"horizon\":{horizon}{echo}}}",
         forecast_json.join(",")
     ))
 }
 
 /// Predict the next `horizon` values with an mmte-forecast GGUF
 /// (app Bot page; FFI twin of CLI `predict-forecast`).
-/// Input: `{"gguf_b64":"...","values":[1.0,...]}` — the model
+/// Univariate input: `{"gguf_b64":"...","values":[1.0,...]}`.
+/// Multivariate input: `{"gguf_b64":"...","rows":[[12.0,30.0],...]}`
+/// (one row per time step, values in the model's stored `columns`
+/// order; the reply echoes `columns`/`target`). The model
 /// crosses base64-encoded in the single JSON argument (the
 /// [`mmte_predict_audio_json`] convention), and `values` are the
 /// recent values oldest-first: at least the model's `window` of
@@ -2182,6 +2459,225 @@ pub extern "C" fn mmte_predict_forecast_json(input_json: *const c_char) -> *mut 
         "mmte_predict_forecast_json",
         predict_forecast_inner,
     )
+}
+
+fn tune_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_TUNE_INPUT_BYTES {
+        return Err(format!(
+            "tune request is {} bytes, over the {MAX_TUNE_INPUT_BYTES}-byte limit",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json).map_err(|e| format!("tune request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("tune request: expected a JSON object".into()),
+    };
+    let csv = match object_field(entries, "csv") {
+        Some(Json::Str(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => return Err("tune request: \"csv\" must be the pasted CSV text".into()),
+    };
+    if csv.len() > MAX_TUNE_CSV_BYTES {
+        return Err(format!(
+            "tune request: csv is {} bytes, over the {MAX_TUNE_CSV_BYTES}-byte limit; \
+             paste fewer rows or use the CLI (mm-ai-train tune)",
+            csv.len()
+        ));
+    }
+    let label = match object_field(entries, "label") {
+        Some(Json::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return Err("tune request: \"label\" must name the label column".into()),
+    };
+    let search = match object_field(entries, "search") {
+        None | Some(Json::Null) => crate::tune::SearchKind::Random,
+        Some(Json::Str(name)) => crate::tune::SearchKind::from_name(name)
+            .ok_or_else(|| "tune request: \"search\" must be \"grid\" or \"random\"".to_string())?,
+        Some(_) => return Err("tune request: \"search\" must be \"grid\" or \"random\"".into()),
+    };
+    let trials = train_int_field(entries, "trials", 12, 1, MAX_TUNE_TRIALS)?;
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => return Err("tune request: \"seed\" must be a non-negative integer".into()),
+    };
+
+    // Classification only in the app (the CLI `tune --task regression`
+    // covers regression): every column except the label is a numeric
+    // feature, exactly like the app CSV trainer.
+    let columns = crate::formats::csv_columns(csv).map_err(|e| e.to_string())?;
+    if !columns.contains(&label) {
+        return Err(format!(
+            "tune request: label column {label:?} is not in the CSV header {columns:?}"
+        ));
+    }
+    let feature_names: Vec<String> = columns.iter().filter(|c| **c != label).cloned().collect();
+    if feature_names.is_empty() {
+        return Err("tune request: CSV needs at least one feature column".into());
+    }
+    let feature_refs: Vec<&str> = feature_names.iter().map(|s| s.as_str()).collect();
+    let (dataset, class_names) =
+        crate::formats::classification_from_csv_str_labeled(csv, &feature_refs, &label)
+            .map_err(|e| e.to_string())?;
+
+    // Standardize features like the CLI `train`/`tune` commands; the
+    // stats travel in the saved model so prediction applies the same
+    // transform.
+    let dim = dataset.input_dim();
+    let n = dataset.len() as f32;
+    let mut mean = vec![0.0f32; dim];
+    for row in dataset.inputs() {
+        for (i, v) in row.iter().enumerate() {
+            mean[i] += v / n;
+        }
+    }
+    let mut var = vec![0.0f32; dim];
+    for row in dataset.inputs() {
+        for (i, v) in row.iter().enumerate() {
+            var[i] += (v - mean[i]) * (v - mean[i]) / n;
+        }
+    }
+    let std: Vec<f32> = var
+        .iter()
+        .map(|v| {
+            let s = v.sqrt();
+            if s < 1e-8 {
+                1.0
+            } else {
+                s
+            }
+        })
+        .collect();
+    let inputs: Vec<Vec<f32>> = dataset
+        .inputs()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .zip(&mean)
+                .zip(&std)
+                .map(|((x, m), s)| (x - m) / s)
+                .collect()
+        })
+        .collect();
+    let standardized = crate::data::Dataset::classification(inputs, dataset.labels().to_vec())
+        .map_err(|e| e.to_string())?;
+
+    // App search space: random draws sample lr log-uniformly and
+    // width/epochs from small lists; grid is the 3x2 default product.
+    let config = match search {
+        crate::tune::SearchKind::Grid => crate::tune::TuneConfig {
+            search,
+            seed,
+            ..crate::tune::TuneConfig::default()
+        },
+        crate::tune::SearchKind::Random => crate::tune::TuneConfig {
+            search,
+            lrs: vec![0.001, 0.01, 0.05],
+            hidden_sizes: vec![8, 16, 32, 64],
+            epochs_list: vec![30, 60, 100],
+            trials,
+            seed,
+            log_uniform_lr: true,
+            lr_range: Some((0.0001, 0.1)),
+            ..crate::tune::TuneConfig::default()
+        },
+    };
+    let max_epochs = config.epochs_list.iter().max().copied().unwrap_or(0) as f64;
+    let trial_count = match search {
+        crate::tune::SearchKind::Grid => {
+            (config.lrs.len() * config.hidden_sizes.len() * config.epochs_list.len()) as f64
+        }
+        crate::tune::SearchKind::Random => trials as f64,
+    };
+    let work = dataset.len() as f64 * max_epochs * (trial_count + 1.0);
+    if work > MAX_TUNE_WORK {
+        return Err(format!(
+            "tune request: {} rows x {trial_count:.0} trials is over the on-device \
+             work budget; paste fewer rows, ask for fewer trials, or use the CLI \
+             (mm-ai-train tune)",
+            dataset.len()
+        ));
+    }
+
+    let result = crate::tune::tune_mlp(&standardized, &config).map_err(|e| e.to_string())?;
+    let best = result.best_params();
+    // Retrain the winner on ALL rows for the model the app keeps.
+    let (model, final_loss) = crate::tune::train_with_params(
+        &standardized,
+        &best,
+        config.batch_size,
+        config.activation,
+        config.seed,
+    )
+    .map_err(|e| e.to_string())?;
+    let flat_inputs: Vec<f32> = standardized.inputs().iter().flatten().copied().collect();
+    let final_accuracy = crate::train::accuracy(&model, &flat_inputs, standardized.labels())
+        .map_err(|e| e.to_string())? as f64;
+    let model_file = crate::checkpoint::ModelFile {
+        sizes: model.sizes(),
+        activation: config.activation,
+        classification: true,
+        feature_names,
+        label_name: label,
+        class_names,
+        output_names: Vec::new(),
+        mean,
+        std,
+        target_mean: Vec::new(),
+        target_std: Vec::new(),
+        final_loss,
+        final_accuracy: Some(final_accuracy),
+        params: model.params().to_vec(),
+    };
+    let model_json =
+        crate::checkpoint::model_to_json_string(&model_file).map_err(|e| e.to_string())?;
+    // GGUF via the same builder mmte_export_gguf uses, then verify it
+    // parses back before it crosses the boundary.
+    let gguf = export_gguf_inner(&model_json)?;
+    let parsed = parse_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
+    mlp_from_gguf(&parsed).map_err(|e| e.to_string())?;
+    let trials_json: Vec<String> = result
+        .trials
+        .iter()
+        .map(|trial| {
+            format!(
+                "{{\"lr\":{:?},\"hidden\":{},\"epochs\":{},\"val_metric\":{:?}}}",
+                trial.params.lr, trial.params.hidden, trial.params.epochs, trial.val_metric
+            )
+        })
+        .collect();
+    Ok(format!(
+        "{{\"ok\":true,\"best\":{{\"lr\":{:?},\"hidden\":{},\"epochs\":{}}},\
+         \"val_metric\":{:?},\"trials\":[{}],\
+         \"model_gguf_base64\":\"{}\",\"model_json\":{}}}",
+        best.lr,
+        best.hidden,
+        best.epochs,
+        result.best_val_metric(),
+        trials_json.join(","),
+        base64_encode(&gguf),
+        json_escape(&model_json)
+    ))
+}
+
+/// Hyperparameter search on pasted CSV (app Train page tune mode; FFI
+/// twin of CLI `tune`, classification only).
+/// Input: `{"csv":"x1,x2,label\n...","label":"label",
+/// "search":"random","trials":12,"seed":42}` — `search` is `grid`
+/// (fixed 3x2 product, `trials` ignored) or `random` (`trials` draws,
+/// at most 100, lr log-uniform in 0.0001..=0.1). CSV is capped at
+/// 256 KB and the whole search at an on-device work budget; over-cap
+/// requests are clear errors, never silent truncation. Each trial
+/// trains a single-hidden-layer MLP on part of the rows and is scored
+/// by held-out validation accuracy; the winner is retrained on all
+/// rows. Returns `{"ok":true,"best":{"lr":f,"hidden":n,"epochs":n},
+/// "val_metric":f,"trials":[{"lr":f,"hidden":n,"epochs":n,
+/// "val_metric":f},...],"model_gguf_base64":"...","model_json":"..."}`
+/// (best model as mmte-mlp GGUF plus the app/CLI model JSON) or the
+/// `{"ok":false,"error":"..."}` shape. Caller frees with
+/// [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_tune_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_tune_json", tune_inner)
 }
 
 /// Shared null/panic-safe entry for single-JSON-argument functions.

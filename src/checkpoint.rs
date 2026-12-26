@@ -1083,6 +1083,13 @@ pub fn save_model_json_with_resume(
     Ok(())
 }
 
+/// Serialize a [`ModelFile`] to the human-readable model JSON string
+/// (the same document [`save_model_json`] writes), for callers that
+/// need the JSON in memory — e.g. the FFI tune reply's `model_json`.
+pub fn model_to_json_string(model: &ModelFile) -> Result<String> {
+    model_json_string(model, None)
+}
+
 fn model_json_string(model: &ModelFile, resume: Option<&ResumeState>) -> Result<String> {
     if let Some(resume) = resume {
         validate_resume(resume, &model.params)?;

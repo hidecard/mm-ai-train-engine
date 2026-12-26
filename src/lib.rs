@@ -23,8 +23,10 @@
 //!   llama.cpp GGUF architecture, with GGUF-named weight tensors.
 //! - [`audio`] — WAV decoder + own FFT/log-mel features + MLP audio
 //!   classifier (folder-per-class).
-//! - [`forecast`] — univariate time-series forecasting (window MLP,
-//!   naive-baseline metrics).
+//! - [`forecast`] — univariate + multivariate time-series forecasting
+//!   (window MLP / GRU, naive-baseline metrics).
+//! - [`tune`] — grid/random hyperparameter search for tabular MLPs.
+//! - [`augment`] — image data augmentation (flip/shift/rotate/crop/…).
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
 //!   for grayscale image classification.
 //! - [`image`] — PNG/JPEG/PGM/PPM loading, folder-per-class datasets,
@@ -85,6 +87,7 @@
 //! with a descriptive [`error::Error`] instead of panicking on bad input.
 
 pub mod audio;
+pub mod augment;
 pub mod checkpoint;
 pub mod cnn;
 pub mod data;
@@ -114,5 +117,6 @@ pub mod tape;
 pub mod telegram;
 pub mod tokenizer;
 pub mod train;
+pub mod tune;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

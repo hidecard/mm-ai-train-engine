@@ -34,6 +34,19 @@
 //!
 //! Metrics (MAE/RMSE) are in the series' original units. `final_loss` is the
 //! last epoch's training MSE in *normalized* units.
+//!
+//! Multivariate forecasting ([`ForecastModel::train_multi`] /
+//! [`train_forecast_multi`]) generalizes the same two kinds to `N >= 1`
+//! input columns: each window step carries all `N` columns (MLP input is
+//! the flattened `window * N` values in time-major order; the GRU consumes
+//! one `N`-wide vector per step), and the model predicts the next
+//! `horizon` values of one chosen *target* column only. Every column is
+//! normalized by its own training-split mean/std (same no-leakage cutoff
+//! as univariate); outputs are denormalized with the target column's
+//! stats, and the naive baseline repeats the target's last value. A
+//! univariate model is exactly the `N = 1`, target 0 case, and GGUF files
+//! written before multivariate support (no `mmte.forecast_columns`
+//! metadata) load unchanged as one column.
 
 use crate::data::{DataLoader, Dataset};
 use crate::error::{shape_err, Result};
@@ -65,6 +78,11 @@ pub const MAX_WINDOW_ELEMENTS: usize = 16 * 1024 * 1024;
 pub const STD_FLOOR: f32 = 1e-6;
 /// Minimum windows needed to train: at least 4 train + 1 validation.
 pub const MIN_WINDOWS: usize = 5;
+/// Most input columns in a multivariate forecast
+/// ([`ForecastModel::train_multi`]).
+pub const MAX_COLUMNS: usize = 64;
+/// Longest column name stored with a multivariate model.
+pub const MAX_COLUMN_NAME_LEN: usize = 128;
 /// Largest GRU hidden-state width ([`ForecastKind::Gru`] is single-layer).
 pub const MAX_GRU_HIDDEN: usize = 256;
 /// Cap on `window * gru_hidden^2`. GRU training/prediction unrolls the
@@ -135,18 +153,23 @@ pub struct ForecastReport {
 }
 
 /// Parameter specs of a GRU forecaster, in stored order: gate input
-/// weights `[1, hidden]`, recurrent weights `[hidden, hidden]`, gate
+/// weights `[input_dim, hidden]` (`input_dim` = column count, 1 for
+/// univariate), recurrent weights `[hidden, hidden]`, gate
 /// biases `[hidden]` (z = update, r = reset, n = candidate), then the
 /// linear head `[hidden, horizon]` + `[horizon]`.
-fn gru_param_specs(hidden: usize, horizon: usize) -> Vec<(&'static str, Vec<usize>)> {
+fn gru_param_specs(
+    hidden: usize,
+    horizon: usize,
+    input_dim: usize,
+) -> Vec<(&'static str, Vec<usize>)> {
     vec![
-        ("gru.w_z", vec![1, hidden]),
+        ("gru.w_z", vec![input_dim, hidden]),
         ("gru.u_z", vec![hidden, hidden]),
         ("gru.b_z", vec![hidden]),
-        ("gru.w_r", vec![1, hidden]),
+        ("gru.w_r", vec![input_dim, hidden]),
         ("gru.u_r", vec![hidden, hidden]),
         ("gru.b_r", vec![hidden]),
-        ("gru.w_n", vec![1, hidden]),
+        ("gru.w_n", vec![input_dim, hidden]),
         ("gru.u_n", vec![hidden, hidden]),
         ("gru.b_n", vec![hidden]),
         ("head.weight", vec![hidden, horizon]),
@@ -173,15 +196,17 @@ const P_HEAD_B: usize = 10;
 #[derive(Debug, Clone)]
 struct GruForecaster {
     hidden: usize,
+    /// Values per step = input column count (1 = univariate).
+    input_dim: usize,
     params: Vec<Param>,
 }
 
 impl GruForecaster {
     /// Seeded init: Xavier/Glorot std for the weight matrices, zero
     /// biases. Deterministic for a given `rng` state.
-    fn new(hidden: usize, horizon: usize, rng: &mut Rng) -> Self {
+    fn new(hidden: usize, horizon: usize, input_dim: usize, rng: &mut Rng) -> Self {
         let mut params = Vec::with_capacity(11);
-        for (name, shape) in gru_param_specs(hidden, horizon) {
+        for (name, shape) in gru_param_specs(hidden, horizon, input_dim) {
             let numel: usize = shape.iter().product();
             let data = if shape.len() == 2 {
                 let std = (2.0 / (shape[0] + shape[1]) as f32).sqrt();
@@ -194,14 +219,23 @@ impl GruForecaster {
                     .expect("gru param shape matches data by construction"),
             );
         }
-        Self { hidden, params }
+        Self {
+            hidden,
+            input_dim,
+            params,
+        }
     }
 
     /// Rebuild from stored parameters (e.g. GGUF import). Parameters may
     /// arrive in any order but the set must match [`gru_param_specs`]
     /// exactly — no missing, extra, duplicated, mis-shaped, or non-finite
     /// tensors. They are reordered into spec order.
-    fn from_params(hidden: usize, horizon: usize, params: Vec<Param>) -> Result<Self> {
+    fn from_params(
+        hidden: usize,
+        horizon: usize,
+        input_dim: usize,
+        params: Vec<Param>,
+    ) -> Result<Self> {
         if hidden == 0 || hidden > MAX_GRU_HIDDEN {
             return shape_err(format!(
                 "forecast gru: hidden width must be in 1..={MAX_GRU_HIDDEN}, got {hidden}"
@@ -212,7 +246,12 @@ impl GruForecaster {
                 "forecast gru: horizon must be in 1..={MAX_HORIZON}, got {horizon}"
             ));
         }
-        let specs = gru_param_specs(hidden, horizon);
+        if input_dim == 0 || input_dim > MAX_COLUMNS {
+            return shape_err(format!(
+                "forecast gru: input columns must be in 1..={MAX_COLUMNS}, got {input_dim}"
+            ));
+        }
+        let specs = gru_param_specs(hidden, horizon, input_dim);
         if params.len() != specs.len() {
             return shape_err(format!(
                 "forecast gru: {} parameter tensors, expected {} for hidden {hidden} / horizon {horizon}",
@@ -257,7 +296,11 @@ impl GruForecaster {
             .into_iter()
             .map(|p| p.expect("every spec slot filled: count and names checked"))
             .collect();
-        Ok(Self { hidden, params })
+        Ok(Self {
+            hidden,
+            input_dim,
+            params,
+        })
     }
 
     /// Copy parameter `idx` into the tape as a leaf and record the leaf id
@@ -276,8 +319,10 @@ impl GruForecaster {
     }
 
     /// Unrolled forward over normalized input rows (`rows[i]` is one
-    /// window, oldest first). Returns `(output_id, leaf_ids_by_param)`
-    /// with output `[batch, horizon]` in normalized units.
+    /// window flattened time-major: `window * input_dim` values, oldest
+    /// step first, columns in order within a step). Returns
+    /// `(output_id, leaf_ids_by_param)` with output `[batch, horizon]`
+    /// in normalized units.
     fn forward(
         &self,
         tape: &mut Tape,
@@ -286,18 +331,29 @@ impl GruForecaster {
         if rows.is_empty() {
             return shape_err("forecast gru: no input rows");
         }
-        let window = rows[0].len();
-        if window == 0 || rows.iter().any(|row| row.len() != window) {
-            return shape_err("forecast gru: input rows must share a non-zero window length");
+        let flat = rows[0].len();
+        if flat == 0 || flat % self.input_dim != 0 || rows.iter().any(|row| row.len() != flat) {
+            return shape_err(format!(
+                "forecast gru: input rows must share a non-zero length that is a                  multiple of {} columns",
+                self.input_dim
+            ));
         }
+        let window = flat / self.input_dim;
         let batch = rows.len();
         let hidden = self.hidden;
         let mut leaf_ids: Vec<Vec<TensorId>> = vec![Vec::new(); self.params.len()];
         let ones = tape.leaf(vec![1.0; batch * hidden], vec![batch, hidden])?;
         let mut h = tape.zeros(vec![batch, hidden])?;
         for t in 0..window {
-            let x_data: Vec<f32> = rows.iter().map(|row| row[t]).collect();
-            let x = tape.leaf(x_data, vec![batch, 1])?;
+            let x_data: Vec<f32> = rows
+                .iter()
+                .flat_map(|row| {
+                    row[t * self.input_dim..(t + 1) * self.input_dim]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let x = tape.leaf(x_data, vec![batch, self.input_dim])?;
             // z = sigmoid(x*Wz + h*Uz + bz)
             let z = {
                 let w = self.leaf(tape, &mut leaf_ids, P_W_Z)?;
@@ -395,8 +451,21 @@ pub struct ForecastModel {
     inner: ForecastInner,
     window: usize,
     horizon: usize,
+    /// Target column's normalization mean (== `means[target_idx]`).
     mean: f32,
+    /// Target column's normalization std (== `stds[target_idx]`).
     std: f32,
+    /// Input column count `N >= 1` (1 = univariate).
+    n_columns: usize,
+    /// Which input column is forecast.
+    target_idx: usize,
+    /// Column names in input order; empty for a plain univariate model
+    /// (multivariate models carry one name per column).
+    column_names: Vec<String>,
+    /// Per-column normalization means, input order.
+    means: Vec<f32>,
+    /// Per-column normalization stds, input order.
+    stds: Vec<f32>,
 }
 
 fn validate_window_horizon(window: usize, horizon: usize) -> Result<()> {
@@ -604,29 +673,130 @@ pub fn parse_series_csv(text: &str, column: Option<&str>) -> Result<Vec<f32>> {
     Ok(series)
 }
 
+/// Parse several named columns from CSV text as column-major series
+/// (`result[c]` is column `columns[c]`, in file row order) — the input
+/// shape of [`ForecastModel::train_multi`]. Column order follows
+/// `columns`, not file order, so a CLI `--columns a,b,c --target a` maps
+/// directly: target index = position of the target name in `columns`.
+/// Values must be finite; each column is capped at [`MAX_SERIES_LEN`]
+/// and the column count at [`MAX_COLUMNS`].
+pub fn parse_series_csv_multi(text: &str, columns: &[&str]) -> Result<Vec<Vec<f32>>> {
+    if columns.is_empty() || columns.len() > MAX_COLUMNS {
+        return shape_err(format!(
+            "forecast csv: column count must be in 1..={MAX_COLUMNS}, got {}",
+            columns.len()
+        ));
+    }
+    validate_column_names(&columns.iter().map(|c| c.to_string()).collect::<Vec<_>>())?;
+    let rows = csv_feature_rows(text, columns)?;
+    if rows.is_empty() {
+        return shape_err("forecast csv: no values");
+    }
+    let mut out: Vec<Vec<f32>> = vec![Vec::with_capacity(rows.len()); columns.len()];
+    for row in &rows {
+        for (c, &v) in row.iter().enumerate() {
+            out[c].push(v);
+        }
+    }
+    for column in &out {
+        validate_series(column)?;
+    }
+    Ok(out)
+}
+
+/// Validate multivariate column names: non-empty after trimming, at most
+/// [`MAX_COLUMN_NAME_LEN`] chars, no duplicates (a duplicate would make
+/// `--target name` ambiguous).
+fn validate_column_names(names: &[String]) -> Result<()> {
+    for (i, name) in names.iter().enumerate() {
+        if name.trim().is_empty() {
+            return shape_err(format!("forecast: column name {i} is empty"));
+        }
+        if name.chars().count() > MAX_COLUMN_NAME_LEN {
+            return shape_err(format!(
+                "forecast: column name {i} is longer than {MAX_COLUMN_NAME_LEN} chars"
+            ));
+        }
+        if names[..i].contains(name) {
+            return shape_err(format!("forecast: duplicate column name {name:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Generated names (`col0`, `col1`, ...) for unnamed multivariate input,
+/// so GGUF metadata always carries a name per column.
+fn generated_column_names(n_columns: usize) -> Vec<String> {
+    (0..n_columns).map(|i| format!("col{i}")).collect()
+}
+
 /// Shared training data preparation for both kinds: validation, sliding
 /// windows, last-20% validation split, and normalization stats computed
 /// only from series values before the first validation target (no
 /// validation target leaks into mean/std). Identical for MLP and GRU, so
 /// their reports are directly comparable.
 struct Prepared {
+    /// Flat time-major window rows (`window * n_columns` values each).
     train_x: Vec<Vec<f32>>,
     train_y: Vec<Vec<f32>>,
     val_x: Vec<Vec<f32>>,
     val_y: Vec<Vec<f32>>,
-    mean: f32,
-    std: f32,
+    /// Per-column normalization means/stds (train-split stats).
+    means: Vec<f32>,
+    stds: Vec<f32>,
+    n_columns: usize,
+    target_idx: usize,
 }
 
-fn prepare(
-    series: &[f32],
+impl Prepared {
+    fn mean(&self) -> f32 {
+        self.means[self.target_idx]
+    }
+    fn std(&self) -> f32 {
+        self.stds[self.target_idx]
+    }
+}
+
+/// Column-major preparation shared by univariate (`columns.len() == 1`)
+/// and multivariate training. All columns must share one length; the
+/// target column supplies the horizon targets and naive baseline.
+fn prepare_columns(
+    columns: &[&[f32]],
+    target_idx: usize,
     window: usize,
     horizon: usize,
     epochs: usize,
     lr: f32,
 ) -> Result<Prepared> {
     validate_window_horizon(window, horizon)?;
-    validate_series(series)?;
+    if columns.is_empty() || columns.len() > MAX_COLUMNS {
+        return shape_err(format!(
+            "forecast: column count must be in 1..={MAX_COLUMNS}, got {}",
+            columns.len()
+        ));
+    }
+    if target_idx >= columns.len() {
+        return shape_err(format!(
+            "forecast: target column index {target_idx} out of range for {} columns",
+            columns.len()
+        ));
+    }
+    let series_len = columns[0].len();
+    for (c, column) in columns.iter().enumerate() {
+        if column.len() != series_len {
+            return shape_err(format!(
+                "forecast: column {c} has {} values, expected {series_len} (all columns must share one length)",
+                column.len()
+            ));
+        }
+        validate_series(column).map_err(|e| match e {
+            crate::error::Error::ShapeMismatch(msg) => {
+                crate::error::Error::ShapeMismatch(format!("column {c}: {msg}"))
+            }
+            other => other,
+        })?;
+    }
+    let series = columns[target_idx];
     if epochs == 0 || epochs > MAX_EPOCHS {
         return shape_err(format!(
             "forecast: epochs must be in 1..={MAX_EPOCHS}, got {epochs}"
@@ -645,49 +815,90 @@ fn prepare(
             series.len()
         ));
     }
+    let n_columns = columns.len();
     let n_windows = series.len() - window - horizon + 1;
-    if n_windows * (window + horizon) > MAX_WINDOW_ELEMENTS {
+    let row_len = window * n_columns + horizon;
+    if n_windows
+        .checked_mul(row_len)
+        .is_none_or(|n| n > MAX_WINDOW_ELEMENTS)
+    {
         return shape_err(format!(
-            "forecast: {n_windows} windows x {} values exceeds the \
-             {MAX_WINDOW_ELEMENTS}-element cap; shorten the series or window",
-            window + horizon
+            "forecast: {n_windows} windows x {row_len} values exceeds the \
+             {MAX_WINDOW_ELEMENTS}-element cap; shorten the series, window, or column count"
         ));
     }
 
-    let (inputs, targets) = make_windows(series, window, horizon);
+    // Flat time-major input rows; targets are the target column only.
+    let mut inputs = Vec::with_capacity(n_windows);
+    let mut targets = Vec::with_capacity(n_windows);
+    for i in 0..n_windows {
+        let mut row = Vec::with_capacity(window * n_columns);
+        for t in 0..window {
+            for column in columns {
+                row.push(column[i + t]);
+            }
+        }
+        inputs.push(row);
+        targets.push(series[i + window..i + window + horizon].to_vec());
+    }
     let (train_x, train_y, val_x, val_y) = split_train_val(inputs, targets);
 
-    // Mean/std from series values before the first validation target
-    // (train inputs end at train_x.len() + window), in f64.
+    // Per-column mean/std from values before the first validation target
+    // (train inputs end at train_x.len() + window), in f64. No validation
+    // target of any column leaks into normalization.
     let stats_end = train_x.len() + window;
-    let stats = &series[..stats_end];
-    let mean = stats.iter().map(|&v| v as f64).sum::<f64>() / stats.len() as f64;
-    let var = stats
-        .iter()
-        .map(|&v| {
-            let d = v as f64 - mean;
-            d * d
-        })
-        .sum::<f64>()
-        / stats.len() as f64;
-    let mean = mean as f32;
-    let std = (var.sqrt() as f32).max(STD_FLOOR);
-    if !mean.is_finite() || !std.is_finite() {
-        return shape_err("forecast: series magnitude too large to normalize");
+    let mut means = Vec::with_capacity(n_columns);
+    let mut stds = Vec::with_capacity(n_columns);
+    for (c, column) in columns.iter().enumerate() {
+        let stats = &column[..stats_end];
+        let mean = stats.iter().map(|&v| v as f64).sum::<f64>() / stats.len() as f64;
+        let var = stats
+            .iter()
+            .map(|&v| {
+                let d = v as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / stats.len() as f64;
+        let mean = mean as f32;
+        let std = (var.sqrt() as f32).max(STD_FLOOR);
+        if !mean.is_finite() || !std.is_finite() {
+            return shape_err(format!(
+                "forecast: column {c} magnitude too large to normalize"
+            ));
+        }
+        means.push(mean);
+        stds.push(std);
     }
     Ok(Prepared {
         train_x,
         train_y,
         val_x,
         val_y,
-        mean,
-        std,
+        means,
+        stds,
+        n_columns,
+        target_idx,
     })
 }
 
 fn normalize_rows(rows: &[Vec<f32>], mean: f32, std: f32) -> Vec<Vec<f32>> {
     rows.iter()
         .map(|row| row.iter().map(|&v| (v - mean) / std).collect())
+        .collect()
+}
+
+/// Normalize flat time-major rows per column (`means`/`stds` in column
+/// order; element `j` belongs to column `j % means.len()`).
+fn normalize_rows_multi(rows: &[Vec<f32>], means: &[f32], stds: &[f32]) -> Vec<Vec<f32>> {
+    let n = means.len();
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(j, &v)| (v - means[j % n]) / stds[j % n])
+                .collect()
+        })
         .collect()
 }
 
@@ -699,6 +910,44 @@ fn validate_mean_std(mean: f32, std: f32) -> Result<()> {
         return shape_err(format!(
             "forecast: std must be finite and >= {STD_FLOOR}, got {std}"
         ));
+    }
+    Ok(())
+}
+
+/// Validate stored multivariate metadata (GGUF import / `from_parts*`):
+/// column count, target index, per-column stats, and names (empty =
+/// unnamed, otherwise exactly one valid name per column).
+fn validate_columns_meta(
+    means: &[f32],
+    stds: &[f32],
+    target_idx: usize,
+    column_names: &[String],
+) -> Result<()> {
+    if means.is_empty() || means.len() > MAX_COLUMNS || stds.len() != means.len() {
+        return shape_err(format!(
+            "forecast: need 1..={MAX_COLUMNS} column means with matching stds, got {} means / {} stds",
+            means.len(),
+            stds.len()
+        ));
+    }
+    if target_idx >= means.len() {
+        return shape_err(format!(
+            "forecast: target column index {target_idx} out of range for {} columns",
+            means.len()
+        ));
+    }
+    for (&mean, &std) in means.iter().zip(stds) {
+        validate_mean_std(mean, std)?;
+    }
+    if !column_names.is_empty() {
+        if column_names.len() != means.len() {
+            return shape_err(format!(
+                "forecast: {} column names for {} columns",
+                column_names.len(),
+                means.len()
+            ));
+        }
+        validate_column_names(column_names)?;
     }
     Ok(())
 }
@@ -745,8 +994,71 @@ impl ForecastModel {
         lr: f32,
         seed: u64,
     ) -> Result<(Self, ForecastReport)> {
+        Self::train_mlp_columns(
+            &[series],
+            0,
+            window,
+            horizon,
+            hidden,
+            epochs,
+            lr,
+            seed,
+            Vec::new(),
+        )
+    }
+
+    /// Train a multivariate window MLP: `columns[c]` is input column `c`
+    /// (all columns share one length), the model reads the last `window`
+    /// steps of every column (`window * columns.len()` inputs, time-major)
+    /// and predicts the next `horizon` values of `columns[target_idx]`
+    /// only. Per-column normalization, last-20% validation split, naive
+    /// last-target-value baseline, and seeded determinism are as in
+    /// [`ForecastModel::train`]. Column names default to `col0`, `col1`,
+    /// ...; rename with [`ForecastModel::set_column_names`] (or train via
+    /// [`train_forecast_multi`] with names in the config) before saving
+    /// so GGUF metadata carries real names.
+    ///
+    /// Errors: as [`ForecastModel::train`], plus 0 or more than
+    /// [`MAX_COLUMNS`] columns, `target_idx` out of range, or columns of
+    /// differing lengths.
+    #[allow(clippy::too_many_arguments)] // mirrors `train` plus columns/target
+    pub fn train_multi(
+        columns: &[Vec<f32>],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: &[usize],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        let refs: Vec<&[f32]> = columns.iter().map(|c| c.as_slice()).collect();
+        Self::train_mlp_columns(
+            &refs,
+            target_idx,
+            window,
+            horizon,
+            hidden,
+            epochs,
+            lr,
+            seed,
+            generated_column_names(columns.len()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn train_mlp_columns(
+        columns: &[&[f32]],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: &[usize],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+        column_names: Vec<String>,
+    ) -> Result<(Self, ForecastReport)> {
         validate_window_horizon(window, horizon)?;
-        validate_series(series)?;
         if hidden.len() > MAX_HIDDEN_LAYERS {
             return shape_err(format!(
                 "forecast: {} hidden layers (limit {MAX_HIDDEN_LAYERS})",
@@ -758,16 +1070,16 @@ impl ForecastModel {
                 "forecast: hidden width must be in 1..={MAX_HIDDEN}, got {h}"
             ));
         }
-        let prepared = prepare(series, window, horizon, epochs, lr)?;
+        let prepared = prepare_columns(columns, target_idx, window, horizon, epochs, lr)?;
 
-        let mut sizes = vec![window];
+        let mut sizes = vec![window * prepared.n_columns];
         sizes.extend_from_slice(hidden);
         sizes.push(horizon);
         let mut mlp = Mlp::new(&sizes, Activation::Tanh, &mut Rng::new(seed))?;
 
         let dataset = Dataset::regression(
-            normalize_rows(&prepared.train_x, prepared.mean, prepared.std),
-            normalize_rows(&prepared.train_y, prepared.mean, prepared.std),
+            normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds),
+            normalize_rows(&prepared.train_y, prepared.mean(), prepared.std()),
         )?;
         let batch = BATCH_SIZE.min(dataset.len());
         let mut loader = DataLoader::new(dataset, batch, true, seed ^ 0x9e37_79b9_7f4a_7c15)?;
@@ -782,13 +1094,13 @@ impl ForecastModel {
             }
         }
 
-        let model = Self {
-            inner: ForecastInner::Mlp(mlp),
+        let model = Self::assemble(
+            ForecastInner::Mlp(mlp),
             window,
             horizon,
-            mean: prepared.mean,
-            std: prepared.std,
-        };
+            &prepared,
+            column_names,
+        );
         model.finish(&prepared, final_loss)
     }
 
@@ -826,6 +1138,40 @@ impl ForecastModel {
         }
     }
 
+    /// Multivariate [`ForecastModel::train_with_kind`]: dispatch on
+    /// `kind` for column-major `columns` forecasting `columns[target_idx]`.
+    /// `hidden` follows the same convention (MLP layer widths, or exactly
+    /// one GRU hidden-state width).
+    #[allow(clippy::too_many_arguments)] // mirrors `train_with_kind` plus columns/target
+    pub fn train_multi_with_kind(
+        kind: ForecastKind,
+        columns: &[Vec<f32>],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: &[usize],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        match kind {
+            ForecastKind::Mlp => Self::train_multi(
+                columns, target_idx, window, horizon, hidden, epochs, lr, seed,
+            ),
+            ForecastKind::Gru => {
+                let [width] = hidden else {
+                    return shape_err(format!(
+                        "forecast gru: hidden must hold exactly one width \
+                         (single-layer GRU), got {hidden:?}"
+                    ));
+                };
+                Self::train_gru_multi(
+                    columns, target_idx, window, horizon, *width, epochs, lr, seed,
+                )
+            }
+        }
+    }
+
     /// Train a single-layer GRU forecaster on `series`.
     ///
     /// Each training window is consumed one normalized scalar at a time
@@ -849,14 +1195,68 @@ impl ForecastModel {
         lr: f32,
         seed: u64,
     ) -> Result<(Self, ForecastReport)> {
-        validate_window_horizon(window, horizon)?;
-        validate_series(series)?;
-        validate_gru_shape(window, hidden)?;
-        let prepared = prepare(series, window, horizon, epochs, lr)?;
-        let train_x = normalize_rows(&prepared.train_x, prepared.mean, prepared.std);
-        let train_y = normalize_rows(&prepared.train_y, prepared.mean, prepared.std);
+        Self::train_gru_columns(
+            &[series],
+            0,
+            window,
+            horizon,
+            hidden,
+            epochs,
+            lr,
+            seed,
+            Vec::new(),
+        )
+    }
 
-        let mut gru = GruForecaster::new(hidden, horizon, &mut Rng::new(seed));
+    /// Train a multivariate GRU: each step consumes one vector of all
+    /// `columns.len()` values (per-column normalized), the head predicts
+    /// the next `horizon` values of `columns[target_idx]` only.
+    /// Otherwise as [`ForecastModel::train_gru`] /
+    /// [`ForecastModel::train_multi`].
+    #[allow(clippy::too_many_arguments)] // mirrors `train_gru` plus columns/target
+    pub fn train_gru_multi(
+        columns: &[Vec<f32>],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: usize,
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        let refs: Vec<&[f32]> = columns.iter().map(|c| c.as_slice()).collect();
+        Self::train_gru_columns(
+            &refs,
+            target_idx,
+            window,
+            horizon,
+            hidden,
+            epochs,
+            lr,
+            seed,
+            generated_column_names(columns.len()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn train_gru_columns(
+        columns: &[&[f32]],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: usize,
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+        column_names: Vec<String>,
+    ) -> Result<(Self, ForecastReport)> {
+        validate_window_horizon(window, horizon)?;
+        validate_gru_shape(window, hidden)?;
+        let prepared = prepare_columns(columns, target_idx, window, horizon, epochs, lr)?;
+        let train_x = normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds);
+        let train_y = normalize_rows(&prepared.train_y, prepared.mean(), prepared.std());
+
+        let mut gru = GruForecaster::new(hidden, horizon, prepared.n_columns, &mut Rng::new(seed));
         let mut optimizer = AdamW::new(lr);
         let mut shuffle_rng = Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
         let mut order: Vec<usize> = (0..train_x.len()).collect();
@@ -902,22 +1302,49 @@ impl ForecastModel {
             }
         }
 
-        let model = Self {
-            inner: ForecastInner::Gru(gru),
+        let model = Self::assemble(
+            ForecastInner::Gru(gru),
             window,
             horizon,
-            mean: prepared.mean,
-            std: prepared.std,
-        };
+            &prepared,
+            column_names,
+        );
         model.finish(&prepared, final_loss)
     }
 
+    fn assemble(
+        inner: ForecastInner,
+        window: usize,
+        horizon: usize,
+        prepared: &Prepared,
+        column_names: Vec<String>,
+    ) -> Self {
+        Self {
+            inner,
+            window,
+            horizon,
+            mean: prepared.mean(),
+            std: prepared.std(),
+            n_columns: prepared.n_columns,
+            target_idx: prepared.target_idx,
+            column_names,
+            means: prepared.means.clone(),
+            stds: prepared.stds.clone(),
+        }
+    }
+
     /// Shared report: train/val metrics plus the naive last-value
-    /// baseline on the same validation windows, original units.
+    /// baseline (target column's last window value, repeated) on the
+    /// same validation windows, original units.
     fn finish(self, prepared: &Prepared, final_loss: f64) -> Result<(Self, ForecastReport)> {
         let train_pred = self.predict_rows(&prepared.train_x)?;
         let val_pred = self.predict_rows(&prepared.val_x)?;
-        let naive = naive_last_value(&prepared.val_x, self.horizon);
+        let last = (self.window - 1) * self.n_columns + self.target_idx;
+        let naive: Vec<Vec<f32>> = prepared
+            .val_x
+            .iter()
+            .map(|row| vec![row[last]; self.horizon])
+            .collect();
         let report = ForecastReport {
             train_mae: mae(&train_pred, &prepared.train_y)?,
             val_mae: mae(&val_pred, &prepared.val_y)?,
@@ -939,21 +1366,46 @@ impl ForecastModel {
         std: f32,
         mlp: Mlp,
     ) -> Result<Self> {
+        Self::from_parts_multi(window, horizon, &[mean], &[std], 0, Vec::new(), mlp)
+    }
+
+    /// Rebuild a multivariate MLP model from stored parts (GGUF import).
+    /// `means`/`stds` are per input column (their length is the column
+    /// count `N`), `target_idx` the forecast column, `column_names`
+    /// either empty (unnamed) or one name per column. Validates that
+    /// `mlp` maps `window * N -> horizon` and all metadata is sane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_multi(
+        window: usize,
+        horizon: usize,
+        means: &[f32],
+        stds: &[f32],
+        target_idx: usize,
+        column_names: Vec<String>,
+        mlp: Mlp,
+    ) -> Result<Self> {
         validate_window_horizon(window, horizon)?;
-        if mlp.input_dim() != window || mlp.output_dim() != horizon {
+        validate_columns_meta(means, stds, target_idx, &column_names)?;
+        let n_columns = means.len();
+        let input_dim = window * n_columns;
+        if mlp.input_dim() != input_dim || mlp.output_dim() != horizon {
             return shape_err(format!(
-                "forecast: mlp maps {} -> {}, expected window {window} -> horizon {horizon}",
+                "forecast: mlp maps {} -> {}, expected window {window} x {n_columns} columns = {input_dim} -> horizon {horizon}",
                 mlp.input_dim(),
                 mlp.output_dim()
             ));
         }
-        validate_mean_std(mean, std)?;
         Ok(Self {
             inner: ForecastInner::Mlp(mlp),
             window,
             horizon,
-            mean,
-            std,
+            mean: means[target_idx],
+            std: stds[target_idx],
+            n_columns,
+            target_idx,
+            column_names,
+            means: means.to_vec(),
+            stds: stds.to_vec(),
         })
     }
 
@@ -977,16 +1429,49 @@ impl ForecastModel {
         hidden: usize,
         params: Vec<Param>,
     ) -> Result<Self> {
+        Self::from_parts_gru_multi(
+            window,
+            horizon,
+            &[mean],
+            &[std],
+            0,
+            Vec::new(),
+            hidden,
+            params,
+        )
+    }
+
+    /// Rebuild a multivariate GRU model from stored parts (GGUF import).
+    /// As [`ForecastModel::from_parts_gru`], except gate input weights
+    /// are `[N, hidden]` for `N = means.len()` input columns and
+    /// `means`/`stds`/`target_idx`/`column_names` follow
+    /// [`ForecastModel::from_parts_multi`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_gru_multi(
+        window: usize,
+        horizon: usize,
+        means: &[f32],
+        stds: &[f32],
+        target_idx: usize,
+        column_names: Vec<String>,
+        hidden: usize,
+        params: Vec<Param>,
+    ) -> Result<Self> {
         validate_window_horizon(window, horizon)?;
         validate_gru_shape(window, hidden)?;
-        validate_mean_std(mean, std)?;
-        let gru = GruForecaster::from_params(hidden, horizon, params)?;
+        validate_columns_meta(means, stds, target_idx, &column_names)?;
+        let gru = GruForecaster::from_params(hidden, horizon, means.len(), params)?;
         Ok(Self {
             inner: ForecastInner::Gru(gru),
             window,
             horizon,
-            mean,
-            std,
+            mean: means[target_idx],
+            std: stds[target_idx],
+            n_columns: means.len(),
+            target_idx,
+            column_names,
+            means: means.to_vec(),
+            stds: stds.to_vec(),
         })
     }
 
@@ -994,6 +1479,15 @@ impl ForecastModel {
     /// `recent` (extra older values are ignored). Output is denormalized
     /// to the series' original units.
     pub fn predict(&self, recent: &[f32]) -> Result<Vec<f32>> {
+        if self.n_columns != 1 {
+            return shape_err(format!(
+                "forecast predict: model takes {} input columns {:?} (target {:?}); \
+                 use predict_multi with one row per step",
+                self.n_columns,
+                self.column_names,
+                self.column_names.get(self.target_idx)
+            ));
+        }
         if recent.len() < self.window {
             return shape_err(format!(
                 "forecast predict: need at least {} recent values, got {}",
@@ -1010,14 +1504,94 @@ impl ForecastModel {
         Ok(self.predict_rows(&[tail.to_vec()])?.remove(0))
     }
 
-    fn predict_rows(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
-        if rows.iter().any(|row| row.len() != self.window) {
+    /// Forecast the target column's next `horizon` values from recent
+    /// multivariate rows: `recent_rows[t]` is one time step holding all
+    /// input columns in training order. At least `window` rows are
+    /// required (extra older rows are ignored); every row must have
+    /// exactly [`ForecastModel::n_columns`] finite values — a wrong
+    /// width is an error naming the expected columns, never a silent
+    /// truncation. Also works for a univariate model (rows of width 1).
+    pub fn predict_multi(&self, recent_rows: &[Vec<f32>]) -> Result<Vec<f32>> {
+        if recent_rows.len() < self.window {
             return shape_err(format!(
-                "forecast predict: rows must hold exactly {} values (the window)",
-                self.window
+                "forecast predict: need at least {} recent rows (the window), got {}",
+                self.window,
+                recent_rows.len()
             ));
         }
-        let normalized = normalize_rows(rows, self.mean, self.std);
+        let tail = &recent_rows[recent_rows.len() - self.window..];
+        let mut flat = Vec::with_capacity(self.window * self.n_columns);
+        for (t, row) in tail.iter().enumerate() {
+            if row.len() != self.n_columns {
+                return shape_err(format!(
+                    "forecast predict: row {t} has {} values, expected {} columns {:?}",
+                    row.len(),
+                    self.n_columns,
+                    self.column_names
+                ));
+            }
+            if let Some((c, v)) = row.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                return shape_err(format!(
+                    "forecast predict: value at row {t} column {c} is not finite ({v})"
+                ));
+            }
+            flat.extend_from_slice(row);
+        }
+        Ok(self.predict_rows(&[flat])?.remove(0))
+    }
+
+    /// [`ForecastModel::predict_multi`] over a flat time-major buffer:
+    /// `recent.len()` must be a multiple of the column count and cover
+    /// at least `window` steps (extra older steps are ignored).
+    pub fn predict_multi_flat(&self, recent: &[f32]) -> Result<Vec<f32>> {
+        if recent.len() % self.n_columns != 0 {
+            return shape_err(format!(
+                "forecast predict: {} flat values is not a multiple of {} columns {:?}",
+                recent.len(),
+                self.n_columns,
+                self.column_names
+            ));
+        }
+        let rows: Vec<Vec<f32>> = recent
+            .chunks(self.n_columns)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        self.predict_multi(&rows)
+    }
+
+    /// [`ForecastModel::predict_multi`] over column-major recent data
+    /// (`recent_columns[c]` is column `c`'s recent values, the training
+    /// input shape). The column count must match the model exactly and
+    /// all columns must share one length of at least `window`.
+    pub fn predict_multi_columns(&self, recent_columns: &[Vec<f32>]) -> Result<Vec<f32>> {
+        if recent_columns.len() != self.n_columns {
+            return shape_err(format!(
+                "forecast predict: got {} columns, expected {} columns {:?}",
+                recent_columns.len(),
+                self.n_columns,
+                self.column_names
+            ));
+        }
+        let len = recent_columns.first().map_or(0, |c| c.len());
+        if recent_columns.iter().any(|c| c.len() != len) {
+            return shape_err("forecast predict: recent columns must share one length");
+        }
+        let rows: Vec<Vec<f32>> = (0..len)
+            .map(|t| recent_columns.iter().map(|c| c[t]).collect())
+            .collect();
+        self.predict_multi(&rows)
+    }
+
+    fn predict_rows(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let flat_len = self.window * self.n_columns;
+        if rows.iter().any(|row| row.len() != flat_len) {
+            return shape_err(format!(
+                "forecast predict: rows must hold exactly {flat_len} values \
+                 (window {} x {} columns)",
+                self.window, self.n_columns
+            ));
+        }
+        let normalized = normalize_rows_multi(rows, &self.means, &self.stds);
         // Flat normalized outputs, `rows.len() * horizon` values.
         let out: Vec<f32> = match &self.inner {
             ForecastInner::Mlp(mlp) => {
@@ -1069,8 +1643,67 @@ impl ForecastModel {
     }
 
     /// Training std used for normalization, floored at [`STD_FLOOR`].
+    /// For a multivariate model this is the *target* column's std.
     pub fn std(&self) -> f32 {
         self.std
+    }
+
+    /// Input column count `N` (1 = univariate).
+    pub fn n_columns(&self) -> usize {
+        self.n_columns
+    }
+
+    /// Index of the forecast (target) input column.
+    pub fn target_idx(&self) -> usize {
+        self.target_idx
+    }
+
+    /// Column names in input order. Empty for a plain univariate model;
+    /// multivariate models carry one name per column.
+    pub fn column_names(&self) -> &[String] {
+        &self.column_names
+    }
+
+    /// Target column name, if names are stored.
+    pub fn target_name(&self) -> Option<&str> {
+        self.column_names.get(self.target_idx).map(|s| s.as_str())
+    }
+
+    /// Per-column normalization means, input order.
+    pub fn means(&self) -> &[f32] {
+        &self.means
+    }
+
+    /// Per-column normalization stds, input order.
+    pub fn stds(&self) -> &[f32] {
+        &self.stds
+    }
+
+    /// True when the model takes more than one input column.
+    pub fn is_multivariate(&self) -> bool {
+        self.n_columns > 1
+    }
+
+    /// Flattened input width of one window (`window * n_columns`); the
+    /// MLP's input dimension. (The GRU consumes `n_columns` per step.)
+    pub fn input_dim(&self) -> usize {
+        self.window * self.n_columns
+    }
+
+    /// Replace the column names (e.g. real CSV headers after
+    /// [`ForecastModel::train_multi`], before GGUF export). Exactly one
+    /// non-empty, unique name per input column is required.
+    pub fn set_column_names(&mut self, names: Vec<String>) -> Result<()> {
+        if names.len() != self.n_columns {
+            return shape_err(format!(
+                "forecast: {} column names for {} columns",
+                names.len(),
+                self.n_columns
+            ));
+        }
+        validate_column_names(&names)?;
+        self.column_names = names;
+        Ok(())
     }
 
     /// Which architecture this model is.
@@ -1099,7 +1732,7 @@ impl ForecastModel {
     }
 
     /// Architecture sizes. MLP: layer sizes, e.g. `[24, 64, 32, 6]`
-    /// (window, hidden..., horizon). GRU: `[window, hidden, horizon]`
+    /// (window x columns, hidden..., horizon). GRU: `[window, hidden, horizon]`
     /// (sequence length, hidden-state width, horizon) — not layer sizes,
     /// since the GRU consumes the window one step at a time.
     pub fn sizes(&self) -> Vec<usize> {
@@ -1139,4 +1772,85 @@ impl ForecastModel {
             ForecastInner::Gru(gru) => &gru.params,
         }
     }
+}
+
+/// Configuration for [`train_forecast_multi`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForecastMultiConfig {
+    /// Architecture (MLP or GRU).
+    pub kind: ForecastKind,
+    /// Past steps per sample.
+    pub window: usize,
+    /// Future target values per sample.
+    pub horizon: usize,
+    /// MLP hidden-layer widths (empty = linear), or exactly one GRU
+    /// hidden-state width for [`ForecastKind::Gru`].
+    pub hidden: Vec<usize>,
+    /// Training epochs.
+    pub epochs: usize,
+    /// AdamW learning rate, in `(0, 1]`.
+    pub lr: f32,
+    /// Init/shuffle seed (same seed + data = same model).
+    pub seed: u64,
+    /// Column names in input order; empty generates `col0`, `col1`, ...
+    pub column_names: Vec<String>,
+}
+
+impl Default for ForecastMultiConfig {
+    fn default() -> Self {
+        Self {
+            kind: ForecastKind::Mlp,
+            window: 24,
+            horizon: 6,
+            hidden: vec![64, 32],
+            epochs: 200,
+            lr: 0.01,
+            seed: 42,
+            column_names: Vec::new(),
+        }
+    }
+}
+
+/// Train a multivariate forecaster from column-major `f64` columns:
+/// `columns[c]` is input column `c` (all one length), forecasting
+/// `columns[target_idx]` `config.horizon` steps ahead from the last
+/// `config.window` steps of every column. Values are converted to
+/// `f32` (non-finite or out-of-`f32`-range values are errors, never
+/// silently saturated). See [`ForecastModel::train_multi`] for the
+/// training semantics and error cases; `config.column_names`, when
+/// given, must hold one name per column.
+pub fn train_forecast_multi(
+    columns: &[Vec<f64>],
+    target_idx: usize,
+    config: &ForecastMultiConfig,
+) -> Result<(ForecastModel, ForecastReport)> {
+    let mut converted: Vec<Vec<f32>> = Vec::with_capacity(columns.len());
+    for (c, column) in columns.iter().enumerate() {
+        let mut out = Vec::with_capacity(column.len());
+        for (i, &v) in column.iter().enumerate() {
+            let v32 = v as f32;
+            if !v.is_finite() || !v32.is_finite() {
+                return shape_err(format!(
+                    "forecast: column {c} value at index {i} is not finite in f32 ({v})"
+                ));
+            }
+            out.push(v32);
+        }
+        converted.push(out);
+    }
+    let (mut model, report) = ForecastModel::train_multi_with_kind(
+        config.kind,
+        &converted,
+        target_idx,
+        config.window,
+        config.horizon,
+        &config.hidden,
+        config.epochs,
+        config.lr,
+        config.seed,
+    )?;
+    if !config.column_names.is_empty() {
+        model.set_column_names(config.column_names.clone())?;
+    }
+    Ok((model, report))
 }

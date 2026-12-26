@@ -1324,7 +1324,17 @@ pub fn save_forecast_gguf_quantized(
 ///
 /// Both kinds are written: `mmte.forecast_kind` is `"mlp"` or `"gru"`
 /// (GRU files also carry `mmte.gru_hidden`, and `mmte.sizes` is
-/// `[window, hidden, horizon]`; MLP `mmte.sizes` is the layer sizes).
+/// `[window, hidden, horizon]`; MLP `mmte.sizes` is the layer sizes,
+/// whose first entry is `window * columns`).
+///
+/// Multivariate models (more than one input column, or named columns)
+/// additionally carry `mmte.forecast_columns` (string array, input
+/// order), `mmte.forecast_column_count`, `mmte.forecast_target`
+/// (target column index), `mmte.forecast_target_name`, and per-column
+/// `mmte.forecast_means` / `mmte.forecast_stds` (f32 arrays);
+/// `mmte.mean` / `mmte.std` remain the target column's stats. A plain
+/// univariate model writes none of these keys, byte-for-byte the old
+/// metadata set, and a file without them loads as one column.
 /// Tensors are the model's parameters under their own names
 /// (`layer{i}.*` for MLP, `gru.*` + `head.*` for GRU). Q8_0/Q4_0
 /// quantization applies to eligible tensors of either kind exactly as
@@ -1365,6 +1375,21 @@ pub fn forecast_gguf_bytes_quantized(
     if let Some(hidden) = m.gru_hidden() {
         metadata.push(meta_u32("mmte.gru_hidden", hidden));
     }
+    if m.n_columns() > 1 || !m.column_names().is_empty() {
+        let names: Vec<String> = if m.column_names().is_empty() {
+            (0..m.n_columns()).map(|i| format!("col{i}")).collect()
+        } else {
+            m.column_names().to_vec()
+        };
+        metadata.push(meta_strs("mmte.forecast_columns", &names));
+        metadata.push(meta_u32("mmte.forecast_column_count", m.n_columns()));
+        metadata.push(meta_u32("mmte.forecast_target", m.target_idx()));
+        if let Some(target) = m.target_name() {
+            metadata.push(meta_str("mmte.forecast_target_name", target));
+        }
+        metadata.push(meta_f32s("mmte.forecast_means", m.means()));
+        metadata.push(meta_f32s("mmte.forecast_stds", m.stds()));
+    }
     write_gguf_bytes_quantized(&metadata, m.params(), quant)
 }
 
@@ -1372,6 +1397,14 @@ pub fn forecast_gguf_bytes_quantized(
 ///
 /// `mmte.forecast_kind` selects the architecture; a file without it
 /// (written before the GRU existed) loads as MLP, exactly as before.
+/// Multivariate metadata (`mmte.forecast_columns` /
+/// `mmte.forecast_column_count` / `mmte.forecast_target` /
+/// `mmte.forecast_means` / `mmte.forecast_stds`) is likewise optional:
+/// absent means one unnamed column (target 0, stats from
+/// `mmte.mean`/`mmte.std`). When any of it is present it must be
+/// complete and self-consistent (count in `1..=MAX_COLUMNS`, target in
+/// range, names/means/stds arrays matching the count, scalar
+/// mean/std equal to the target column's stats).
 /// An unknown or non-string kind, a GRU file whose `mmte.sizes` /
 /// `mmte.gru_hidden` disagree, or tensors that do not match the
 /// declared architecture (count, names, shapes, non-finite GRU
@@ -1405,6 +1438,82 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
         .ok_or_else(|| Error::Checkpoint("gguf: metadata \"mmte.std\" must be a float".into()))?
         as f32;
 
+    // Multivariate metadata: all-or-nothing (see doc comment).
+    let multi_keys = [
+        "mmte.forecast_columns",
+        "mmte.forecast_column_count",
+        "mmte.forecast_target",
+        "mmte.forecast_means",
+        "mmte.forecast_stds",
+    ];
+    let (means, stds, target_idx, column_names) =
+        if multi_keys.iter().any(|k| file.metadata.contains_key(*k)) {
+            let count = require_u32(file, "mmte.forecast_column_count")?;
+            if count == 0 || count > crate::forecast::MAX_COLUMNS {
+                return err(format!(
+                    "mmte.forecast_column_count {count} out of range 1..={}",
+                    crate::forecast::MAX_COLUMNS
+                ));
+            }
+            let target_idx = require_u32(file, "mmte.forecast_target")?;
+            if target_idx >= count {
+                return err(format!(
+                    "mmte.forecast_target {target_idx} out of range for {count} columns"
+                ));
+            }
+            let names: Vec<String> = match file.metadata.get("mmte.forecast_columns") {
+                Some(value) => value.as_str_array().map(|v| v.to_vec()).ok_or_else(|| {
+                    Error::Checkpoint("gguf: mmte.forecast_columns must be a string array".into())
+                })?,
+                None => Vec::new(),
+            };
+            if !names.is_empty() && names.len() != count {
+                return err(format!(
+                    "mmte.forecast_columns has {} names for {count} columns",
+                    names.len()
+                ));
+            }
+            if let Some(target_name) = file
+                .metadata
+                .get("mmte.forecast_target_name")
+                .and_then(|v| v.as_str())
+            {
+                if names.get(target_idx).is_some_and(|n| n != target_name) {
+                    return err(format!(
+                        "mmte.forecast_target_name {target_name:?} does not match \
+                         column {target_idx} {:?}",
+                        names[target_idx]
+                    ));
+                }
+            }
+            let means: Vec<f32> = require(file, "mmte.forecast_means")?
+                .as_f32_array()
+                .map(|v| v.to_vec())
+                .ok_or_else(|| {
+                    Error::Checkpoint("gguf: mmte.forecast_means must be an f32 array".into())
+                })?;
+            let stds: Vec<f32> = require(file, "mmte.forecast_stds")?
+                .as_f32_array()
+                .map(|v| v.to_vec())
+                .ok_or_else(|| {
+                    Error::Checkpoint("gguf: mmte.forecast_stds must be an f32 array".into())
+                })?;
+            if means.len() != count || stds.len() != count {
+                return err(format!(
+                    "mmte.forecast_means/stds have {}/{} values for {count} columns",
+                    means.len(),
+                    stds.len()
+                ));
+            }
+            if means[target_idx] != mean || stds[target_idx] != std {
+                return err("mmte.mean/std do not match the target column's \
+                     mmte.forecast_means/stds");
+            }
+            (means, stds, target_idx, names)
+        } else {
+            (vec![mean], vec![std], 0, Vec::new())
+        };
+
     let model = match kind {
         ForecastKind::Mlp => {
             let activation_name = require_str(file, "mmte.activation")?;
@@ -1427,7 +1536,15 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
                 }
                 dst.data.copy_from_slice(&src.data);
             }
-            ForecastModel::from_parts(window, horizon, mean, std, mlp)?
+            ForecastModel::from_parts_multi(
+                window,
+                horizon,
+                &means,
+                &stds,
+                target_idx,
+                column_names,
+                mlp,
+            )?
         }
         ForecastKind::Gru => {
             let hidden = require_u32(file, "mmte.gru_hidden")?;
@@ -1437,7 +1554,16 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
                      [window {window}, gru_hidden {hidden}, horizon {horizon}]"
                 ));
             }
-            ForecastModel::from_parts_gru(window, horizon, mean, std, hidden, file.tensors.clone())?
+            ForecastModel::from_parts_gru_multi(
+                window,
+                horizon,
+                &means,
+                &stds,
+                target_idx,
+                column_names,
+                hidden,
+                file.tensors.clone(),
+            )?
         }
     };
     Ok(ForecastModelFile {

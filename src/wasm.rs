@@ -6,7 +6,9 @@
 //! [`crate::formats`] + [`crate::nn::Mlp`] + [`crate::train`], and the
 //! text demo trains the real [`crate::gpt::Gpt`] decoder Transformer on
 //! a byte-level BPE [`crate::tokenizer::Tokenizer`] trained on the
-//! pasted text. Nothing is faked or re-implemented for the browser.
+//! pasted text, and the forecast demo trains the real
+//! [`crate::forecast::ForecastModel`] on pasted values. Nothing is
+//! faked or re-implemented for the browser.
 //!
 //! # Memory protocol (the whole contract with JS)
 //!
@@ -269,7 +271,8 @@ pub extern "C" fn mmte_wasm_version() -> i32 {
         "{{\"ok\":true,\"engine\":\"Mm AI Train Engine\",\"version\":{},\
          \"caps\":{{\"csv_bytes\":{MAX_CSV_BYTES},\"csv_rows\":{MAX_CSV_ROWS},\
          \"features\":{MAX_FEATURES},\"classes\":{MAX_CLASSES},\
-         \"text_bytes\":{MAX_TEXT_BYTES},\"prompt_bytes\":{MAX_PROMPT_BYTES}}},\
+         \"text_bytes\":{MAX_TEXT_BYTES},\"prompt_bytes\":{MAX_PROMPT_BYTES},\
+         \"forecast_bytes\":262144}},\
          \"gpt\":{{\"d_model\":{GPT_D_MODEL},\"n_layer\":{GPT_N_LAYER},\
          \"n_head\":{GPT_N_HEAD},\"context\":{GPT_CONTEXT},\"merges\":{GPT_MERGES}}}}}",
         json_str(env!("CARGO_PKG_VERSION"))
@@ -838,4 +841,145 @@ fn generate(prompt: &str, max_tokens: u32, temperature: f32) -> Result<String, S
             generated.len()
         ))
     })
+}
+
+// ---------------------------------------------------------------------
+// (c) Forecast training on pasted values
+// ---------------------------------------------------------------------
+
+/// Largest accepted forecast input (bytes of UTF-8).
+const MAX_FORECAST_BYTES: usize = 256 * 1024;
+/// Forecast work budget: points × epochs, scaled by window width
+/// relative to the page default (24). Keeps a run to seconds.
+const MAX_FORECAST_WORK: u64 = 1_200_000;
+
+/// Parse one numeric column: numbers separated by commas, spaces,
+/// semicolons or new lines, with an optional single-name header
+/// line. A multi-name header (a real multi-column CSV) is a clear
+/// error pointing at the CLI multivariate mode, never a flattened
+/// guess.
+fn parse_series_text(text: &str) -> Result<Vec<f32>, String> {
+    let mut values: Vec<f32> = Vec::new();
+    let mut header_seen = false;
+    for (line_index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let parsed: Vec<Option<f32>> = tokens
+            .iter()
+            .map(|t| t.parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect();
+        if parsed.iter().any(|v| v.is_none()) {
+            if values.is_empty() && !header_seen && parsed.iter().all(|v| v.is_none()) {
+                if tokens.len() > 1 {
+                    return Err(format!(
+                        "header line names {} columns; this demo forecasts one \
+                         numeric column — for several columns use the CLI \
+                         (mm-ai-train train-forecast --columns a,b,c --target a)",
+                        tokens.len()
+                    ));
+                }
+                header_seen = true;
+                continue;
+            }
+            let bad = tokens[parsed.iter().position(|v| v.is_none()).unwrap_or(0)];
+            return Err(format!(
+                "line {}: {bad:?} is not a number — paste one numeric column \
+                 (numbers separated by commas, spaces or new lines)",
+                line_index + 1
+            ));
+        }
+        if header_seen && tokens.len() > 1 {
+            return Err(format!(
+                "line {} has {} values; with a header line each row must hold \
+                 the one column's value",
+                line_index + 1,
+                tokens.len()
+            ));
+        }
+        values.extend(parsed.into_iter().map(|v| v.expect("checked numeric")));
+    }
+    if values.is_empty() {
+        return Err("no numbers found — paste one numeric column of values".to_string());
+    }
+    Ok(values)
+}
+
+/// Train a window-MLP forecast model on pasted values.
+///
+/// Input text is one numeric column (see `parse_series_text`).
+/// `window` is clamped to 1..=512, `horizon` to 1..=128, `epochs`
+/// to 1..=1000; the input is capped at 256 KB and the run at a work
+/// budget (points × epochs, window-scaled), both as clear errors.
+/// Success JSON: `{ok, points, window, horizon, epochs, val_mae,
+/// naive_val_mae, forecast:[...]}` — validation MAE on the held-out
+/// most-recent segment next to the naive repeat-last baseline, and
+/// the next `horizon` values after the pasted series. Univariate
+/// only; no prediction intervals.
+///
+/// # Safety
+/// `ptr` must be readable for `len` bytes (or null when `len` is 0).
+#[no_mangle]
+pub unsafe extern "C" fn mmte_wasm_forecast(
+    ptr: *const u8,
+    len: u32,
+    window: u32,
+    horizon: u32,
+    epochs: u32,
+) -> i32 {
+    // SAFETY: forwarded caller contract.
+    let text = match unsafe { read_input(ptr, len, MAX_FORECAST_BYTES, "forecast input") } {
+        Ok(t) => t,
+        Err(e) => return error_output(e),
+    };
+    match forecast(&text, window, horizon, epochs) {
+        Ok(json) => set_output(json),
+        Err(e) => error_output(e),
+    }
+}
+
+fn forecast(text: &str, window: u32, horizon: u32, epochs: u32) -> Result<String, String> {
+    let window = window.clamp(1, 512) as usize;
+    let horizon = horizon.clamp(1, 128) as usize;
+    let epochs = epochs.clamp(1, 1000) as usize;
+    let series = parse_series_text(text)?;
+    let work = (series.len() as u64)
+        .saturating_mul(epochs as u64)
+        .saturating_mul((window as u64).max(24) / 24);
+    if work > MAX_FORECAST_WORK {
+        return Err(format!(
+            "{} points × {epochs} epochs (window {window}) is over the \
+             browser-demo work budget; reduce epochs or paste fewer points",
+            series.len()
+        ));
+    }
+    let (model, report) = crate::forecast::ForecastModel::train(
+        &series,
+        window,
+        horizon,
+        &[64, 32],
+        epochs,
+        0.01,
+        42,
+    )
+    .map_err(|e| e.to_string())?;
+    let forecast = model.predict(&series).map_err(|e| e.to_string())?;
+    if forecast.iter().any(|v| !v.is_finite()) {
+        return Err("forecast produced non-finite values; try fewer epochs".to_string());
+    }
+    let forecast_json: Vec<String> = forecast.iter().map(|v| json_num(*v as f64)).collect();
+    Ok(format!(
+        "{{\"ok\":true,\"points\":{},\"window\":{window},\"horizon\":{horizon},\
+         \"epochs\":{epochs},\"val_mae\":{},\"naive_val_mae\":{},\
+         \"forecast\":[{}]}}",
+        series.len(),
+        json_num(report.val_mae as f64),
+        json_num(report.naive_val_mae as f64),
+        forecast_json.join(",")
+    ))
 }

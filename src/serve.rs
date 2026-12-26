@@ -437,19 +437,34 @@ impl ModelRuntime {
                 file.final_accuracy.map_or("null".into(), json_f64),
                 file.train_files,
             ),
-            ModelRuntime::Forecast { file } => format!(
-                "{{\"kind\":\"forecast\",\"name\":\"window-MLP forecast model\",\
-                 \"task\":\"forecasting\",\"window\":{},\"horizon\":{},\
-                 \"val_mae\":{},\"val_rmse\":{},\"naive_val_mae\":{},\
-                 \"naive_val_rmse\":{},\"train_points\":{}}}",
-                file.model.window(),
-                file.model.horizon(),
-                json_f64(file.val_mae),
-                json_f64(file.val_rmse),
-                json_f64(file.naive_val_mae),
-                json_f64(file.naive_val_rmse),
-                file.train_points,
-            ),
+            ModelRuntime::Forecast { file } => {
+                // Multivariate models also report their stored
+                // columns/target (the app Bot page needs the row
+                // layout); univariate replies stay byte-identical
+                // to older builds (no columns/target keys).
+                let columns = if file.model.is_multivariate() {
+                    format!(
+                        ",\"columns\":{},\"target\":{}",
+                        json_string_list(file.model.column_names()),
+                        json_string(file.model.target_name().unwrap_or(""))
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{{\"kind\":\"forecast\",\"name\":\"window-MLP forecast model\",\
+                     \"task\":\"forecasting\",\"window\":{},\"horizon\":{},\
+                     \"val_mae\":{},\"val_rmse\":{},\"naive_val_mae\":{},\
+                     \"naive_val_rmse\":{},\"train_points\":{}{columns}}}",
+                    file.model.window(),
+                    file.model.horizon(),
+                    json_f64(file.val_mae),
+                    json_f64(file.val_rmse),
+                    json_f64(file.naive_val_mae),
+                    json_f64(file.naive_val_rmse),
+                    file.train_points,
+                )
+            }
         }
     }
 

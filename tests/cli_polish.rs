@@ -13,6 +13,7 @@ fn bin() -> &'static str {
 /// these tests fail until all three agree.
 const COMMANDS: &[&str] = &[
     "train",
+    "tune",
     "tables",
     "extract-pdf",
     "train-text",
@@ -21,6 +22,11 @@ const COMMANDS: &[&str] = &[
     "train-image",
     "predict-image",
     "demo-image",
+    "train-audio",
+    "predict-audio",
+    "demo-audio",
+    "train-forecast",
+    "predict-forecast",
     "predict",
     "inspect",
     "export",

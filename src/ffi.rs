@@ -9,7 +9,8 @@
 //!   [`mmte_train_image_json`], [`mmte_predict_image_json`],
 //!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`],
 //!   [`mmte_train_forecast_json`],
-//!   [`mmte_predict_forecast_json`] and [`mmte_tune_json`] return
+//!   [`mmte_predict_forecast_json`], [`mmte_tune_json`],
+//!   [`mmte_cv_json`] and [`mmte_train_ensemble_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -2678,6 +2679,457 @@ fn tune_inner(input_json: &str) -> Result<String, String> {
 #[no_mangle]
 pub extern "C" fn mmte_tune_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_tune_json", tune_inner)
+}
+
+/// Shared tabular-CSV request parsing for [`mmte_cv_json`] and
+/// [`mmte_train_ensemble_json`] (same conventions as [`mmte_tune_json`],
+/// plus `task`/`hidden`/`epochs`/`lr` from the app Train page).
+/// Returns the standardized dataset and the metadata a saved model
+/// needs. Standardization uses all rows, like CLI `train`.
+struct TabularRequest {
+    standardized: crate::data::Dataset,
+    raw: crate::data::Dataset,
+    feature_names: Vec<String>,
+    label: String,
+    class_names: Vec<String>,
+    output_names: Vec<String>,
+    mean: Vec<f32>,
+    std: Vec<f32>,
+    target_mean: Vec<f32>,
+    target_std: Vec<f32>,
+    regression: bool,
+    hidden: usize,
+    epochs: usize,
+    lr: f32,
+    seed: u64,
+}
+
+fn tabular_request(input_json: &str, who: &str) -> Result<TabularRequest, String> {
+    if input_json.len() > MAX_TUNE_INPUT_BYTES {
+        return Err(format!(
+            "{who} request is {} bytes, over the {MAX_TUNE_INPUT_BYTES}-byte limit",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json).map_err(|e| format!("{who} request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err(format!("{who} request: expected a JSON object")),
+    };
+    let csv = match object_field(entries, "csv") {
+        Some(Json::Str(s)) if !s.trim().is_empty() => s.as_str(),
+        _ => {
+            return Err(format!(
+                "{who} request: \"csv\" must be the pasted CSV text"
+            ))
+        }
+    };
+    if csv.len() > MAX_TUNE_CSV_BYTES {
+        return Err(format!(
+            "{who} request: csv is {} bytes, over the {MAX_TUNE_CSV_BYTES}-byte limit; \
+             paste fewer rows or use the CLI",
+            csv.len()
+        ));
+    }
+    let label = match object_field(entries, "label") {
+        Some(Json::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            return Err(format!(
+                "{who} request: \"label\" must name the label column"
+            ))
+        }
+    };
+    let regression = match object_field(entries, "task") {
+        None | Some(Json::Null) => false,
+        Some(Json::Str(name)) if name == "classification" => false,
+        Some(Json::Str(name)) if name == "regression" => true,
+        Some(_) => {
+            return Err(format!(
+                "{who} request: \"task\" must be \"classification\" or \"regression\""
+            ))
+        }
+    };
+    let hidden = match object_field(entries, "hidden") {
+        None | Some(Json::Null) => 32usize,
+        Some(Json::Arr(items)) if !items.is_empty() && items.len() <= 4 => match &items[0] {
+            Json::Num(n) if n.is_finite() && n.fract() == 0.0 => n.clamp(4.0, 512.0) as usize,
+            _ => return Err(format!("{who} request: \"hidden\" must be integers")),
+        },
+        Some(Json::Num(n)) if n.is_finite() && n.fract() == 0.0 => n.clamp(4.0, 512.0) as usize,
+        Some(_) => return Err(format!("{who} request: \"hidden\" must be an integer list")),
+    };
+    let epochs = train_int_field(entries, "epochs", 60, 1, 2000)?;
+    let lr = match object_field(entries, "lr") {
+        None | Some(Json::Null) => 0.01f32,
+        Some(Json::Num(n)) if n.is_finite() => n.clamp(0.0001, 0.1) as f32,
+        Some(_) => return Err(format!("{who} request: \"lr\" must be a number")),
+    };
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => {
+            return Err(format!(
+                "{who} request: \"seed\" must be a non-negative integer"
+            ))
+        }
+    };
+    let columns = crate::formats::csv_columns(csv).map_err(|e| e.to_string())?;
+    if !columns.contains(&label) {
+        return Err(format!(
+            "{who} request: label column {label:?} is not in the CSV header {columns:?}"
+        ));
+    }
+    let feature_names: Vec<String> = columns.iter().filter(|c| **c != label).cloned().collect();
+    if feature_names.is_empty() {
+        return Err(format!(
+            "{who} request: CSV needs at least one feature column"
+        ));
+    }
+    let feature_refs: Vec<&str> = feature_names.iter().map(|s| s.as_str()).collect();
+    let (raw, class_names, output_names) = if regression {
+        let dataset =
+            crate::formats::regression_from_csv_str(csv, &feature_refs, &[label.as_str()])
+                .map_err(|e| e.to_string())?;
+        (dataset, Vec::new(), vec![label.clone()])
+    } else {
+        let (dataset, class_names) =
+            crate::formats::classification_from_csv_str_labeled(csv, &feature_refs, &label)
+                .map_err(|e| e.to_string())?;
+        (dataset, class_names, Vec::new())
+    };
+    let stats = |rows: &[Vec<f32>]| -> (Vec<f32>, Vec<f32>) {
+        let dim = rows.first().map(|r| r.len()).unwrap_or(0);
+        let n = rows.len().max(1) as f32;
+        let mut mean = vec![0.0f32; dim];
+        for row in rows {
+            for (i, v) in row.iter().enumerate() {
+                mean[i] += v / n;
+            }
+        }
+        let mut var = vec![0.0f32; dim];
+        for row in rows {
+            for (i, v) in row.iter().enumerate() {
+                var[i] += (v - mean[i]) * (v - mean[i]) / n;
+            }
+        }
+        let std: Vec<f32> = var
+            .iter()
+            .map(|v| {
+                let s = v.sqrt();
+                if s < 1e-8 {
+                    1.0
+                } else {
+                    s
+                }
+            })
+            .collect();
+        (mean, std)
+    };
+    let (mean, std) = stats(raw.inputs());
+    let (target_mean, target_std) = if regression {
+        stats(raw.targets())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let inputs: Vec<Vec<f32>> = raw
+        .inputs()
+        .iter()
+        .map(|row| {
+            row.iter()
+                .zip(&mean)
+                .zip(&std)
+                .map(|((x, m), s)| (x - m) / s)
+                .collect()
+        })
+        .collect();
+    let standardized = if regression {
+        let targets: Vec<Vec<f32>> = raw
+            .targets()
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(&target_mean)
+                    .zip(&target_std)
+                    .map(|((y, m), s)| (y - m) / s)
+                    .collect()
+            })
+            .collect();
+        crate::data::Dataset::regression(inputs, targets).map_err(|e| e.to_string())?
+    } else {
+        crate::data::Dataset::classification(inputs, raw.labels().to_vec())
+            .map_err(|e| e.to_string())?
+    };
+    Ok(TabularRequest {
+        standardized,
+        raw,
+        feature_names,
+        label,
+        class_names,
+        output_names,
+        mean,
+        std,
+        target_mean,
+        target_std,
+        regression,
+        hidden,
+        epochs,
+        lr,
+        seed,
+    })
+}
+
+fn cv_inner(input_json: &str) -> Result<String, String> {
+    let value = parse_json_document(input_json).map_err(|e| format!("cv request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("cv request: expected a JSON object".into()),
+    };
+    let folds = train_int_field(entries, "folds", 5, 2, 20)?;
+    let req = tabular_request(input_json, "cv")?;
+    let work = req.raw.len() as f64 * req.epochs as f64 * folds as f64;
+    if work > MAX_TUNE_WORK {
+        return Err(format!(
+            "cv request: {} rows x {folds} folds x {} epochs is over the on-device \
+             work budget; paste fewer rows, lower epochs, or use the CLI (mm-ai-train cv)",
+            req.raw.len(),
+            req.epochs
+        ));
+    }
+    let config = crate::cv::CvConfig {
+        folds,
+        hidden: req.hidden,
+        lr: req.lr,
+        epochs: req.epochs,
+        batch_size: 32,
+        seed: req.seed,
+        shuffle: true,
+    };
+    let result =
+        crate::cv::cross_validate(&req.standardized, &config).map_err(|e| e.to_string())?;
+    // Regression RMSE back to raw target units (single target here).
+    let scale = if req.regression && req.target_std.len() == 1 {
+        req.target_std[0] as f64
+    } else {
+        1.0
+    };
+    let fold_metrics: Vec<String> = result
+        .folds
+        .iter()
+        .map(|fold| {
+            let metric = if req.regression {
+                fold.rmse.unwrap_or(f64::INFINITY) * scale
+            } else {
+                fold.accuracy.unwrap_or(0.0) as f64
+            };
+            if metric.is_finite() {
+                format!("{metric:?}")
+            } else {
+                // JSON has no infinity; a diverged fold is an error,
+                // never a fake number.
+                "null".to_string()
+            }
+        })
+        .collect();
+    if fold_metrics.iter().any(|m| m == "null")
+        || !result.primary_mean.is_finite()
+        || !result.primary_std.is_finite()
+    {
+        return Err(
+            "cv request: a fold diverged (non-finite metric); lower the learning rate".into(),
+        );
+    }
+    Ok(format!(
+        "{{\"ok\":true,\"folds\":{},\"metric\":\"{}\",\"fold_metrics\":[{}],\
+         \"mean_metric\":{:?},\"std_metric\":{:?}}}",
+        folds,
+        result.metric.name(),
+        fold_metrics.join(","),
+        result.primary_mean * scale,
+        result.primary_std * scale
+    ))
+}
+
+/// K-fold cross-validation on pasted CSV (app Train page CV mode; FFI
+/// twin of CLI `cv`). Input: `{"csv":"...","label":"label","folds":5,
+/// "seed":42,"task":"classification","hidden":[16],"epochs":60,
+/// "lr":0.01}`. Returns `{"ok":true,"folds":n,"metric":"accuracy"|"rmse",
+/// "fold_metrics":[...],"mean_metric":f,"std_metric":f}` (regression
+/// RMSE in raw target units) or `{"ok":false,"error":"..."}`. Caller
+/// frees with [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_cv_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_cv_json", cv_inner)
+}
+
+fn train_ensemble_inner(input_json: &str) -> Result<String, String> {
+    let value =
+        parse_json_document(input_json).map_err(|e| format!("ensemble request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("ensemble request: expected a JSON object".into()),
+    };
+    let members = train_int_field(entries, "members", 5, 1, crate::ensemble::MAX_MEMBERS)?;
+    let req = tabular_request(input_json, "ensemble")?;
+    // Twice: a held-out ensemble for an honest val_metric, then the
+    // shipped ensemble retrained on all rows (the tune pattern).
+    let work = req.raw.len() as f64 * req.epochs as f64 * members as f64 * 2.0;
+    if work > MAX_TUNE_WORK {
+        return Err(format!(
+            "ensemble request: {} rows x {members} members x {} epochs is over the \
+             on-device work budget; paste fewer rows, lower epochs/members, or use \
+             the CLI (mm-ai-train train --ensemble)",
+            req.raw.len(),
+            req.epochs
+        ));
+    }
+    let config = crate::ensemble::EnsembleConfig {
+        members,
+        hidden: req.hidden,
+        lr: req.lr,
+        epochs: req.epochs,
+        batch_size: 32,
+        seed: req.seed,
+        bootstrap: true,
+        activation: crate::nn::Activation::Relu,
+    };
+    let template = crate::ensemble::EnsembleTemplate {
+        feature_names: req.feature_names.clone(),
+        label_name: req.label.clone(),
+        class_names: req.class_names.clone(),
+        output_names: req.output_names.clone(),
+        mean: req.mean.clone(),
+        std: req.std.clone(),
+        target_mean: req.target_mean.clone(),
+        target_std: req.target_std.clone(),
+    };
+    // Held-out split (seeded shuffle, 20%) for val_metric.
+    let n = req.standardized.len();
+    let val_metric = if n >= 10 {
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut rng = Rng::new(req.seed ^ 0x5eed);
+        for i in (1..order.len()).rev() {
+            let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+            order.swap(i, j);
+        }
+        let val_n = ((n as f32 * 0.2) as usize).max(1);
+        let (val_idx, train_idx) = order.split_at(val_n);
+        let pick = |idx: &[usize]| -> Result<crate::data::Dataset, String> {
+            let inputs: Vec<Vec<f32>> = idx
+                .iter()
+                .map(|&i| req.standardized.inputs()[i].clone())
+                .collect();
+            if req.regression {
+                let targets: Vec<Vec<f32>> = idx
+                    .iter()
+                    .map(|&i| req.standardized.targets()[i].clone())
+                    .collect();
+                crate::data::Dataset::regression(inputs, targets).map_err(|e| e.to_string())
+            } else {
+                let labels: Vec<usize> =
+                    idx.iter().map(|&i| req.standardized.labels()[i]).collect();
+                crate::data::Dataset::classification(inputs, labels).map_err(|e| e.to_string())
+            }
+        };
+        let holdout = crate::ensemble::train_ensemble(&pick(train_idx)?, &config, &template)
+            .map_err(|e| e.to_string())?;
+        // Score on raw held-out rows (members standardize themselves).
+        if req.regression {
+            let rows: Vec<Vec<f32>> = val_idx
+                .iter()
+                .map(|&i| req.raw.inputs()[i].clone())
+                .collect();
+            let preds = holdout.predict_batch(&rows).map_err(|e| e.to_string())?;
+            let mut mse = 0f64;
+            let mut count = 0usize;
+            for (row_preds, &i) in preds.iter().zip(val_idx) {
+                for (p, t) in row_preds.iter().zip(&req.raw.targets()[i]) {
+                    mse += ((*p - *t) as f64).powi(2);
+                    count += 1;
+                }
+            }
+            (mse / count.max(1) as f64).sqrt()
+        } else {
+            let mut correct = 0usize;
+            for &i in val_idx {
+                if holdout
+                    .predict_class(&req.raw.inputs()[i])
+                    .map_err(|e| e.to_string())?
+                    == req.raw.labels()[i]
+                {
+                    correct += 1;
+                }
+            }
+            correct as f64 / val_idx.len() as f64
+        }
+    } else {
+        // Too few rows to hold out: report train metric honestly via
+        // the shipped ensemble below (filled in after training).
+        f64::NAN
+    };
+    let ensemble = crate::ensemble::train_ensemble(&req.standardized, &config, &template)
+        .map_err(|e| e.to_string())?;
+    let val_metric = if val_metric.is_nan() {
+        if req.regression {
+            let preds = ensemble
+                .predict_batch(req.raw.inputs())
+                .map_err(|e| e.to_string())?;
+            let mut mse = 0f64;
+            let mut count = 0usize;
+            for (row_preds, target) in preds.iter().zip(req.raw.targets()) {
+                for (p, t) in row_preds.iter().zip(target) {
+                    mse += ((*p - *t) as f64).powi(2);
+                    count += 1;
+                }
+            }
+            (mse / count.max(1) as f64).sqrt()
+        } else {
+            let mut correct = 0usize;
+            for (row, &label_id) in req.raw.inputs().iter().zip(req.raw.labels()) {
+                if ensemble.predict_class(row).map_err(|e| e.to_string())? == label_id {
+                    correct += 1;
+                }
+            }
+            correct as f64 / req.raw.len() as f64
+        }
+    } else {
+        val_metric
+    };
+    if !val_metric.is_finite() {
+        return Err(
+            "ensemble request: training diverged (non-finite metric); lower the learning rate"
+                .into(),
+        );
+    }
+    let gguf = crate::ensemble::ensemble_gguf_bytes(&ensemble).map_err(|e| e.to_string())?;
+    // Round-trip verify before it crosses the boundary.
+    crate::ensemble::load_ensemble_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
+    // No model_json: a single-model JSON cannot represent the averaged
+    // ensemble, and sending one member would make Bot predictions
+    // silently differ from the GGUF bundle. The app says so honestly;
+    // CLI `predict` runs the bundle itself.
+    Ok(format!(
+        "{{\"ok\":true,\"members\":{},\"metric\":\"{}\",\"val_metric\":{:?},\
+         \"model_gguf_base64\":\"{}\"}}",
+        members,
+        if req.regression { "rmse" } else { "accuracy" },
+        val_metric,
+        base64_encode(&gguf)
+    ))
+}
+
+/// Train an ensemble on pasted CSV (app Train page ensemble mode; FFI
+/// twin of CLI `train --ensemble`). Input: `{"csv":"...","label":"label",
+/// "members":5,"seed":42,"task":"classification","hidden":[16],
+/// "epochs":60,"lr":0.01}`. Members are bootstrap-bagged MLPs whose
+/// predictions average. Returns `{"ok":true,"members":n,
+/// "metric":"accuracy"|"rmse","val_metric":f,
+/// "model_gguf_base64":"..."}` — one mmte-ensemble GGUF bundle;
+/// `val_metric` is a held-out (20%) ensemble score when there are at
+/// least 10 rows, else the train score. No `model_json` (see code).
+/// Caller frees with [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_train_ensemble_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_train_ensemble_json", train_ensemble_inner)
 }
 
 /// Shared null/panic-safe entry for single-JSON-argument functions.

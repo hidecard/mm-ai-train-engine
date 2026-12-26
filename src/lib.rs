@@ -26,6 +26,9 @@
 //! - [`forecast`] — univariate + multivariate time-series forecasting
 //!   (window MLP / GRU, naive-baseline metrics).
 //! - [`tune`] — grid/random hyperparameter search for tabular MLPs.
+//! - [`cv`] — k-fold cross-validation (stratified classification).
+//! - [`ensemble`] — bagged MLP ensembles in one GGUF bundle.
+//! - [`audio_augment`] — noise/gain/stretch/pitch/shift audio augmentation.
 //! - [`augment`] — image data augmentation (flip/shift/rotate/crop/…).
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
 //!   for grayscale image classification.
@@ -87,11 +90,14 @@
 //! with a descriptive [`error::Error`] instead of panicking on bad input.
 
 pub mod audio;
+pub mod audio_augment;
 pub mod augment;
 pub mod checkpoint;
 pub mod cnn;
+pub mod cv;
 pub mod data;
 pub mod diag;
+pub mod ensemble;
 pub mod error;
 pub mod ffi;
 pub mod flac;

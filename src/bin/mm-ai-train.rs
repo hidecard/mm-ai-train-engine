@@ -15,6 +15,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use mm_ai_train_engine::audio_augment::{augment_samples, AudioAugmentConfig};
 use mm_ai_train_engine::augment::{augment_dataset, AugmentConfig};
 use mm_ai_train_engine::checkpoint::{
     load_any_model, load_model_any_with_resume, load_text_train_checkpoint,
@@ -23,8 +24,13 @@ use mm_ai_train_engine::checkpoint::{
     ModelFile, ResumeState, TextModelFile, TextTrainCheckpoint,
 };
 use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
+use mm_ai_train_engine::cv::{cross_validate, CvConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::diag::{bench, doctor};
+use mm_ai_train_engine::ensemble::{
+    is_ensemble_gguf, load_ensemble_gguf, save_ensemble_gguf, train_ensemble, EnsembleConfig,
+    EnsembleTemplate,
+};
 use mm_ai_train_engine::error::Result;
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gguf::Quantization;
@@ -57,6 +63,7 @@ USAGE:
 COMMANDS:
     train         Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
     tune          Hyperparameter search (grid/random)  (အကောင်းဆုံး setting ရှာရန်)
+    cv            K-fold cross-validation metrics      (CV score တိုင်းရန်)
     tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
     extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
     train-text    Train a tiny GPT/llama text model    (text model train လုပ်ရန်)
@@ -127,6 +134,12 @@ OPTIONS:
     --clip <f>           Gradient clipping max norm, 0 = off [default: 0]
     --patience <epochs>  Early stopping patience, 0 = off [default: 0]
     --min-delta <f>      Early stopping min improvement [default: 0]
+    --ensemble <n>       Train n member MLPs (bagging + different seeds),
+                         average their predictions; saves ONE GGUF bundle
+                         (mmte-ensemble), so --out must end .gguf and
+                         --hidden must be a single width [default: off]
+    --no-bootstrap       Ensemble members train on all rows (seed/init
+                         diversity only, no bootstrap resampling)
     --val-split <f>      Held-out validation fraction [default: 0, or 0.2
                          when --patience is set]
     --resume <path>      Continue training from a checkpoint saved by train
@@ -212,6 +225,39 @@ OPTIONS:
 EXAMPLE:
     mm-ai-train tune --data examples/sample.csv --label label --out tuned.bin
     mm-ai-train tune --data examples/sample.csv --label label --search random --trials 12 --log-uniform-lr --lr-range 0.0001,0.1
+";
+
+const CV_HELP: &str = "\
+mm-ai-train cv — k-fold cross-validation for a tabular MLP
+Data ကို k ပိုင်းခွဲပြီး fold တိုင်းကို held-out စမ်းကာ mean ± std score ထုတ်ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train cv --data <file.csv> --label <column> [options]
+
+Each fold trains a fresh single-hidden-layer MLP on the other folds and
+is scored on its held-out fold (accuracy for classification, RMSE/MAE
+for regression); every row is validated exactly once. Classification
+folds are stratified (each class spread evenly). This measures how
+stable the score is — it does not save a model (use `train` for that).
+Note: feature standardization uses all rows (like `train`), so scores
+are very slightly optimistic; treat them as comparisons, not guarantees.
+
+OPTIONS:
+    --data <path>        CSV training file [required]
+    --label <column>     Label column (classification) or target
+                         column(s), comma-separated (regression) [required]
+    --task <kind>        classification | regression [default: classification]
+    --folds <n>          Number of folds, 2..=20 [default: 5]
+    --hidden <n>         Hidden width (single layer) [default: 32]
+    --epochs <n>         Training epochs per fold [default: 50]
+    --lr <rate>          Learning rate [default: 0.01]
+    --batch-size <n>     Mini-batch size [default: 32]
+    --seed <n>           Random seed [default: 42]
+    --no-shuffle         Do not shuffle before splitting (regression:
+                         contiguous blocks; classification stays stratified)
+
+EXAMPLE:
+    mm-ai-train cv --data examples/sample.csv --label label --folds 5
 ";
 
 const PREDICT_HELP: &str = "\
@@ -563,9 +609,13 @@ OPTIONS:
     --val-split <f>   Held-out fraction per class [default: 0.2]
     --lr <rate>       Learning rate [default: 0.01]
     --seed <n>        Random seed [default: 42]
+    --augment         Add augmented copies of TRAIN clips only (noise,
+                      gain, time-stretch, pitch-shift, time-shift;
+                      validation clips are never augmented)
+    --aug-copies <n>  Augmented copies per train clip [default: 2, max 10]
 
 EXAMPLE:
-    mm-ai-train train-audio --data sounds --out sounds.gguf
+    mm-ai-train train-audio --data sounds --out sounds.gguf --augment
     mm-ai-train predict-audio --model sounds.gguf --input test.wav
 ";
 
@@ -911,6 +961,10 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{TUNE_HELP}");
             Ok(())
         }
+        "cv" if wants_help => {
+            print!("{CV_HELP}");
+            Ok(())
+        }
         "train-text" if wants_help => {
             print!("{TRAIN_TEXT_HELP}");
             Ok(())
@@ -997,6 +1051,7 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         }
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
         "tune" => cmd_tune(rest).map_err(|e| e.to_string()),
+        "cv" => cmd_cv(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
@@ -1454,11 +1509,154 @@ fn cmd_tune(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------- cv
+
+fn cmd_cv(args: &[String]) -> Result<()> {
+    let (no_shuffle, args) = extract_bool_flag(args, "no-shuffle").map_err(to_engine_error)?;
+    let options = parse_options(
+        &args,
+        &[
+            "data",
+            "label",
+            "task",
+            "folds",
+            "hidden",
+            "epochs",
+            "lr",
+            "batch-size",
+            "seed",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let label = required(&options, "label")
+        .map_err(to_engine_error)?
+        .to_string();
+    let regression = match options.get("task").map(|s| s.as_str()) {
+        None | Some("classification") => false,
+        Some("regression") => true,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "unknown --task {other:?} (use classification or regression)"
+            )))
+        }
+    };
+    let extension = Path::new(&data_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension != "csv" {
+        return Err(to_engine_error(format!(
+            "cv reads CSV data; {data_path:?} is not a .csv file (use `train` for JSONL/SQLite)"
+        )));
+    }
+    let mut load_options = options.clone();
+    if regression {
+        load_options.insert("target".to_string(), label.clone());
+    }
+    let (dataset, feature_names, label_name, class_names) =
+        load_csv(&data_path, &load_options, regression)?;
+    // Same standardization as `train` (all rows; see `cv --help` note).
+    let (mean, std) = standardization_stats(dataset.inputs());
+    let (target_mean, target_std) = if regression {
+        standardization_stats(dataset.targets())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let standardized = standardize_dataset(&dataset, &mean, &std, &target_mean, &target_std)?;
+    let hidden_list = parse_hidden(&options, &[32])?;
+    if hidden_list.len() != 1 {
+        return Err(to_engine_error(
+            "cv trains a single hidden layer; --hidden takes one width".into(),
+        ));
+    }
+    let config = CvConfig {
+        folds: parse_or(&options, "folds", 5).map_err(to_engine_error)?,
+        hidden: hidden_list[0],
+        lr: parse_or(&options, "lr", 0.01).map_err(to_engine_error)?,
+        epochs: parse_or(&options, "epochs", 50).map_err(to_engine_error)?,
+        batch_size: parse_or(&options, "batch-size", 32).map_err(to_engine_error)?,
+        seed: parse_or(&options, "seed", 42).map_err(to_engine_error)?,
+        shuffle: !no_shuffle,
+    };
+    println!("data: {data_path} ({} samples)", dataset.len());
+    println!("features: {}", feature_names.join(", "));
+    if regression {
+        println!("task: regression (target: {label_name})");
+    } else {
+        println!(
+            "task: classification (label: {label_name}, classes: {})",
+            class_names.join(", ")
+        );
+    }
+    println!(
+        "cross-validation: {} folds, hidden {}, epochs {}, lr {}, seed {}",
+        config.folds, config.hidden, config.epochs, config.lr, config.seed
+    );
+    let result = cross_validate(&standardized, &config)?;
+    // Regression metrics are in standardized target units; rescale the
+    // headline numbers to raw units when there is a single target.
+    let scale = if regression && target_std.len() == 1 {
+        target_std[0] as f64
+    } else {
+        1.0
+    };
+    for fold in &result.folds {
+        if regression {
+            println!(
+                "fold {}: train {} / val {}  rmse {:.6}  mae {:.6}",
+                fold.fold + 1,
+                fold.train_len,
+                fold.val_len,
+                fold.rmse.unwrap_or(f64::NAN) * scale,
+                fold.mae.unwrap_or(f64::NAN) * scale
+            );
+        } else {
+            println!(
+                "fold {}: train {} / val {}  accuracy {:.4}  loss {:.6}",
+                fold.fold + 1,
+                fold.train_len,
+                fold.val_len,
+                fold.accuracy.unwrap_or(f32::NAN),
+                fold.loss
+            );
+        }
+    }
+    if regression {
+        println!(
+            "mean rmse: {:.6} +- {:.6}{}",
+            result.primary_mean * scale,
+            result.primary_std * scale,
+            if target_std.len() == 1 {
+                " (raw target units)"
+            } else {
+                " (standardized units, multi-target)"
+            }
+        );
+        if let (Some(m), Some(sd)) = (result.mean_mae, result.std_mae) {
+            println!("mean mae: {:.6} +- {:.6}", m * scale, sd * scale);
+        }
+    } else {
+        println!(
+            "mean accuracy: {:.4} +- {:.4} ({:.1}% +- {:.1}%)",
+            result.primary_mean,
+            result.primary_std,
+            result.primary_mean * 100.0,
+            result.primary_std * 100.0
+        );
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------- train
 
 fn cmd_train(args: &[String]) -> Result<()> {
+    let (no_bootstrap, args) = extract_bool_flag(args, "no-bootstrap").map_err(to_engine_error)?;
     let options = parse_options_with_config(
-        args,
+        &args,
         "train",
         &[
             "data",
@@ -1486,6 +1684,7 @@ fn cmd_train(args: &[String]) -> Result<()> {
             "min-delta",
             "val-split",
             "resume",
+            "ensemble",
         ],
     )
     .map_err(to_engine_error)?;
@@ -1656,6 +1855,96 @@ fn cmd_train(args: &[String]) -> Result<()> {
             "task: classification (label: {label_name}, classes: {})",
             class_names.join(", ")
         );
+    }
+
+    // Ensemble mode: N bagged members in one GGUF bundle. The single
+    // -model options below (schedule/resume/early stopping/val split)
+    // do not apply, so reject them instead of silently ignoring.
+    if let Some(raw_members) = options.get("ensemble") {
+        let members: usize = raw_members.parse().map_err(|_| {
+            to_engine_error(format!("--ensemble value {raw_members:?} is not a count"))
+        })?;
+        for flag in [
+            "resume",
+            "patience",
+            "val-split",
+            "schedule",
+            "clip",
+            "warmup",
+        ] {
+            if options.contains_key(flag) {
+                return Err(to_engine_error(format!(
+                    "--{flag} does not apply to --ensemble training"
+                )));
+            }
+        }
+        if hidden.len() != 1 {
+            return Err(to_engine_error(
+                "--ensemble trains single-hidden-layer members; --hidden takes one width".into(),
+            ));
+        }
+        if !out_path.to_lowercase().ends_with(".gguf") {
+            return Err(to_engine_error(
+                "ensemble models are saved as one GGUF bundle; use --out <model.gguf>".into(),
+            ));
+        }
+        let config = EnsembleConfig {
+            members,
+            hidden: hidden[0],
+            lr,
+            epochs,
+            batch_size: batch,
+            seed,
+            bootstrap: !no_bootstrap,
+            activation,
+        };
+        let template = EnsembleTemplate {
+            feature_names: feature_names.clone(),
+            label_name: label_name.clone(),
+            class_names: class_names.clone(),
+            output_names: output_names.clone(),
+            mean: mean.clone(),
+            std: std.clone(),
+            target_mean: target_mean.clone(),
+            target_std: target_std.clone(),
+        };
+        println!(
+            "ensemble: {members} members, hidden {}, bootstrap {}",
+            hidden[0],
+            if no_bootstrap { "off" } else { "on" }
+        );
+        let ensemble = train_ensemble(&standardized, &config, &template)?;
+        // Headline metric on all rows (train-set; use `cv` for an
+        // honest held-out estimate).
+        if regression {
+            let preds: Vec<f32> = ensemble
+                .predict_batch(dataset.inputs())?
+                .into_iter()
+                .flatten()
+                .collect();
+            let targets: Vec<f32> = dataset.targets().iter().flatten().copied().collect();
+            let mse = preds
+                .iter()
+                .zip(&targets)
+                .map(|(p, t)| ((p - t) as f64) * ((p - t) as f64))
+                .sum::<f64>()
+                / targets.len() as f64;
+            println!("ensemble train RMSE: {:.6}", mse.sqrt());
+        } else {
+            let mut correct = 0usize;
+            for (row, &label_id) in dataset.inputs().iter().zip(dataset.labels()) {
+                if ensemble.predict_class(row)? == label_id {
+                    correct += 1;
+                }
+            }
+            println!(
+                "ensemble train accuracy: {:.1}%",
+                correct as f64 / dataset.len() as f64 * 100.0
+            );
+        }
+        save_ensemble_gguf(&out_path, &ensemble)?;
+        println!("saved ensemble model to {out_path} (mmte-ensemble GGUF, {members} members)");
+        return Ok(());
     }
 
     // Optional held-out validation split (for early stopping). Split is
@@ -2337,33 +2626,30 @@ fn cmd_predict(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["model", "input", "data", "format", "predict-out"])
         .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
+    // Ensemble GGUF bundle: members average their predictions. The
+    // first member carries the shared metadata used for rendering;
+    // classification outputs are already mean probabilities.
+    let model_bytes = std::fs::read(model_path).unwrap_or_default();
+    if is_ensemble_gguf(&model_bytes) {
+        let ensemble = load_ensemble_gguf(model_path)?;
+        let head = ensemble
+            .members
+            .first()
+            .cloned()
+            .ok_or_else(|| to_engine_error(format!("{model_path}: ensemble has no members")))?;
+        let rows = predict_rows(&options, &head)?;
+        let outputs: Vec<f32> = ensemble
+            .predict_batch(&rows)?
+            .into_iter()
+            .flatten()
+            .collect();
+        let output_dim = head.sizes.last().copied().unwrap_or(0);
+        return render_and_save_predictions(&options, &head, &rows, &outputs, output_dim, true);
+    }
     let model_file = load_mlp_model(model_path)?;
     let model = model_file.to_mlp()?;
 
-    let rows: Vec<Vec<f32>> = if let Some(raw) = options.get("input") {
-        let row = raw
-            .split(',')
-            .map(|s| {
-                s.trim()
-                    .parse::<f32>()
-                    .map_err(|_| format!("--input value {s:?} is not a number"))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(to_engine_error)?;
-        vec![row]
-    } else if let Some(data_path) = options.get("data") {
-        let text = std::fs::read_to_string(data_path)?;
-        let feature_refs: Vec<&str> = model_file
-            .feature_names
-            .iter()
-            .map(|s| s.as_str())
-            .collect();
-        formats::csv_feature_rows(&text, &feature_refs)?
-    } else {
-        return Err(to_engine_error(
-            "predict needs --input \"1.2,3.4\" or --data <file.csv>".into(),
-        ));
-    };
+    let rows = predict_rows(&options, &model_file)?;
 
     let standardized: Vec<f32> = rows
         .iter()
@@ -2379,6 +2665,51 @@ fn cmd_predict(args: &[String]) -> Result<()> {
         .flat_map(|chunk| model_file.display_outputs(chunk))
         .collect();
 
+    render_and_save_predictions(&options, &model_file, &rows, &outputs, output_dim, false)
+}
+
+/// Feature rows for `predict`: --input one row or --data CSV.
+fn predict_rows(
+    options: &HashMap<String, String>,
+    model_file: &ModelFile,
+) -> Result<Vec<Vec<f32>>> {
+    if let Some(raw) = options.get("input") {
+        let row = raw
+            .split(',')
+            .map(|s| {
+                s.trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("--input value {s:?} is not a number"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(to_engine_error)?;
+        Ok(vec![row])
+    } else if let Some(data_path) = options.get("data") {
+        let text = std::fs::read_to_string(data_path)?;
+        let feature_refs: Vec<&str> = model_file
+            .feature_names
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        formats::csv_feature_rows(&text, &feature_refs)
+    } else {
+        Err(to_engine_error(
+            "predict needs --input \"1.2,3.4\" or --data <file.csv>".into(),
+        ))
+    }
+}
+
+/// Format selection + render + optional --predict-out save, shared by
+/// single-model and ensemble predict. `outputs_are_probs` is true for
+/// ensemble classification (mean probabilities, no second softmax).
+fn render_and_save_predictions(
+    options: &HashMap<String, String>,
+    model_file: &ModelFile,
+    rows: &[Vec<f32>],
+    outputs: &[f32],
+    output_dim: usize,
+    outputs_are_probs: bool,
+) -> Result<()> {
     // Format: explicit --format wins, else --predict-out extension, else text.
     let predict_out = options.get("predict-out").cloned();
     let format = match options.get("format").map(|s| s.as_str()) {
@@ -2400,8 +2731,14 @@ fn cmd_predict(args: &[String]) -> Result<()> {
             _ => "text".to_string(),
         },
     };
-
-    let rendered = render_predictions(&model_file, &rows, &outputs, output_dim, &format);
+    let rendered = render_predictions(
+        model_file,
+        rows,
+        outputs,
+        output_dim,
+        &format,
+        outputs_are_probs,
+    );
     print!("{rendered}");
     if !rendered.ends_with('\n') {
         println!();
@@ -2424,7 +2761,15 @@ fn render_predictions(
     outputs: &[f32],
     output_dim: usize,
     format: &str,
+    outputs_are_probs: bool,
 ) -> String {
+    let probs_of = |values: &[f32]| -> Vec<f32> {
+        if outputs_are_probs {
+            values.to_vec()
+        } else {
+            softmax(values)
+        }
+    };
     let mut out = String::new();
     match format {
         "json" => {
@@ -2440,7 +2785,7 @@ fn render_predictions(
                     .collect::<Vec<_>>()
                     .join(", ");
                 if model_file.classification {
-                    let probs = softmax(values);
+                    let probs = probs_of(values);
                     let best = argmax(&probs);
                     let prob_json = model_file
                         .class_names
@@ -2491,7 +2836,7 @@ fn render_predictions(
                 let values = &outputs[i * output_dim..(i + 1) * output_dim];
                 let mut fields: Vec<String> = row.iter().map(|v| format!("{v}")).collect();
                 if model_file.classification {
-                    let probs = softmax(values);
+                    let probs = probs_of(values);
                     fields.push(model_file.class_names[argmax(&probs)].clone());
                     fields.extend(probs.iter().map(|p| format!("{p:.6}")));
                 } else {
@@ -2510,7 +2855,7 @@ fn render_predictions(
                     .collect::<Vec<_>>()
                     .join(",");
                 if model_file.classification {
-                    let probs = softmax(values);
+                    let probs = probs_of(values);
                     let best = argmax(&probs);
                     let prob_str = model_file
                         .class_names
@@ -2590,6 +2935,43 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
         }
     };
     let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let model_bytes = std::fs::read(model_path).unwrap_or_default();
+    if is_ensemble_gguf(&model_bytes) {
+        let ensemble = load_ensemble_gguf(model_path)?;
+        let head = ensemble
+            .members
+            .first()
+            .ok_or_else(|| to_engine_error(format!("{model_path}: ensemble has no members")))?;
+        println!("model file: {model_path}");
+        println!(
+            "task: {} (ensemble of {} MLPs, averaged predictions)",
+            if head.classification {
+                "classification"
+            } else {
+                "regression"
+            },
+            ensemble.len()
+        );
+        println!("architecture: mmte-ensemble GGUF bundle");
+        println!("features: {}", head.feature_names.join(", "));
+        if head.classification {
+            println!("label: {}", head.label_name);
+            println!("classes: {}", head.class_names.join(", "));
+        } else {
+            println!("outputs: {}", head.output_names.join(", "));
+        }
+        for (i, member) in ensemble.members.iter().enumerate() {
+            println!(
+                "member {}: MLP {:?} activation={} final_loss={:.6}",
+                i + 1,
+                member.sizes,
+                member.activation.name(),
+                member.final_loss
+            );
+        }
+        println!("parameters: {}", ensemble.param_count());
+        return Ok(());
+    }
     let model = match load_any_model(model_path)? {
         AnyModelFile::Mlp(model) => model,
         AnyModelFile::Text(model) => {
@@ -4190,7 +4572,12 @@ fn cmd_demo_image(args: &[String]) -> Result<()> {
 
 // ------------------------------------------------------------- train-audio
 
-fn load_audio_folder(data_path: &str) -> Result<(Vec<String>, Vec<Vec<f32>>, Vec<usize>, u32)> {
+/// One decoded clip kept for augmentation: (samples, sample_rate).
+type AudioClip = (Vec<f32>, u32);
+
+fn load_audio_folder(
+    data_path: &str,
+) -> Result<(Vec<String>, Vec<Vec<f32>>, Vec<usize>, u32, Vec<AudioClip>)> {
     let root = Path::new(data_path);
     let mut class_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(root)? {
@@ -4212,6 +4599,7 @@ fn load_audio_folder(data_path: &str) -> Result<(Vec<String>, Vec<Vec<f32>>, Vec
     let mut class_names = Vec::new();
     let mut features = Vec::new();
     let mut labels = Vec::new();
+    let mut clips: Vec<AudioClip> = Vec::new();
     let mut sample_rate = 0u32;
     for (label, (name, dir)) in class_dirs.iter().enumerate() {
         let mut files: Vec<std::path::PathBuf> = Vec::new();
@@ -4245,11 +4633,12 @@ fn load_audio_folder(data_path: &str) -> Result<(Vec<String>, Vec<Vec<f32>>, Vec
                 &wav.samples,
                 wav.sample_rate,
             ));
+            clips.push((wav.samples, wav.sample_rate));
             labels.push(label);
         }
         class_names.push(name.clone());
     }
-    Ok((class_names, features, labels, sample_rate))
+    Ok((class_names, features, labels, sample_rate, clips))
 }
 
 fn parse_hidden(options: &HashMap<String, String>, default: &[usize]) -> Result<Vec<usize>> {
@@ -4266,9 +4655,19 @@ fn parse_hidden(options: &HashMap<String, String>, default: &[usize]) -> Result<
 }
 
 fn cmd_train_audio(args: &[String]) -> Result<()> {
+    let (augment, args) = extract_bool_flag(args, "augment").map_err(to_engine_error)?;
     let options = parse_options(
-        args,
-        &["data", "out", "epochs", "hidden", "lr", "seed", "val-split"],
+        &args,
+        &[
+            "data",
+            "out",
+            "epochs",
+            "hidden",
+            "lr",
+            "seed",
+            "val-split",
+            "aug-copies",
+        ],
     )
     .map_err(to_engine_error)?;
     let data_path = required(&options, "data")
@@ -4288,7 +4687,7 @@ fn cmd_train_audio(args: &[String]) -> Result<()> {
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
     let val_split: f64 = parse_or(&options, "val-split", 0.2).map_err(to_engine_error)?;
     let hidden = parse_hidden(&options, &[32])?;
-    let (class_names, features, labels, sample_rate) = load_audio_folder(&data_path)?;
+    let (class_names, features, labels, sample_rate, clips) = load_audio_folder(&data_path)?;
     println!(
         "data: {data_path} ({} audio files, {} classes: {})",
         features.len(),
@@ -4322,7 +4721,41 @@ fn cmd_train_audio(args: &[String]) -> Result<()> {
             idx.iter().map(|&i| labels[i]).collect(),
         )
     };
-    let (train_x, train_y) = pick(&train_idx);
+    let (mut train_x, mut train_y) = pick(&train_idx);
+    if augment {
+        let copies: usize = parse_or(&options, "aug-copies", 2).map_err(to_engine_error)?;
+        if copies == 0 || copies > 10 {
+            return Err(to_engine_error(format!(
+                "--aug-copies must be 1..=10, got {copies}"
+            )));
+        }
+        if train_idx.len() * copies > 20_000 {
+            return Err(to_engine_error(
+                "augmentation would add over 20000 clips; lower --aug-copies".into(),
+            ));
+        }
+        // Train clips only: validation stays clean (no leakage).
+        let config = AudioAugmentConfig {
+            seed,
+            ..AudioAugmentConfig::default()
+        };
+        let mut added = 0usize;
+        for (n, &i) in train_idx.iter().enumerate() {
+            let (samples, clip_rate) = &clips[i];
+            for copy in 0..copies {
+                let clip_seed = seed
+                    .wrapping_add((n as u64) << 16)
+                    .wrapping_add(copy as u64 + 1);
+                let augmented = augment_samples(samples, *clip_rate, &config, clip_seed)?;
+                train_x.push(mm_ai_train_engine::audio::extract_features(
+                    &augmented, *clip_rate,
+                ));
+                train_y.push(labels[i]);
+                added += 1;
+            }
+        }
+        println!("augmentation: +{added} augmented train clips ({copies} per train clip)");
+    }
     println!(
         "split: {} train / {} validation files; features: {} log-mel dims",
         train_idx.len(),
@@ -4356,7 +4789,7 @@ fn cmd_train_audio(args: &[String]) -> Result<()> {
         classifier,
         final_loss: report.final_loss,
         final_accuracy: Some(final_accuracy),
-        train_files: train_idx.len(),
+        train_files: train_x.len(),
     };
     mm_ai_train_engine::gguf::save_audio_gguf(&out_path, &model_file)?;
     println!("saved model to {out_path} (mmte-audio GGUF)");

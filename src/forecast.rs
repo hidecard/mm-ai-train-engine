@@ -1,11 +1,27 @@
-//! Time-series forecasting with a window MLP.
+//! Time-series forecasting: window MLP or single-layer GRU.
 //!
-//! This is honestly a plain feed-forward model, **not** a GRU/LSTM/Transformer:
-//! the last `window` values of a univariate series go in (normalized by the
-//! training mean/std stored in the model) and the next `horizon` values come
-//! out of an [`Mlp`] with tanh hidden layers and a linear output layer. There
-//! is no recurrence and no attention; long-range structure beyond the window
-//! cannot be represented.
+//! Two model kinds ([`ForecastKind`]) share the same data path: the last
+//! `window` values of a univariate series go in (normalized by the training
+//! mean/std stored in the model) and the next `horizon` values come out.
+//!
+//! - [`ForecastKind::Mlp`] (the original, [`ForecastModel::train`]): a plain
+//!   feed-forward [`Mlp`] over the whole window at once, tanh hidden layers,
+//!   linear output layer. No recurrence, no attention.
+//! - [`ForecastKind::Gru`] ([`ForecastModel::train_gru`] /
+//!   [`ForecastModel::train_with_kind`]): a real single-layer gated recurrent
+//!   unit consumed one scalar step at a time over the window, hidden state
+//!   starting at zero for every window, then a linear head from the final
+//!   hidden state to the `horizon` outputs. Per step `t` (input `x`, previous
+//!   hidden `h`):
+//!   `z = sigmoid(x*Wz + h*Uz + bz)` (update/keep gate),
+//!   `r = sigmoid(x*Wr + h*Ur + br)` (reset gate),
+//!   `n = tanh(x*Wn + (r*h)*Un + bn)` (candidate),
+//!   `h' = z*h + (1-z)*n`.
+//!   Training unrolls the window on the crate's tape autodiff
+//!   ([`crate::tape`]), so gradients flow back through every step (BPTT);
+//!   the same unrolled forward is used for prediction. There is still no
+//!   attention and no state carried between windows, so structure longer
+//!   than the window cannot be represented by either kind.
 //!
 //! Training windows are sliding `(past window -> next horizon)` pairs. The
 //! last 20% of windows (in time order, never shuffled) form the validation
@@ -23,8 +39,9 @@ use crate::data::{DataLoader, Dataset};
 use crate::error::{shape_err, Result};
 use crate::formats::{csv_columns, csv_feature_rows};
 use crate::nn::{Activation, Linear, Mlp, Param};
-use crate::optim::AdamW;
+use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
+use crate::tape::{Tape, TensorId};
 use crate::train::train_epoch_regression;
 
 /// Longest series accepted by [`ForecastModel::train`] / [`parse_series_csv`].
@@ -48,8 +65,56 @@ pub const MAX_WINDOW_ELEMENTS: usize = 16 * 1024 * 1024;
 pub const STD_FLOOR: f32 = 1e-6;
 /// Minimum windows needed to train: at least 4 train + 1 validation.
 pub const MIN_WINDOWS: usize = 5;
+/// Largest GRU hidden-state width ([`ForecastKind::Gru`] is single-layer).
+pub const MAX_GRU_HIDDEN: usize = 256;
+/// Cap on `window * gru_hidden^2`. GRU training/prediction unrolls the
+/// window on the tape, copying the three `[hidden, hidden]` recurrent
+/// matrices into the tape at every step, so tape memory grows with this
+/// product; the cap keeps one unrolled batch's weight copies in the
+/// tens-of-MiB range instead of letting a long window with a wide hidden
+/// state demand unbounded memory. E.g. window 24 allows hidden up to 256,
+/// window 512 allows hidden up to 64.
+pub const MAX_GRU_UNROLL: usize = 2_097_152;
 
 const BATCH_SIZE: usize = 32;
+/// Cap on `batch * window * gru_hidden` for one unrolled GRU batch, so
+/// activation memory on the tape stays bounded at long windows / wide
+/// hidden states (the batch shrinks below [`BATCH_SIZE`] instead of the
+/// tape growing). Ordinary sizes (window 24, hidden 32) keep batch 32.
+const GRU_BATCH_ELEMENTS: usize = 262_144;
+
+/// Which architecture a [`ForecastModel`] is. Stored in GGUF as
+/// `mmte.forecast_kind` (`"mlp"` / `"gru"`); files written before the GRU
+/// existed have no such key and load as [`ForecastKind::Mlp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForecastKind {
+    /// Window MLP: whole window in at once, tanh hidden layers.
+    #[default]
+    Mlp,
+    /// Single-layer GRU over the window sequence + linear horizon head.
+    Gru,
+}
+
+impl ForecastKind {
+    /// Stable lowercase name (`"mlp"` / `"gru"`), as stored in GGUF
+    /// `mmte.forecast_kind` metadata and accepted by [`Self::from_name`]
+    /// (and intended for a CLI `--model mlp|gru` flag).
+    pub fn name(self) -> &'static str {
+        match self {
+            ForecastKind::Mlp => "mlp",
+            ForecastKind::Gru => "gru",
+        }
+    }
+
+    /// Parse a kind name (`"mlp"` / `"gru"`, case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "mlp" => Some(ForecastKind::Mlp),
+            "gru" => Some(ForecastKind::Gru),
+            _ => None,
+        }
+    }
+}
 
 /// What [`ForecastModel::train`] measured. MAE/RMSE are in original units;
 /// `final_loss` is normalized-space training MSE of the last epoch.
@@ -69,11 +134,265 @@ pub struct ForecastReport {
     pub final_loss: f32,
 }
 
-/// A trained window-MLP forecaster. See the module docs for what this is
-/// (and is not).
+/// Parameter specs of a GRU forecaster, in stored order: gate input
+/// weights `[1, hidden]`, recurrent weights `[hidden, hidden]`, gate
+/// biases `[hidden]` (z = update, r = reset, n = candidate), then the
+/// linear head `[hidden, horizon]` + `[horizon]`.
+fn gru_param_specs(hidden: usize, horizon: usize) -> Vec<(&'static str, Vec<usize>)> {
+    vec![
+        ("gru.w_z", vec![1, hidden]),
+        ("gru.u_z", vec![hidden, hidden]),
+        ("gru.b_z", vec![hidden]),
+        ("gru.w_r", vec![1, hidden]),
+        ("gru.u_r", vec![hidden, hidden]),
+        ("gru.b_r", vec![hidden]),
+        ("gru.w_n", vec![1, hidden]),
+        ("gru.u_n", vec![hidden, hidden]),
+        ("gru.b_n", vec![hidden]),
+        ("head.weight", vec![hidden, horizon]),
+        ("head.bias", vec![horizon]),
+    ]
+}
+
+// Indices into the GRU parameter list (see `gru_param_specs`).
+const P_W_Z: usize = 0;
+const P_U_Z: usize = 1;
+const P_B_Z: usize = 2;
+const P_W_R: usize = 3;
+const P_U_R: usize = 4;
+const P_B_R: usize = 5;
+const P_W_N: usize = 6;
+const P_U_N: usize = 7;
+const P_B_N: usize = 8;
+const P_HEAD_W: usize = 9;
+const P_HEAD_B: usize = 10;
+
+/// Single-layer GRU + linear horizon head. Parameters are plain
+/// [`Param`]s so the optimizer and GGUF export treat them exactly like
+/// MLP parameters.
+#[derive(Debug, Clone)]
+struct GruForecaster {
+    hidden: usize,
+    params: Vec<Param>,
+}
+
+impl GruForecaster {
+    /// Seeded init: Xavier/Glorot std for the weight matrices, zero
+    /// biases. Deterministic for a given `rng` state.
+    fn new(hidden: usize, horizon: usize, rng: &mut Rng) -> Self {
+        let mut params = Vec::with_capacity(11);
+        for (name, shape) in gru_param_specs(hidden, horizon) {
+            let numel: usize = shape.iter().product();
+            let data = if shape.len() == 2 {
+                let std = (2.0 / (shape[0] + shape[1]) as f32).sqrt();
+                (0..numel).map(|_| rng.normal_with(0.0, std)).collect()
+            } else {
+                vec![0.0; numel]
+            };
+            params.push(
+                Param::new(name, shape, data)
+                    .expect("gru param shape matches data by construction"),
+            );
+        }
+        Self { hidden, params }
+    }
+
+    /// Rebuild from stored parameters (e.g. GGUF import). Parameters may
+    /// arrive in any order but the set must match [`gru_param_specs`]
+    /// exactly — no missing, extra, duplicated, mis-shaped, or non-finite
+    /// tensors. They are reordered into spec order.
+    fn from_params(hidden: usize, horizon: usize, params: Vec<Param>) -> Result<Self> {
+        if hidden == 0 || hidden > MAX_GRU_HIDDEN {
+            return shape_err(format!(
+                "forecast gru: hidden width must be in 1..={MAX_GRU_HIDDEN}, got {hidden}"
+            ));
+        }
+        if horizon == 0 || horizon > MAX_HORIZON {
+            return shape_err(format!(
+                "forecast gru: horizon must be in 1..={MAX_HORIZON}, got {horizon}"
+            ));
+        }
+        let specs = gru_param_specs(hidden, horizon);
+        if params.len() != specs.len() {
+            return shape_err(format!(
+                "forecast gru: {} parameter tensors, expected {} for hidden {hidden} / horizon {horizon}",
+                params.len(),
+                specs.len()
+            ));
+        }
+        let mut ordered: Vec<Option<Param>> = (0..specs.len()).map(|_| None).collect();
+        for param in params {
+            let Some(idx) = specs.iter().position(|(name, _)| *name == param.name) else {
+                return shape_err(format!(
+                    "forecast gru: unexpected parameter tensor {:?}",
+                    param.name
+                ));
+            };
+            if ordered[idx].is_some() {
+                return shape_err(format!(
+                    "forecast gru: duplicate parameter tensor {:?}",
+                    param.name
+                ));
+            }
+            let expected_shape = &specs[idx].1;
+            if &param.shape != expected_shape
+                || param.data.len() != expected_shape.iter().product::<usize>()
+            {
+                return shape_err(format!(
+                    "forecast gru: tensor {:?} has shape {:?} ({} values), expected {expected_shape:?}",
+                    param.name,
+                    param.shape,
+                    param.data.len()
+                ));
+            }
+            if param.data.iter().any(|v| !v.is_finite()) {
+                return shape_err(format!(
+                    "forecast gru: tensor {:?} contains non-finite values",
+                    param.name
+                ));
+            }
+            ordered[idx] = Some(param);
+        }
+        let params = ordered
+            .into_iter()
+            .map(|p| p.expect("every spec slot filled: count and names checked"))
+            .collect();
+        Ok(Self { hidden, params })
+    }
+
+    /// Copy parameter `idx` into the tape as a leaf and record the leaf id
+    /// under that parameter (a recurrent parameter gets one leaf per step;
+    /// gradients are summed over all of them after backward).
+    fn leaf(
+        &self,
+        tape: &mut Tape,
+        leaf_ids: &mut [Vec<TensorId>],
+        idx: usize,
+    ) -> Result<TensorId> {
+        let param = &self.params[idx];
+        let id = tape.leaf(param.data.clone(), param.shape.clone())?;
+        leaf_ids[idx].push(id);
+        Ok(id)
+    }
+
+    /// Unrolled forward over normalized input rows (`rows[i]` is one
+    /// window, oldest first). Returns `(output_id, leaf_ids_by_param)`
+    /// with output `[batch, horizon]` in normalized units.
+    fn forward(
+        &self,
+        tape: &mut Tape,
+        rows: &[Vec<f32>],
+    ) -> Result<(TensorId, Vec<Vec<TensorId>>)> {
+        if rows.is_empty() {
+            return shape_err("forecast gru: no input rows");
+        }
+        let window = rows[0].len();
+        if window == 0 || rows.iter().any(|row| row.len() != window) {
+            return shape_err("forecast gru: input rows must share a non-zero window length");
+        }
+        let batch = rows.len();
+        let hidden = self.hidden;
+        let mut leaf_ids: Vec<Vec<TensorId>> = vec![Vec::new(); self.params.len()];
+        let ones = tape.leaf(vec![1.0; batch * hidden], vec![batch, hidden])?;
+        let mut h = tape.zeros(vec![batch, hidden])?;
+        for t in 0..window {
+            let x_data: Vec<f32> = rows.iter().map(|row| row[t]).collect();
+            let x = tape.leaf(x_data, vec![batch, 1])?;
+            // z = sigmoid(x*Wz + h*Uz + bz)
+            let z = {
+                let w = self.leaf(tape, &mut leaf_ids, P_W_Z)?;
+                let xw = tape.matmul(x, w)?;
+                let u = self.leaf(tape, &mut leaf_ids, P_U_Z)?;
+                let hu = tape.matmul(h, u)?;
+                let b = self.leaf(tape, &mut leaf_ids, P_B_Z)?;
+                let pre = tape.add(xw, hu)?;
+                let pre = tape.add(pre, b)?;
+                tape.sigmoid(pre)?
+            };
+            // r = sigmoid(x*Wr + h*Ur + br)
+            let r = {
+                let w = self.leaf(tape, &mut leaf_ids, P_W_R)?;
+                let xw = tape.matmul(x, w)?;
+                let u = self.leaf(tape, &mut leaf_ids, P_U_R)?;
+                let hu = tape.matmul(h, u)?;
+                let b = self.leaf(tape, &mut leaf_ids, P_B_R)?;
+                let pre = tape.add(xw, hu)?;
+                let pre = tape.add(pre, b)?;
+                tape.sigmoid(pre)?
+            };
+            // n = tanh(x*Wn + (r*h)*Un + bn)
+            let n = {
+                let w = self.leaf(tape, &mut leaf_ids, P_W_N)?;
+                let xw = tape.matmul(x, w)?;
+                let rh = tape.mul(r, h)?;
+                let u = self.leaf(tape, &mut leaf_ids, P_U_N)?;
+                let hu = tape.matmul(rh, u)?;
+                let b = self.leaf(tape, &mut leaf_ids, P_B_N)?;
+                let pre = tape.add(xw, hu)?;
+                let pre = tape.add(pre, b)?;
+                tape.tanh(pre)?
+            };
+            // h' = z*h + (1-z)*n
+            let keep = tape.mul(z, h)?;
+            let one_minus_z = tape.sub(ones, z)?;
+            let take = tape.mul(one_minus_z, n)?;
+            h = tape.add(keep, take)?;
+        }
+        let head_w = self.leaf(tape, &mut leaf_ids, P_HEAD_W)?;
+        let head_b = self.leaf(tape, &mut leaf_ids, P_HEAD_B)?;
+        let head = tape.matmul(h, head_w)?;
+        let out = tape.add(head, head_b)?;
+        Ok((out, leaf_ids))
+    }
+
+    /// Sum tape gradients over every leaf copy of each parameter into
+    /// `param.grad` (zeroed first).
+    fn collect_grads(&mut self, tape: &Tape, leaf_ids: &[Vec<TensorId>]) -> Result<()> {
+        if leaf_ids.len() != self.params.len() {
+            return shape_err(format!(
+                "forecast gru: {} leaf groups for {} params",
+                leaf_ids.len(),
+                self.params.len()
+            ));
+        }
+        for (param, ids) in self.params.iter_mut().zip(leaf_ids) {
+            param.zero_grad();
+            for &id in ids {
+                let grad = tape.grad(id)?;
+                if grad.len() != param.grad.len() {
+                    return shape_err(format!(
+                        "forecast gru: grad length {} != param {} length {}",
+                        grad.len(),
+                        param.name,
+                        param.grad.len()
+                    ));
+                }
+                for (dst, &src) in param.grad.iter_mut().zip(grad) {
+                    *dst += src;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Batch size for one unrolled tape at this window/hidden size.
+    fn batch_size(&self, window: usize) -> usize {
+        let per_row = window.saturating_mul(self.hidden).max(1);
+        (GRU_BATCH_ELEMENTS / per_row).clamp(1, BATCH_SIZE)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ForecastInner {
+    Mlp(Mlp),
+    Gru(GruForecaster),
+}
+
+/// A trained forecaster (window MLP or GRU; see [`ForecastKind`] and the
+/// module docs for what each is and is not).
 #[derive(Debug, Clone)]
 pub struct ForecastModel {
-    mlp: Mlp,
+    inner: ForecastInner,
     window: usize,
     horizon: usize,
     mean: f32,
@@ -285,6 +604,126 @@ pub fn parse_series_csv(text: &str, column: Option<&str>) -> Result<Vec<f32>> {
     Ok(series)
 }
 
+/// Shared training data preparation for both kinds: validation, sliding
+/// windows, last-20% validation split, and normalization stats computed
+/// only from series values before the first validation target (no
+/// validation target leaks into mean/std). Identical for MLP and GRU, so
+/// their reports are directly comparable.
+struct Prepared {
+    train_x: Vec<Vec<f32>>,
+    train_y: Vec<Vec<f32>>,
+    val_x: Vec<Vec<f32>>,
+    val_y: Vec<Vec<f32>>,
+    mean: f32,
+    std: f32,
+}
+
+fn prepare(
+    series: &[f32],
+    window: usize,
+    horizon: usize,
+    epochs: usize,
+    lr: f32,
+) -> Result<Prepared> {
+    validate_window_horizon(window, horizon)?;
+    validate_series(series)?;
+    if epochs == 0 || epochs > MAX_EPOCHS {
+        return shape_err(format!(
+            "forecast: epochs must be in 1..={MAX_EPOCHS}, got {epochs}"
+        ));
+    }
+    if !lr.is_finite() || lr <= 0.0 || lr > 1.0 {
+        return shape_err(format!(
+            "forecast: lr must be finite and in (0, 1], got {lr}"
+        ));
+    }
+    let need = window + horizon + MIN_WINDOWS - 1;
+    if series.len() < need {
+        return shape_err(format!(
+            "forecast: series of {} values is too short for window {window} + \
+             horizon {horizon} (need at least {need} values for {MIN_WINDOWS} windows)",
+            series.len()
+        ));
+    }
+    let n_windows = series.len() - window - horizon + 1;
+    if n_windows * (window + horizon) > MAX_WINDOW_ELEMENTS {
+        return shape_err(format!(
+            "forecast: {n_windows} windows x {} values exceeds the \
+             {MAX_WINDOW_ELEMENTS}-element cap; shorten the series or window",
+            window + horizon
+        ));
+    }
+
+    let (inputs, targets) = make_windows(series, window, horizon);
+    let (train_x, train_y, val_x, val_y) = split_train_val(inputs, targets);
+
+    // Mean/std from series values before the first validation target
+    // (train inputs end at train_x.len() + window), in f64.
+    let stats_end = train_x.len() + window;
+    let stats = &series[..stats_end];
+    let mean = stats.iter().map(|&v| v as f64).sum::<f64>() / stats.len() as f64;
+    let var = stats
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / stats.len() as f64;
+    let mean = mean as f32;
+    let std = (var.sqrt() as f32).max(STD_FLOOR);
+    if !mean.is_finite() || !std.is_finite() {
+        return shape_err("forecast: series magnitude too large to normalize");
+    }
+    Ok(Prepared {
+        train_x,
+        train_y,
+        val_x,
+        val_y,
+        mean,
+        std,
+    })
+}
+
+fn normalize_rows(rows: &[Vec<f32>], mean: f32, std: f32) -> Vec<Vec<f32>> {
+    rows.iter()
+        .map(|row| row.iter().map(|&v| (v - mean) / std).collect())
+        .collect()
+}
+
+fn validate_mean_std(mean: f32, std: f32) -> Result<()> {
+    if !mean.is_finite() {
+        return shape_err(format!("forecast: mean must be finite, got {mean}"));
+    }
+    if !std.is_finite() || std < STD_FLOOR {
+        return shape_err(format!(
+            "forecast: std must be finite and >= {STD_FLOOR}, got {std}"
+        ));
+    }
+    Ok(())
+}
+
+/// GRU shape caps: hidden width range plus the unroll-memory cap
+/// ([`MAX_GRU_UNROLL`]). Checked arithmetic throughout — a hostile
+/// window/hidden pair is an error, never an overflow or huge allocation.
+fn validate_gru_shape(window: usize, hidden: usize) -> Result<()> {
+    if hidden == 0 || hidden > MAX_GRU_HIDDEN {
+        return shape_err(format!(
+            "forecast gru: hidden width must be in 1..={MAX_GRU_HIDDEN}, got {hidden}"
+        ));
+    }
+    let unroll = hidden
+        .checked_mul(hidden)
+        .and_then(|sq| sq.checked_mul(window));
+    match unroll {
+        Some(n) if n <= MAX_GRU_UNROLL => Ok(()),
+        _ => shape_err(format!(
+            "forecast gru: window {window} x hidden {hidden}^2 exceeds the \
+             {MAX_GRU_UNROLL} unroll cap; shorten the window or narrow the hidden state"
+        )),
+    }
+}
+
 impl ForecastModel {
     /// Train a window MLP on `series`.
     ///
@@ -319,66 +758,17 @@ impl ForecastModel {
                 "forecast: hidden width must be in 1..={MAX_HIDDEN}, got {h}"
             ));
         }
-        if epochs == 0 || epochs > MAX_EPOCHS {
-            return shape_err(format!(
-                "forecast: epochs must be in 1..={MAX_EPOCHS}, got {epochs}"
-            ));
-        }
-        if !lr.is_finite() || lr <= 0.0 || lr > 1.0 {
-            return shape_err(format!(
-                "forecast: lr must be finite and in (0, 1], got {lr}"
-            ));
-        }
-        let need = window + horizon + MIN_WINDOWS - 1;
-        if series.len() < need {
-            return shape_err(format!(
-                "forecast: series of {} values is too short for window {window} + \
-                 horizon {horizon} (need at least {need} values for {MIN_WINDOWS} windows)",
-                series.len()
-            ));
-        }
-        let n_windows = series.len() - window - horizon + 1;
-        if n_windows * (window + horizon) > MAX_WINDOW_ELEMENTS {
-            return shape_err(format!(
-                "forecast: {n_windows} windows x {} values exceeds the \
-                 {MAX_WINDOW_ELEMENTS}-element cap; shorten the series or window",
-                window + horizon
-            ));
-        }
-
-        let (inputs, targets) = make_windows(series, window, horizon);
-        let (train_x, train_y, val_x, val_y) = split_train_val(inputs, targets);
-
-        // Mean/std from series values before the first validation target
-        // (train inputs end at train_x.len() + window), in f64.
-        let stats_end = train_x.len() + window;
-        let stats = &series[..stats_end];
-        let mean = stats.iter().map(|&v| v as f64).sum::<f64>() / stats.len() as f64;
-        let var = stats
-            .iter()
-            .map(|&v| {
-                let d = v as f64 - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / stats.len() as f64;
-        let mean = mean as f32;
-        let std = (var.sqrt() as f32).max(STD_FLOOR);
-        if !mean.is_finite() || !std.is_finite() {
-            return shape_err("forecast: series magnitude too large to normalize");
-        }
-        let normalize = |rows: &[Vec<f32>]| -> Vec<Vec<f32>> {
-            rows.iter()
-                .map(|row| row.iter().map(|&v| (v - mean) / std).collect())
-                .collect()
-        };
+        let prepared = prepare(series, window, horizon, epochs, lr)?;
 
         let mut sizes = vec![window];
         sizes.extend_from_slice(hidden);
         sizes.push(horizon);
         let mut mlp = Mlp::new(&sizes, Activation::Tanh, &mut Rng::new(seed))?;
 
-        let dataset = Dataset::regression(normalize(&train_x), normalize(&train_y))?;
+        let dataset = Dataset::regression(
+            normalize_rows(&prepared.train_x, prepared.mean, prepared.std),
+            normalize_rows(&prepared.train_y, prepared.mean, prepared.std),
+        )?;
         let batch = BATCH_SIZE.min(dataset.len());
         let mut loader = DataLoader::new(dataset, batch, true, seed ^ 0x9e37_79b9_7f4a_7c15)?;
         let mut optimizer = AdamW::new(lr);
@@ -393,28 +783,155 @@ impl ForecastModel {
         }
 
         let model = Self {
-            mlp,
+            inner: ForecastInner::Mlp(mlp),
             window,
             horizon,
-            mean,
-            std,
+            mean: prepared.mean,
+            std: prepared.std,
         };
-        let train_pred = model.predict_rows(&train_x)?;
-        let val_pred = model.predict_rows(&val_x)?;
-        let naive = naive_last_value(&val_x, horizon);
-        let report = ForecastReport {
-            train_mae: mae(&train_pred, &train_y)?,
-            val_mae: mae(&val_pred, &val_y)?,
-            val_rmse: rmse(&val_pred, &val_y)?,
-            naive_val_mae: mae(&naive, &val_y)?,
-            naive_val_rmse: rmse(&naive, &val_y)?,
-            final_loss: final_loss as f32,
-        };
-        Ok((model, report))
+        model.finish(&prepared, final_loss)
     }
 
-    /// Rebuild a model from stored parts (e.g. GGUF import). Validates that
-    /// `mlp` maps `window -> horizon` and the normalization stats are sane.
+    /// Train either kind; the dispatch a CLI `--model mlp|gru` flag wants.
+    ///
+    /// `hidden` means the same as in [`ForecastModel::train`] for
+    /// [`ForecastKind::Mlp`] (hidden-layer widths, empty = linear). For
+    /// [`ForecastKind::Gru`] the model is single-layer, so `hidden` must
+    /// hold exactly one width (the GRU hidden-state size); anything else
+    /// is an error rather than silently dropping widths. All other
+    /// arguments, validation, normalization, splitting, and the report
+    /// are identical between kinds.
+    #[allow(clippy::too_many_arguments)] // mirrors `train`'s signature plus `kind`
+    pub fn train_with_kind(
+        kind: ForecastKind,
+        series: &[f32],
+        window: usize,
+        horizon: usize,
+        hidden: &[usize],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        match kind {
+            ForecastKind::Mlp => Self::train(series, window, horizon, hidden, epochs, lr, seed),
+            ForecastKind::Gru => {
+                let [width] = hidden else {
+                    return shape_err(format!(
+                        "forecast gru: hidden must hold exactly one width \
+                         (single-layer GRU), got {hidden:?}"
+                    ));
+                };
+                Self::train_gru(series, window, horizon, *width, epochs, lr, seed)
+            }
+        }
+    }
+
+    /// Train a single-layer GRU forecaster on `series`.
+    ///
+    /// Each training window is consumed one normalized scalar at a time
+    /// (hidden state starts at zero per window); a linear head maps the
+    /// final hidden state to the `horizon` outputs. Training is AdamW on
+    /// normalized MSE, unrolling the window on the tape autodiff so
+    /// gradients flow through every step (BPTT), with seeded init +
+    /// seeded batch shuffling — same arguments and `seed` reproduce the
+    /// same model and report exactly. Batch size is 32, shrinking at
+    /// long windows / wide hidden states to bound tape memory.
+    ///
+    /// Errors: as [`ForecastModel::train`], plus `hidden` outside
+    /// `1..=`[`MAX_GRU_HIDDEN`] or `window * hidden^2` over
+    /// [`MAX_GRU_UNROLL`].
+    pub fn train_gru(
+        series: &[f32],
+        window: usize,
+        horizon: usize,
+        hidden: usize,
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        validate_window_horizon(window, horizon)?;
+        validate_series(series)?;
+        validate_gru_shape(window, hidden)?;
+        let prepared = prepare(series, window, horizon, epochs, lr)?;
+        let train_x = normalize_rows(&prepared.train_x, prepared.mean, prepared.std);
+        let train_y = normalize_rows(&prepared.train_y, prepared.mean, prepared.std);
+
+        let mut gru = GruForecaster::new(hidden, horizon, &mut Rng::new(seed));
+        let mut optimizer = AdamW::new(lr);
+        let mut shuffle_rng = Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+        let mut order: Vec<usize> = (0..train_x.len()).collect();
+        let batch_size = gru.batch_size(window).min(train_x.len()).max(1);
+        let mut final_loss = f64::NAN;
+        for _ in 0..epochs {
+            shuffle_rng.shuffle(&mut order);
+            let mut weighted_loss = 0.0f64;
+            for chunk in order.chunks(batch_size) {
+                let rows: Vec<Vec<f32>> = chunk.iter().map(|&i| train_x[i].clone()).collect();
+                let targets: Vec<f32> = chunk
+                    .iter()
+                    .flat_map(|&i| train_y[i].iter().copied())
+                    .collect();
+                let mut tape = Tape::new();
+                let (out, leaf_ids) = gru.forward(&mut tape, &rows)?;
+                let loss = tape.mse(out, &targets)?;
+                let loss_value = tape.scalar(loss)?;
+                if !loss_value.is_finite() {
+                    return shape_err(
+                        "forecast gru: training loss became non-finite; lower the learning rate",
+                    );
+                }
+                tape.backward(loss)?;
+                gru.collect_grads(&tape, &leaf_ids)?;
+                if gru
+                    .params
+                    .iter()
+                    .any(|p| p.grad.iter().any(|g| !g.is_finite()))
+                {
+                    return shape_err(
+                        "forecast gru: training gradient became non-finite; lower the learning rate",
+                    );
+                }
+                optimizer.step(&mut gru.params);
+                weighted_loss += loss_value as f64 * chunk.len() as f64;
+            }
+            final_loss = weighted_loss / train_x.len() as f64;
+            if !final_loss.is_finite() {
+                return shape_err(
+                    "forecast gru: training loss became non-finite; lower the learning rate",
+                );
+            }
+        }
+
+        let model = Self {
+            inner: ForecastInner::Gru(gru),
+            window,
+            horizon,
+            mean: prepared.mean,
+            std: prepared.std,
+        };
+        model.finish(&prepared, final_loss)
+    }
+
+    /// Shared report: train/val metrics plus the naive last-value
+    /// baseline on the same validation windows, original units.
+    fn finish(self, prepared: &Prepared, final_loss: f64) -> Result<(Self, ForecastReport)> {
+        let train_pred = self.predict_rows(&prepared.train_x)?;
+        let val_pred = self.predict_rows(&prepared.val_x)?;
+        let naive = naive_last_value(&prepared.val_x, self.horizon);
+        let report = ForecastReport {
+            train_mae: mae(&train_pred, &prepared.train_y)?,
+            val_mae: mae(&val_pred, &prepared.val_y)?,
+            val_rmse: rmse(&val_pred, &prepared.val_y)?,
+            naive_val_mae: mae(&naive, &prepared.val_y)?,
+            naive_val_rmse: rmse(&naive, &prepared.val_y)?,
+            final_loss: final_loss as f32,
+        };
+        Ok((self, report))
+    }
+
+    /// Rebuild an MLP model from stored parts (e.g. GGUF import).
+    /// Validates that `mlp` maps `window -> horizon` and the
+    /// normalization stats are sane.
     pub fn from_parts(
         window: usize,
         horizon: usize,
@@ -430,16 +947,42 @@ impl ForecastModel {
                 mlp.output_dim()
             ));
         }
-        if !mean.is_finite() {
-            return shape_err(format!("forecast: mean must be finite, got {mean}"));
-        }
-        if !std.is_finite() || std < STD_FLOOR {
-            return shape_err(format!(
-                "forecast: std must be finite and >= {STD_FLOOR}, got {std}"
-            ));
-        }
+        validate_mean_std(mean, std)?;
         Ok(Self {
-            mlp,
+            inner: ForecastInner::Mlp(mlp),
+            window,
+            horizon,
+            mean,
+            std,
+        })
+    }
+
+    /// Rebuild a GRU model from stored parts (e.g. GGUF import).
+    ///
+    /// `params` is the GRU parameter set for hidden width `hidden`:
+    /// `gru.w_z`/`gru.u_z`/`gru.b_z`, `gru.w_r`/`gru.u_r`/`gru.b_r`,
+    /// `gru.w_n`/`gru.u_n`/`gru.b_n`, `head.weight`, `head.bias` with
+    /// shapes `[1, hidden]`, `[hidden, hidden]`, `[hidden]` per gate and
+    /// `[hidden, horizon]`, `[horizon]` for the head (see
+    /// [`ForecastModel::params`]). Parameters may be in any order; the
+    /// set must match exactly — missing, extra, duplicated, mis-shaped,
+    /// or non-finite tensors are errors, as are out-of-range
+    /// `window`/`horizon`/`hidden`, a `window * hidden^2` over
+    /// [`MAX_GRU_UNROLL`], and insane normalization stats.
+    pub fn from_parts_gru(
+        window: usize,
+        horizon: usize,
+        mean: f32,
+        std: f32,
+        hidden: usize,
+        params: Vec<Param>,
+    ) -> Result<Self> {
+        validate_window_horizon(window, horizon)?;
+        validate_gru_shape(window, hidden)?;
+        validate_mean_std(mean, std)?;
+        let gru = GruForecaster::from_params(hidden, horizon, params)?;
+        Ok(Self {
+            inner: ForecastInner::Gru(gru),
             window,
             horizon,
             mean,
@@ -468,11 +1011,39 @@ impl ForecastModel {
     }
 
     fn predict_rows(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
-        let flat: Vec<f32> = rows
-            .iter()
-            .flat_map(|row| row.iter().map(|&v| (v - self.mean) / self.std))
-            .collect();
-        let out = self.mlp.predict(&flat, rows.len())?;
+        if rows.iter().any(|row| row.len() != self.window) {
+            return shape_err(format!(
+                "forecast predict: rows must hold exactly {} values (the window)",
+                self.window
+            ));
+        }
+        let normalized = normalize_rows(rows, self.mean, self.std);
+        // Flat normalized outputs, `rows.len() * horizon` values.
+        let out: Vec<f32> = match &self.inner {
+            ForecastInner::Mlp(mlp) => {
+                let flat: Vec<f32> = normalized.into_iter().flatten().collect();
+                mlp.predict(&flat, rows.len())?
+            }
+            ForecastInner::Gru(gru) => {
+                // Chunked so one unrolled tape stays memory-bounded
+                // however many rows are predicted at once.
+                let mut out = Vec::with_capacity(rows.len() * self.horizon);
+                for chunk in normalized.chunks(gru.batch_size(self.window).max(1)) {
+                    let mut tape = Tape::new();
+                    let (out_id, _) = gru.forward(&mut tape, chunk)?;
+                    out.extend_from_slice(tape.data(out_id)?);
+                }
+                out
+            }
+        };
+        if out.len() != rows.len() * self.horizon {
+            return shape_err(format!(
+                "forecast predict: model produced {} values for {} rows x horizon {}",
+                out.len(),
+                rows.len(),
+                self.horizon
+            ));
+        }
         let mut result = Vec::with_capacity(rows.len());
         for chunk in out.chunks(self.horizon) {
             let row: Vec<f32> = chunk.iter().map(|&v| v * self.std + self.mean).collect();
@@ -502,28 +1073,70 @@ impl ForecastModel {
         self.std
     }
 
-    /// The underlying MLP (tanh hidden layers, linear output).
-    pub fn mlp(&self) -> &Mlp {
-        &self.mlp
+    /// Which architecture this model is.
+    pub fn kind(&self) -> ForecastKind {
+        match self.inner {
+            ForecastInner::Mlp(_) => ForecastKind::Mlp,
+            ForecastInner::Gru(_) => ForecastKind::Gru,
+        }
     }
 
-    /// Layer sizes, e.g. `[24, 64, 32, 6]` (window, hidden..., horizon).
+    /// GRU hidden-state width; `None` for an MLP model.
+    pub fn gru_hidden(&self) -> Option<usize> {
+        match &self.inner {
+            ForecastInner::Mlp(_) => None,
+            ForecastInner::Gru(gru) => Some(gru.hidden),
+        }
+    }
+
+    /// The underlying MLP (tanh hidden layers, linear output);
+    /// `None` for a GRU model.
+    pub fn mlp(&self) -> Option<&Mlp> {
+        match &self.inner {
+            ForecastInner::Mlp(mlp) => Some(mlp),
+            ForecastInner::Gru(_) => None,
+        }
+    }
+
+    /// Architecture sizes. MLP: layer sizes, e.g. `[24, 64, 32, 6]`
+    /// (window, hidden..., horizon). GRU: `[window, hidden, horizon]`
+    /// (sequence length, hidden-state width, horizon) — not layer sizes,
+    /// since the GRU consumes the window one step at a time.
     pub fn sizes(&self) -> Vec<usize> {
-        self.mlp.sizes()
+        match &self.inner {
+            ForecastInner::Mlp(mlp) => mlp.sizes(),
+            ForecastInner::Gru(gru) => vec![self.window, gru.hidden, self.horizon],
+        }
     }
 
+    /// Hidden activation: tanh for both kinds (MLP hidden layers; the
+    /// GRU candidate `n` — its gates are sigmoid).
     pub fn activation(&self) -> Activation {
-        self.mlp.activation()
+        match &self.inner {
+            ForecastInner::Mlp(mlp) => mlp.activation(),
+            ForecastInner::Gru(_) => Activation::Tanh,
+        }
     }
 
-    /// Layer specs (in/out features + param indices), for GGUF export.
-    pub fn layers(&self) -> &[Linear] {
-        self.mlp.layers()
+    /// MLP layer specs (in/out features + param indices), for GGUF
+    /// export; `None` for a GRU model (its tensors are the named
+    /// parameters from [`ForecastModel::params`]).
+    pub fn layers(&self) -> Option<&[Linear]> {
+        match &self.inner {
+            ForecastInner::Mlp(mlp) => Some(mlp.layers()),
+            ForecastInner::Gru(_) => None,
+        }
     }
 
-    /// All parameters in layer order (weight, bias, weight, bias, ...),
-    /// named `layer{i}.weight` / `layer{i}.bias`, for GGUF export.
+    /// All parameters, for GGUF export. MLP: layer order (weight, bias,
+    /// weight, bias, ...), named `layer{i}.weight` / `layer{i}.bias`.
+    /// GRU: `gru.w_z`, `gru.u_z`, `gru.b_z`, `gru.w_r`, `gru.u_r`,
+    /// `gru.b_r`, `gru.w_n`, `gru.u_n`, `gru.b_n`, `head.weight`,
+    /// `head.bias` (shapes in [`ForecastModel::from_parts_gru`]).
     pub fn params(&self) -> &[Param] {
-        self.mlp.params()
+        match &self.inner {
+            ForecastInner::Mlp(mlp) => mlp.params(),
+            ForecastInner::Gru(gru) => &gru.params,
+        }
     }
 }

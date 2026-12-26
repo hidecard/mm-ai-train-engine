@@ -91,6 +91,7 @@ pub mod data;
 pub mod diag;
 pub mod error;
 pub mod ffi;
+pub mod flac;
 pub mod forecast;
 pub mod formats;
 pub mod gguf;

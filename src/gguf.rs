@@ -1321,14 +1321,26 @@ pub fn save_forecast_gguf_quantized(
 }
 
 /// Serialize a forecast model as GGUF bytes (FFI/app use).
+///
+/// Both kinds are written: `mmte.forecast_kind` is `"mlp"` or `"gru"`
+/// (GRU files also carry `mmte.gru_hidden`, and `mmte.sizes` is
+/// `[window, hidden, horizon]`; MLP `mmte.sizes` is the layer sizes).
+/// Tensors are the model's parameters under their own names
+/// (`layer{i}.*` for MLP, `gru.*` + `head.*` for GRU). Q8_0/Q4_0
+/// quantization applies to eligible tensors of either kind exactly as
+/// for the other architectures (element count a multiple of 32; the
+/// rest stay F32) and dequantizes transparently on load — lossy, so a
+/// quantized GRU's predictions drift slightly from the F32 original,
+/// recurrently compounded over the window.
 pub fn forecast_gguf_bytes_quantized(
     model: &ForecastModelFile,
     quant: Quantization,
 ) -> Result<Vec<u8>> {
     let m = &model.model;
-    let metadata = vec![
+    let mut metadata = vec![
         meta_str("general.architecture", "mmte-forecast"),
         meta_str("general.name", "mm-ai-train-engine forecast model"),
+        meta_str("mmte.forecast_kind", m.kind().name()),
         meta_str("mmte.activation", m.activation().name()),
         (
             "mmte.sizes".into(),
@@ -1350,38 +1362,84 @@ pub fn forecast_gguf_bytes_quantized(
         ),
         meta_u32("mmte.train_points", model.train_points),
     ];
+    if let Some(hidden) = m.gru_hidden() {
+        metadata.push(meta_u32("mmte.gru_hidden", hidden));
+    }
     write_gguf_bytes_quantized(&metadata, m.params(), quant)
 }
 
+/// Rebuild a forecast model from a parsed GGUF file.
+///
+/// `mmte.forecast_kind` selects the architecture; a file without it
+/// (written before the GRU existed) loads as MLP, exactly as before.
+/// An unknown or non-string kind, a GRU file whose `mmte.sizes` /
+/// `mmte.gru_hidden` disagree, or tensors that do not match the
+/// declared architecture (count, names, shapes, non-finite GRU
+/// weights, caps) are clear errors, never panics.
 pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
+    use crate::forecast::{ForecastKind, ForecastModel};
+
+    let kind = match file.metadata.get("mmte.forecast_kind") {
+        None => ForecastKind::Mlp,
+        Some(value) => {
+            let name = value.as_str().ok_or_else(|| {
+                Error::Checkpoint("gguf: metadata \"mmte.forecast_kind\" must be a string".into())
+            })?;
+            ForecastKind::from_name(name).ok_or_else(|| {
+                Error::Checkpoint(format!("gguf: unknown mmte.forecast_kind {name:?}"))
+            })?
+        }
+    };
     let sizes = require(file, "mmte.sizes")?
         .as_u32_array()
         .map(|v| v.iter().map(|s| *s as usize).collect::<Vec<_>>())
         .ok_or_else(|| Error::Checkpoint("gguf: mmte.sizes must be an integer array".into()))?;
-    let activation_name = require_str(file, "mmte.activation")?;
-    let activation = Activation::from_name(&activation_name).ok_or_else(|| {
-        Error::Checkpoint(format!("gguf: unknown activation {activation_name:?}"))
-    })?;
-    let mut mlp = crate::nn::Mlp::new(&sizes, activation, &mut crate::rng::Rng::new(0))?;
-    if mlp.params().len() != file.tensors.len() {
-        return err("gguf: forecast tensor count does not match mmte.sizes");
-    }
-    for (dst, src) in mlp.params_mut().iter_mut().zip(&file.tensors) {
-        if dst.name != src.name || dst.shape != src.shape || dst.data.len() != src.data.len() {
-            return err(format!(
-                "gguf: forecast tensor {:?} does not match architecture",
-                src.name
-            ));
+    let window = require_u32(file, "mmte.window")?;
+    let horizon = require_u32(file, "mmte.horizon")?;
+    let mean = require(file, "mmte.mean")?
+        .as_f64()
+        .ok_or_else(|| Error::Checkpoint("gguf: metadata \"mmte.mean\" must be a float".into()))?
+        as f32;
+    let std = require(file, "mmte.std")?
+        .as_f64()
+        .ok_or_else(|| Error::Checkpoint("gguf: metadata \"mmte.std\" must be a float".into()))?
+        as f32;
+
+    let model = match kind {
+        ForecastKind::Mlp => {
+            let activation_name = require_str(file, "mmte.activation")?;
+            let activation = Activation::from_name(&activation_name).ok_or_else(|| {
+                Error::Checkpoint(format!("gguf: unknown activation {activation_name:?}"))
+            })?;
+            let mut mlp = crate::nn::Mlp::new(&sizes, activation, &mut crate::rng::Rng::new(0))?;
+            if mlp.params().len() != file.tensors.len() {
+                return err("gguf: forecast tensor count does not match mmte.sizes");
+            }
+            for (dst, src) in mlp.params_mut().iter_mut().zip(&file.tensors) {
+                if dst.name != src.name
+                    || dst.shape != src.shape
+                    || dst.data.len() != src.data.len()
+                {
+                    return err(format!(
+                        "gguf: forecast tensor {:?} does not match architecture",
+                        src.name
+                    ));
+                }
+                dst.data.copy_from_slice(&src.data);
+            }
+            ForecastModel::from_parts(window, horizon, mean, std, mlp)?
         }
-        dst.data.copy_from_slice(&src.data);
-    }
-    let model = crate::forecast::ForecastModel::from_parts(
-        require_u32(file, "mmte.window")?,
-        require_u32(file, "mmte.horizon")?,
-        require(file, "mmte.mean")?.as_f64().unwrap_or(0.0) as f32,
-        require(file, "mmte.std")?.as_f64().unwrap_or(1.0) as f32,
-        mlp,
-    )?;
+        ForecastKind::Gru => {
+            let hidden = require_u32(file, "mmte.gru_hidden")?;
+            if sizes != [window, hidden, horizon] {
+                return err(format!(
+                    "gguf: forecast GRU mmte.sizes {sizes:?} does not match \
+                     [window {window}, gru_hidden {hidden}, horizon {horizon}]"
+                ));
+            }
+            ForecastModel::from_parts_gru(window, horizon, mean, std, hidden, file.tensors.clone())?
+        }
+    };
     Ok(ForecastModelFile {
         model,
         val_mae: require(file, "mmte.val_mae")?.as_f64().unwrap_or(0.0),

@@ -384,6 +384,44 @@ pub fn decode_wav_file(path: &std::path::Path) -> Result<WavAudio> {
     decode_wav(&bytes)
 }
 
+/// Decode WAV or FLAC audio from memory, dispatching on the magic
+/// bytes (`RIFF`/`RIFX`/`RF64` -> [`decode_wav`], `fLaC` ->
+/// [`crate::flac::decode_flac`]). Both return the same [`WavAudio`]
+/// mono struct, so callers need no format branch.
+pub fn decode_audio(bytes: &[u8]) -> Result<WavAudio> {
+    if bytes.len() < 4 {
+        return audio_err(format!(
+            "audio: file too short ({} bytes, need at least a 4-byte magic)",
+            bytes.len()
+        ));
+    }
+    match &bytes[0..4] {
+        b"fLaC" => crate::flac::decode_flac(bytes),
+        b"RIFF" | b"RIFX" | b"RF64" => decode_wav(bytes),
+        other => audio_err(format!(
+            "audio: unsupported format (magic {:?}); only WAV and FLAC are supported",
+            String::from_utf8_lossy(other)
+        )),
+    }
+}
+
+/// Read a WAV or FLAC file from disk and decode it, dispatching on
+/// the magic bytes rather than the extension (so `.flac` training
+/// files and prediction inputs work wherever `.wav` did). The size
+/// cap is checked from file metadata before reading.
+pub fn decode_audio_file(path: &std::path::Path) -> Result<WavAudio> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_WAV_BYTES as u64 {
+        return audio_err(format!(
+            "audio: {} too large ({} bytes, limit {MAX_WAV_BYTES})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path)?;
+    decode_audio(&bytes)
+}
+
 /// In-place iterative radix-2 FFT (decimation in time, bit-reversal
 /// permutation), implemented from scratch.
 ///

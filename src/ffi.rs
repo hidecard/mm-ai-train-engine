@@ -1814,8 +1814,8 @@ fn train_audio_inner(input_json: &str) -> Result<String, String> {
                      {MAX_AUDIO_TOTAL_BYTES} bytes; use fewer/smaller files or the CLI"
                 ));
             }
-            let wav = crate::audio::decode_wav(&bytes)
-                .map_err(|e| format!("{what}: cannot decode WAV ({e}); use uncompressed WAV"))?;
+            let wav = crate::audio::decode_audio(&bytes)
+                .map_err(|e| format!("{what}: cannot decode audio ({e}); use WAV or FLAC"))?;
             if sample_rate == 0 {
                 sample_rate = wav.sample_rate;
             }
@@ -1942,8 +1942,8 @@ fn predict_audio_inner(input_json: &str) -> Result<String, String> {
         }
     };
     let wav_bytes = base64_decode(wav_b64, "wav", MAX_AUDIO_FILE_BYTES)?;
-    let wav = crate::audio::decode_wav(&wav_bytes)
-        .map_err(|e| format!("cannot decode WAV ({e}); use uncompressed WAV"))?;
+    let wav = crate::audio::decode_audio(&wav_bytes)
+        .map_err(|e| format!("cannot decode audio ({e}); use WAV or FLAC"))?;
     let probabilities = file.classifier.predict_wav(&wav);
     let best = probabilities
         .iter()
@@ -2028,9 +2028,23 @@ fn train_forecast_inner(input_json: &str) -> Result<String, String> {
         Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
         Some(_) => return Err("train request: \"seed\" must be a non-negative integer".into()),
     };
-    let (model, report) =
-        crate::forecast::ForecastModel::train(&series, window, horizon, &hidden, epochs, lr, seed)
-            .map_err(|e| e.to_string())?;
+    let kind = match object_field(entries, "model") {
+        None | Some(Json::Null) => crate::forecast::ForecastKind::Mlp,
+        Some(Json::Str(name)) => crate::forecast::ForecastKind::from_name(name)
+            .ok_or_else(|| "train request: \"model\" must be \"mlp\" or \"gru\"".to_string())?,
+        Some(_) => return Err("train request: \"model\" must be \"mlp\" or \"gru\"".into()),
+    };
+    let hidden = if kind == crate::forecast::ForecastKind::Gru
+        && object_field(entries, "hidden").is_none()
+    {
+        vec![32]
+    } else {
+        hidden
+    };
+    let (model, report) = crate::forecast::ForecastModel::train_with_kind(
+        kind, &series, window, horizon, &hidden, epochs, lr, seed,
+    )
+    .map_err(|e| e.to_string())?;
     let forecast = model.predict(&series).map_err(|e| e.to_string())?;
     let model_file = crate::checkpoint::ForecastModelFile {
         model,

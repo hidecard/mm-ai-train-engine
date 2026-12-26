@@ -135,6 +135,9 @@ Future<void> scrollTrainTo(WidgetTester tester, Finder finder) async {
           matching: find.byType(Scrollable),
         ),
       )
+      // The vertical page list only: at desktop width the
+      // horizontal mode-chip row has the larger viewport.
+      .where((state) => state.axisDirection == AxisDirection.down)
       .map((state) => state.position)
       .toList();
   final position = positions.reduce(

@@ -6,7 +6,15 @@ only, zero crates — compiled to `wasm32-unknown-unknown`, with
 hand-written JS glue (no wasm-bindgen, no CDN, no server side).
 
 - `index.html` — static page, inline CSS/JS, light + dark via
-  `prefers-color-scheme`, phone-readable.
+  `prefers-color-scheme`, phone-readable, EN / မြန်မာ language toggle
+  (all UI strings in both; engine error messages stay English).
+  Training and generation run in an inline Blob Web Worker that owns
+  the wasm instance, so the tab never blocks: there is an elapsed-time
+  status, a Cancel button, and a 120-second timeout per call.
+  Cancelling or timing out terminates and respawns the worker, which
+  discards any trained GPT (the page says so). If Workers are
+  unavailable the page falls back to main-thread execution (blocking,
+  no cancel) and says that too.
 - `src/wasm.rs` — the browser exports: a thin shell over the same
   `formats` / `nn` / `train` / `gpt` / `tokenizer` modules the CLI uses.
   Nothing is re-implemented or faked for the browser.
@@ -44,6 +52,14 @@ Any static host works (GitHub Pages, Hostinger, …): upload
 `index.html` + `mm_ai_train_engine.wasm`. Make sure the host serves
 `.wasm` as `application/wasm` for streaming instantiation; the page
 falls back to buffered instantiation if it does not.
+
+GitHub Pages is wired up in `.github/workflows/pages.yml`: on push to
+`main` touching `web/**`, `src/**`, or `Cargo.toml`/`Cargo.lock` (or
+manual dispatch) it builds the wasm, stages `index.html` + `.wasm`,
+and deploys via `upload-pages-artifact` + `deploy-pages`.
+**Owner step, once:** repo Settings → Pages → Build and deployment →
+Source: **GitHub Actions**. Until that is set the deploy job fails;
+after it, deploys are automatic.
 
 ## Memory protocol (JS ↔ Rust)
 
@@ -101,8 +117,11 @@ uploaded anywhere.
   ≤ 256 KB, ≤ 5,000 rows, ≤ 32 features, ≤ 64 classes; text ≤ 64 KB;
   prompt ≤ 4 KB; plus work budgets (rows×epochs, tokens×epochs) so a
   run cannot wedge the tab for minutes.
-- Training is **synchronous** and blocks the tab's UI thread while it
-  runs. Larger/faster training belongs to the native CLI and app.
+- Training/generation run in a **Web Worker** (tab stays responsive)
+  with a 120-second timeout and Cancel; cancelling or timing out
+  restarts the worker and discards the trained GPT. Without Worker
+  support the page falls back to blocking main-thread execution.
+  Larger/faster training belongs to the native CLI and app.
 - Accuracy/RMSE are measured on the training rows themselves (no
   held-out split) — they show fit, not generalization.
 - The GPT memorizes phrases and style from a small paste; it does not

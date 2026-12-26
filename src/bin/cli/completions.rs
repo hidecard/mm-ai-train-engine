@@ -128,6 +128,16 @@ pub const COMMANDS: &[CommandSpec] = &[
                 ValueKind::File,
             ),
             flag(
+                "ensemble",
+                "Train N bagged members into one GGUF bundle",
+                ValueKind::Free,
+            ),
+            flag(
+                "no-bootstrap",
+                "Ensemble without bootstrap resampling",
+                ValueKind::None,
+            ),
+            flag(
                 "classes",
                 "Custom class names, comma-separated",
                 ValueKind::Free,
@@ -185,6 +195,35 @@ pub const COMMANDS: &[CommandSpec] = &[
                 ValueKind::Choices(&["relu", "tanh", "sigmoid"]),
             ),
             flag("out", "Model file to write", ValueKind::File),
+        ],
+    },
+    CommandSpec {
+        name: "cv",
+        help: "K-fold cross-validation metrics for a tabular MLP",
+        positional: &[],
+        flags: &[
+            flag("data", "CSV training file", ValueKind::File),
+            flag(
+                "label",
+                "Label/target column(s), comma-separated",
+                ValueKind::Free,
+            ),
+            flag(
+                "task",
+                "Task kind",
+                ValueKind::Choices(&["classification", "regression"]),
+            ),
+            flag("folds", "Number of folds (2..=20)", ValueKind::Free),
+            flag("hidden", "Hidden width (single layer)", ValueKind::Free),
+            flag("epochs", "Training epochs per fold", ValueKind::Free),
+            flag("lr", "Learning rate", ValueKind::Free),
+            flag("batch-size", "Mini-batch size", ValueKind::Free),
+            flag("seed", "Random seed", ValueKind::Free),
+            flag(
+                "no-shuffle",
+                "Do not shuffle before splitting",
+                ValueKind::None,
+            ),
         ],
     },
     CommandSpec {
@@ -369,6 +408,16 @@ pub const COMMANDS: &[CommandSpec] = &[
             flag("val-split", "Held-out fraction per class", ValueKind::Free),
             flag("lr", "Learning rate", ValueKind::Free),
             flag("seed", "Random seed", ValueKind::Free),
+            flag(
+                "augment",
+                "Augment train clips (noise/gain/stretch/pitch/shift)",
+                ValueKind::None,
+            ),
+            flag(
+                "aug-copies",
+                "Augmented copies per train clip",
+                ValueKind::Free,
+            ),
         ],
     },
     CommandSpec {

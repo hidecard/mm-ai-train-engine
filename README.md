@@ -17,18 +17,22 @@ Train small models on your own data, on your own machine:
   llama.cpp (master, CPU) build loads and runs our llama GGUF
   (`llama-cpp-verify` job). Tiny models; see the tokenizer caveat
   in `docs/en/09-llama-gguf.md`
-- **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class
+- **Hyperparameter search** — `tune` grid/random over lr × hidden width ×
+  epochs with held-out validation, best retrained on all rows
+- **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class,
+  optional `--augment` training-split augmentation
 - **Audio classifier** from WAV/FLAC folders — own WAV + FLAC decoders, FFT/log-mel
   features + MLP (`train-audio` / `predict-audio` / `demo-audio`)
-- **Time-series forecast** from a CSV series — window MLP or GRU (`--model gru`), honest
-  naive-baseline metrics (`train-forecast` / `predict-forecast`)
+- **Time-series forecast** from a CSV series — window MLP or GRU (`--model gru`),
+  univariate or multivariate (`--columns a,b,c --target a`, target-only
+  horizon), honest naive-baseline metrics (`train-forecast` / `predict-forecast`)
 - **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold added,
   device-unverified) with a Train page and a Bot page; models move freely
   between app and CLI
-- **Browser WASM demo** (`web/`) — train a tiny MLP / GPT in the browser,
-  own JS glue, nothing uploaded
+- **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
+  in the browser, own JS glue, nothing uploaded
 
-Engine **v1.5.0** · App **1.12.0** · MIT license
+Engine **v1.6.0** · App **1.13.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -45,12 +49,16 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
 - **Text / Q&A** — `train-text` နဲ့ .txt (မြန်မာ+English), Q&A JSONL, PDF
   ကနေ tiny GPT train ပြီး `chat` / `generate` နဲ့ စမ်းလို့ရပါတယ်။
   Tiny CPU model ပါ — LLM မဟုတ်ပါဘူး။
+- **Tune** — `tune` grid/random search နဲ့ lr/hidden/epochs အကောင်းဆုံး
+  setting ရှာပြီး best model ကို data အကုန်နဲ့ ပြန် train ပေးပါတယ်။
 - **Image** — `train-image` folder-per-class image (`.png`/`.jpg`/`.pgm`/`.ppm`)
-  small CNN train, `predict-image` predict လို့ရပါတယ်။
+  small CNN train, `--augment` နဲ့ training split ကိုပဲ ချဲ့လို့ရပြီး
+  `predict-image` predict လို့ရပါတယ်။
 - **Audio** — `train-audio` WAV/FLAC folder-per-class log-mel classifier,
   `predict-audio` / `demo-audio` ပါပါတယ်။
-- **Forecast** — `train-forecast` CSV time-series MLP/GRU,
-  naive baseline နဲ့ နှိုင်းယှဉ်ပြပေးပါတယ်။
+- **Forecast** — `train-forecast` CSV time-series MLP/GRU၊ multivariate
+  (`--columns a,b,c --target a`) လည်း ရပြီး naive baseline နဲ့
+  နှိုင်းယှဉ်ပြပေးပါတယ်။
 - **Flutter app** — Train page နဲ့ Bot page ပါပါတယ်။ Device ပေါ်မှာပဲ တကယ်
   train လို့ရပြီး train ပြီးသား model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။
 - **Cross-platform** — Windows / macOS / Linux မှာ CLI၊ Android / Windows /

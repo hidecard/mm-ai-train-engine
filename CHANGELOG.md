@@ -4,6 +4,32 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.6.0
+
+Tune search + multivariate forecast + image augmentation.
+Engine 1.6.0, app 1.13.0.
+
+- Tune: `mm-ai-train tune` grid/random hyperparameter search
+  (lr x hidden width x epochs, single hidden layer only) with
+  held-out validation (accuracy/RMSE), full trial table, winner
+  retrained on all rows and saved like `train`. App CSV tune toggle
+  via FFI `mmte_tune_json` (classification, 256 KB CSV, <=100 trials,
+  work budget).
+- Multivariate forecast: `train-forecast --columns a,b,c --target a`
+  (MLP + GRU; per-column normalization, target-only horizon, column
+  names/stats in the GGUF), `predict-forecast --data` with stored
+  columns. App extra-columns fields + Bot multi-column rows; FFI
+  rows/columns/target with echo, model_info columns/target. Legacy
+  univariate requests, replies and GGUFs unchanged.
+- Image augmentation: `train-image --augment` / `--aug-copies N`
+  expands the training split only (flip/shift/brightness/contrast/
+  rotate/crop) after the validation split. Chiral-class caveat
+  documented (digits/letters/left-right).
+- WASM demo forecast section (`mmte_wasm_forecast`, 256 KB /
+  window<=512 / horizon<=128 / epochs<=1000 caps + work budget);
+  CI wasm export check and CLI smoke cover tune/forecast-multi/
+  augment.
+
 ## v1.5.0
 
 GRU forecast + FLAC audio + Pages demo. Engine 1.5.0, app 1.12.0.

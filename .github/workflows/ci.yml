@@ -267,14 +267,14 @@ jobs:
           done
           echo "all mmte_wasm_* exports present"
 
-  # ONNX validation (v1.4): our hand-written ONNX export checked by the
-  # real onnx checker + onnxruntime. continue-on-error until first
-  # green, then remove it. Shape/finite/softmax-sum only: feature
+  # ONNX validation (v1.4, required gate since v1.4): our hand-written
+  # ONNX export checked by the real onnx checker + onnxruntime. First
+  # green on the v1.4 tree; continue-on-error removed so an ONNX
+  # regression fails loudly. Shape/finite/softmax-sum only: feature
   # normalization is not embedded in the graph (docs/en/05).
   onnx-verify:
     name: ONNX export validates in onnxruntime (verification)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -310,13 +310,14 @@ jobs:
           print("ONNX OK: checker + runtime + softmax sum")
           EOF
 
-  # iOS build check (v1.4): scaffold only. continue-on-error until
-  # first green. No codesign, no device/simulator run, Rust FFI not
-  # yet bundled for iOS — this proves compilation, not an iOS release.
+  # iOS build check (v1.4, required gate since v1.4): scaffold only.
+  # First green on the v1.4 tree; continue-on-error removed so a
+  # scaffold break fails loudly. No codesign, no device/simulator run,
+  # Rust FFI not yet bundled for iOS — this proves compilation, not an
+  # iOS release.
   ios:
     name: iOS build no-codesign (scaffold check)
     runs-on: macos-latest
-    continue-on-error: true
     defaults:
       run:
         working-directory: app

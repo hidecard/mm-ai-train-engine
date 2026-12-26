@@ -1,0 +1,77 @@
+name: Deploy web demo to GitHub Pages
+
+# Publishes web/index.html + the freshly built mm_ai_train_engine.wasm
+# as the browser demo. OWNER STEP (once): repo Settings -> Pages ->
+# Build and deployment -> Source: "GitHub Actions". Until that is set,
+# the deploy job fails; after it, every push below redeploys.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One Pages deploy at a time; let a running deploy finish instead of
+# cancelling it mid-publish (GitHub's recommended Pages setting).
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build WASM demo and upload Pages artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build wasm lib (SIMD + bulk-memory, as web/README.md documents)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128,+bulk-memory"
+        run: cargo build --target wasm32-unknown-unknown --release --lib
+      - name: Stage site (index.html + wasm side by side) and verify
+        shell: bash
+        run: |
+          mkdir -p _site
+          cp web/index.html _site/
+          cp target/wasm32-unknown-unknown/release/mm_ai_train_engine.wasm _site/
+          ls -la _site/
+          SIZE=$(stat -c%s _site/mm_ai_train_engine.wasm)
+          echo "mm_ai_train_engine.wasm: $SIZE bytes"
+          # Same sanity gate as the CI wasm job: whole engine crate is
+          # ~0.9 MB; fail on ballooning or a stub that lost the exports.
+          test "$SIZE" -gt 100000
+          test "$SIZE" -lt 4000000
+          for sym in mmte_wasm_alloc mmte_wasm_free mmte_wasm_output_ptr \
+                     mmte_wasm_output_len mmte_wasm_version \
+                     mmte_wasm_train_csv mmte_wasm_train_gpt \
+                     mmte_wasm_generate mmte_wasm_gpt_status; do
+            grep -aq "$sym" _site/mm_ai_train_engine.wasm \
+              || { echo "missing export: $sym"; exit 1; }
+          done
+          echo "all mmte_wasm_* exports present"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -452,7 +452,7 @@ void main() {
           ];
         },
         pickBytesFile: ({required extensions}) async {
-          expect(extensions, ['wav']);
+          expect(extensions, ['wav', 'flac']);
           return PickedBytesFile(name: 'test-cat.wav', bytes: fakeWavBytes);
         },
         saveBytesFile: ({required fileName, required bytes}) async {
@@ -478,10 +478,10 @@ void main() {
       await tester.enterText(nameFields.at(1), 'dog');
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Add .wav files').first);
+      await tester.tap(find.text('Add .wav/.flac files').first);
       await tester.pumpAndSettle();
-      await scrollTrainTo(tester, find.text('Add .wav files').last);
-      await tester.tap(find.text('Add .wav files').last);
+      await scrollTrainTo(tester, find.text('Add .wav/.flac files').last);
+      await tester.tap(find.text('Add .wav/.flac files').last);
       await tester.pumpAndSettle();
       expect(pickCall, 2);
       expect(find.textContaining('3 .wav file(s)'), findsNWidgets(2));
@@ -530,11 +530,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('My audio model.gguf'), findsWidgets);
       expect(find.textContaining('Classes: cat, dog'), findsWidgets);
-      expect(find.text('Pick .wav to predict'), findsOneWidget);
+      expect(find.text('Pick .wav/.flac to predict'), findsOneWidget);
       expect(engine.lastModelBytes, fakeGgufBytes);
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.text('Pick .wav to predict'));
+      await tester.tap(find.text('Pick .wav/.flac to predict'));
       await tester.pumpAndSettle();
       expect(engine.lastWavBytes, fakeWavBytes);
       expect(find.text('test-cat.wav'), findsOneWidget);
@@ -547,7 +547,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Back to MLP bot'));
       await tester.pumpAndSettle();
-      expect(find.text('Pick .wav to predict'), findsNothing);
+      expect(find.text('Pick .wav/.flac to predict'), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
@@ -652,7 +652,7 @@ void main() {
     await scrollTrainTo(tester, find.text('Train audio model'));
     await tester.tap(find.text('Train audio model'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Add .wav files for "Class 1"'), findsOneWidget);
+    expect(find.textContaining('Add .wav/.flac files for "Class 1"'), findsOneWidget);
     expect(trainer.requests, isEmpty);
     expect(find.text('Use in Bot'), findsNothing);
     expect(tester.takeException(), isNull);
@@ -671,10 +671,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Audio'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add .wav files').first);
+    await tester.tap(find.text('Add .wav/.flac files').first);
     await tester.pumpAndSettle();
-    await scrollTrainTo(tester, find.text('Add .wav files').last);
-    await tester.tap(find.text('Add .wav files').last);
+    await scrollTrainTo(tester, find.text('Add .wav/.flac files').last);
+    await tester.tap(find.text('Add .wav/.flac files').last);
     await tester.pumpAndSettle();
     await scrollTrainTo(tester, find.text('Train audio model'));
     await tester.tap(find.text('Train audio model'));
@@ -732,7 +732,7 @@ void main() {
     await tester.tap(find.text('Pick GGUF audio model'));
     await tester.pumpAndSettle();
     expect(find.text('pets.gguf'), findsWidgets);
-    expect(find.text('Pick .wav to predict'), findsOneWidget);
+    expect(find.text('Pick .wav/.flac to predict'), findsOneWidget);
     expect(engine.lastModelBytes, fakeGgufBytes);
     expect(tester.takeException(), isNull);
   });

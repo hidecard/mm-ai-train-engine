@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mm AI Train Engine — WASM browser demo</title>
-<meta name="description" content="Train a tiny MLP on pasted CSV and a tiny GPT on pasted text, entirely in your browser. Pure Rust compiled to WebAssembly, no server, no API key.">
+<meta name="description" content="Train a tiny MLP on pasted CSV, a tiny GPT on pasted text, and a forecast model on pasted values, entirely in your browser. Pure Rust compiled to WebAssembly, no server, no API key.">
 <style>
   :root {
     color-scheme: light dark;
@@ -149,6 +149,27 @@
     <div id="gen-result"></div>
   </section>
 
+  <section class="card" aria-labelledby="fc-h">
+    <h2 id="fc-h" data-i18n="fcH"></h2>
+    <p class="muted" data-i18n="fcDesc"></p>
+    <p class="status" id="fc-note" role="status" hidden></p>
+    <label for="fc-input" data-i18n="fcLabel"></label>
+    <textarea id="fc-input" spellcheck="false"></textarea>
+    <div class="row">
+      <div><label for="fc-window" data-i18n="window"></label>
+        <input id="fc-window" type="number" value="24" min="1" max="512"></div>
+      <div><label for="fc-horizon" data-i18n="horizon"></label>
+        <input id="fc-horizon" type="number" value="6" min="1" max="128"></div>
+      <div><label for="fc-epochs" data-i18n="epochs"></label>
+        <input id="fc-epochs" type="number" value="100" min="1" max="1000"></div>
+    </div>
+    <button id="fc-train" disabled data-i18n="trainForecast"></button>
+    <button id="fc-sample" class="secondary" type="button" data-i18n="loadSampleSeries"></button>
+    <button id="fc-cancel" class="cancel" type="button" hidden data-i18n="cancel"></button>
+    <div class="status" id="fc-status" role="status"></div>
+    <div id="fc-result"></div>
+  </section>
+
   <section class="card" aria-labelledby="limits-h">
     <h2 id="limits-h" data-i18n="limitsH"></h2>
     <ul>
@@ -156,6 +177,7 @@
       <li data-i18n-html="limitWorker"></li>
       <li data-i18n-html="limitMetrics"></li>
       <li data-i18n-html="limitGpt"></li>
+      <li data-i18n-html="limitForecast"></li>
       <li data-i18n-html="limitSaved"></li>
       <li data-i18n-html="limitWasm"></li>
     </ul>
@@ -180,7 +202,7 @@ const OP_TIMEOUT_MS = 120000; // hard cap per train/generate call
 const STRINGS = {
   en: {
     title: "Mm AI Train Engine — browser demo",
-    intro: "The real engine (pure Rust, std only, zero crates) compiled to WebAssembly. Train a tiny neural net on pasted CSV and a tiny GPT on pasted text, <b>entirely in this tab</b> — no server, no API key, your data never leaves the browser.",
+    intro: "The real engine (pure Rust, std only, zero crates) compiled to WebAssembly. Train a tiny neural net on pasted CSV, a tiny GPT on pasted text, and a forecast model on pasted values, <b>entirely in this tab</b> — no server, no API key, your data never leaves the browser.",
     loading: "Loading mm_ai_train_engine.wasm…",
     engineInfo: "{engine} v{version} · WASM demo · caps: CSV ≤ {csvKb} KB / {csvRows} rows · text ≤ {textKb} KB · GPT d_model {dModel}, {nLayer} layers, context {context}",
     workerNote: "Training runs in a Web Worker — this tab stays responsive.",
@@ -208,13 +230,28 @@ const STRINGS = {
     temperature: "Temperature (0 = greedy)",
     generate: "Generate",
     cancel: "Cancel",
+    fcH: "3. Forecast the next values",
+    fcDesc: "Paste one numeric column (e.g. daily sales): numbers separated by commas, spaces or new lines, with an optional header line. The engine trains a window model on-device and forecasts the next values. Validation MAE is measured on held-out later values, next to the naive repeat-last baseline.",
+    fcLabel: "Series values (oldest first)",
+    window: "Window (past values)",
+    horizon: "Horizon (forecast)",
+    trainForecast: "Train forecast model",
+    loadSampleSeries: "Load sample series",
+    fcUpdating: "Forecast needs a newer engine build (mmte_wasm_forecast is not in this .wasm yet) — the engine is updating. The MLP and GPT demos above still work; nothing was faked in JavaScript.",
+    fcEmpty: "Paste a series of numbers first, or load the sample.",
+    trainingForecast: "Training forecast model in a worker… {secs}s",
+    trainedForecast: "Trained in {secs}s, entirely in this tab.",
+    statPoints: "values", statWindow: "window", statHorizon: "horizon",
+    statValMae: "validation MAE", statNaiveMae: "naive MAE",
+    forecastNext: "Forecast (next {n} values):",
     limitsH: "Honest limits",
     limitCaps: "<b>Demo caps, enforced with errors (never silent truncation):</b> CSV ≤ 256 KB, ≤ 5,000 rows, ≤ 32 features, ≤ 64 classes; text ≤ 64 KB; prompt ≤ 4 KB. Work budgets cap rows×epochs and tokens×epochs so a run stays in the seconds range. Engine error messages are in English.",
     limitWorker: "<b>Web Worker:</b> training and generation run off the UI thread, with a 120-second timeout and a Cancel button. Cancelling (or timing out) restarts the worker and <b>discards the trained GPT</b> — retrain to generate again. Bigger training belongs to the native CLI / app, which train larger models much faster.",
     limitMetrics: "<b>Metrics are on the training rows themselves</b> (no held-out split), so accuracy/RMSE show fit, not generalization.",
     limitGpt: "<b>The GPT is ~50k parameters</b> learning from at most 64 KB of text. It memorizes; it does not understand, and it will produce broken words and mixed scripts, especially early in training.",
-    limitSaved: "<b>Nothing is saved.</b> Reloading the page discards both models. Nothing is uploaded anywhere — there is no server side at all.",
-    limitWasm: "The <code>.wasm</code> is the whole engine crate (~0.9 MB); the browser exports are a thin shell over the same <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code> modules the CLI uses.",
+    limitSaved: "<b>Nothing is saved.</b> Reloading the page discards the models. Nothing is uploaded anywhere — there is no server side at all.",
+    limitForecast: "<b>Forecast is a small window model</b> on one pasted column: it can follow level/trend/seasonality in your values, it cannot know outside causes. Compare its validation MAE with the naive baseline before trusting it.",
+    limitWasm: "The <code>.wasm</code> is the whole engine crate (~0.9 MB); the browser exports are a thin shell over the same <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>/<code>forecast</code> modules the CLI uses.",
     trainingMlp: "Training MLP in a worker… {secs}s",
     trainingGpt: "Training tiny GPT in a worker… {secs}s (tab stays responsive; Cancel stops it)",
     generating: "Generating… {secs}s",
@@ -239,7 +276,7 @@ const STRINGS = {
   },
   my: {
     title: "Mm AI Train Engine — browser demo",
-    intro: "အစစ်အမှန် engine (pure Rust, std only, crate လုံးဝမပါ) ကို WebAssembly အဖြစ် compile လုပ်ထားတာပါ။ ကူးထည့်လိုက်တဲ့ CSV နဲ့ neural net အသေးစားတစ်ခု၊ ကူးထည့်လိုက်တဲ့ စာသားနဲ့ GPT အသေးစားတစ်ခု ကို <b>ဒီ tab ထဲမှာပဲ</b> train လုပ်နိုင်ပါတယ် — server မရှိ၊ API key မလို၊ သင့်ဒေတာ browser အပြင်ကို လုံးဝ မထွက်ပါဘူး။",
+    intro: "အစစ်အမှန် engine (pure Rust, std only, crate လုံးဝမပါ) ကို WebAssembly အဖြစ် compile လုပ်ထားတာပါ။ ကူးထည့်လိုက်တဲ့ CSV နဲ့ neural net အသေးစားတစ်ခု၊ ကူးထည့်လိုက်တဲ့ စာသားနဲ့ GPT အသေးစားတစ်ခု၊ ကူးထည့်လိုက်တဲ့ တန်ဖိုးတွေနဲ့ forecast model တစ်ခုကို <b>ဒီ tab ထဲမှာပဲ</b> train လုပ်နိုင်ပါတယ် — server မရှိ၊ API key မလို၊ သင့်ဒေတာ browser အပြင်ကို လုံးဝ မထွက်ပါဘူး။",
     loading: "mm_ai_train_engine.wasm ကို ဖွင့်နေပါတယ်…",
     engineInfo: "{engine} v{version} · WASM demo · ကန့်သတ်ချက်: CSV ≤ {csvKb} KB / {csvRows} rows · စာသား ≤ {textKb} KB · GPT d_model {dModel}, layer {nLayer} ခု, context {context}",
     workerNote: "Training ကို Web Worker ထဲမှာ လုပ်တာမို့ ဒီ tab က ဆက်သုံးလို့ ရနေပါမယ်။",
@@ -267,13 +304,28 @@ const STRINGS = {
     temperature: "Temperature (0 = greedy)",
     generate: "ထုတ်လုပ်ရန်",
     cancel: "ရပ်ရန်",
+    fcH: "၃။ နောက်တန်ဖိုးတွေကို ခန့်မှန်းရန်",
+    fcDesc: "ကိန်းဂဏန်း column တစ်ခု (ဥပမာ နေ့စဉ် အရောင်း) ကူးထည့်ပါ — ကော်မာ၊ space ဒါမှမဟုတ် ကြောင်းအသစ်နဲ့ ခြားထားတဲ့ ကိန်းဂဏန်းတွေ၊ header ကြောင်း ပါချင်လည်း ရပါတယ်။ Engine က window model ကို ဒီ device ပေါ်မှာပဲ train ပြီး နောက်တန်ဖိုးတွေကို ခန့်မှန်းပေးပါတယ်။ Validation MAE ကို နောက်ပိုင်း တန်ဖိုးတွေနဲ့ တိုင်းပြီး naive repeat-last baseline နဲ့ ယှဉ်ပြထားပါတယ်။",
+    fcLabel: "Series တန်ဖိုးများ (အဟောင်းကနေ အသစ်)",
+    window: "Window (အတိတ် တန်ဖိုးများ)",
+    horizon: "Horizon (ခန့်မှန်းမည့် အရေအတွက်)",
+    trainForecast: "Forecast model train လုပ်ရန်",
+    loadSampleSeries: "နမူနာ series ထည့်ရန်",
+    fcUpdating: "Forecast အတွက် engine build အသစ် လိုပါတယ် (mmte_wasm_forecast က ဒီ .wasm ထဲမှာ မပါသေးပါ) — engine ကို update လုပ်နေပါတယ်။ အပေါ်က MLP နဲ့ GPT demo တွေက ဆက်သုံးလို့ ရပါတယ်၊ JavaScript နဲ့ အတု မလုပ်ထားပါဘူး။",
+    fcEmpty: "ကိန်းဂဏန်းတွေ အရင် ကူးထည့်ပါ၊ ဒါမှမဟုတ် နမူနာ ထည့်ပါ။",
+    trainingForecast: "Worker ထဲမှာ forecast model train လုပ်နေပါတယ်… {secs} စက္ကန့်",
+    trainedForecast: "{secs} စက္ကန့်အတွင်း train ပြီးပါပြီ၊ ဒီ tab ထဲမှာပဲ လုပ်တာပါ။",
+    statPoints: "တန်ဖိုးများ", statWindow: "window", statHorizon: "horizon",
+    statValMae: "validation MAE", statNaiveMae: "naive MAE",
+    forecastNext: "ခန့်မှန်းချက် (နောက် တန်ဖိုး {n} ခု):",
     limitsH: "ရိုးသားစွာ ပြောရရင် ကန့်သတ်ချက်များ",
     limitCaps: "<b>Demo ကန့်သတ်ချက်များ၊ ကျော်ရင် error ပြပါတယ် (တိတ်တိတ် ဖြတ်ချတာ မရှိပါ):</b> CSV ≤ 256 KB, ≤ 5,000 rows, ≤ 32 features, ≤ 64 classes; စာသား ≤ 64 KB; prompt ≤ 4 KB။ တစ်ခါ run ရင် စက္ကန့်ပိုင်းအတွင်း ပြီးအောင် rows×epochs နဲ့ tokens×epochs ကိုလည်း ကန့်သတ်ထားပါတယ်။ Engine error စာတွေကတော့ English လိုပဲ ပြပါမယ်။",
     limitWorker: "<b>Web Worker:</b> training နဲ့ generation ကို UI thread အပြင်မှာ လုပ်ပါတယ်၊ ၁၂၀ စက္ကန့် timeout နဲ့ Cancel ခလုတ် ပါပါတယ်။ Cancel လုပ်ရင် (ဒါမှမဟုတ် timeout ဖြစ်ရင်) worker ကို ပြန်စရတာမို့ <b>train ထားတဲ့ GPT ပျက်သွားပါမယ်</b> — generate ပြန်လုပ်ချင်ရင် ပြန် train ရပါမယ်။ ပိုကြီးတဲ့ training အတွက် native CLI / app က model အကြီးတွေကို အများကြီး ပိုမြန်မြန် train နိုင်ပါတယ်။",
     limitMetrics: "<b>တိုင်းတာချက်တွေက train လုပ်တဲ့ rows တွေပေါ်မှာပဲ</b> တိုင်းတာပါ (held-out split မပါ)၊ ဒါကြောင့် accuracy/RMSE က fit ကိုပဲ ပြပြီး generalization ကို မပြပါဘူး။",
     limitGpt: "<b>GPT က parameter ~50k ပဲ</b> ရှိပြီး စာသား အများဆုံး 64 KB ကနေပဲ သင်ယူပါတယ်။ မှတ်မိတာပဲ လုပ်နိုင်ပြီး နားလည်တာ မဟုတ်ပါဘူး၊ အထူးသဖြင့် training အစပိုင်းမှာ စကားလုံးပျက်တွေ၊ script ရောတာတွေ ထွက်လာပါမယ်။",
-    limitSaved: "<b>ဘာမှ သိမ်းမထားပါဘူး။</b> Page ကို reload လုပ်ရင် model နှစ်ခုလုံး ပျက်သွားပါမယ်။ ဘယ်ကိုမှ upload မလုပ်ပါဘူး — server side ကိုက မရှိတာပါ။",
-    limitWasm: "<code>.wasm</code> က engine crate တစ်ခုလုံး (~0.9 MB) ပါ။ Browser export တွေက CLI သုံးတဲ့ <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code> module တွေပေါ်က အလွှာပါးပါးလေးပဲ ဖြစ်ပါတယ်။",
+    limitSaved: "<b>ဘာမှ သိမ်းမထားပါဘူး။</b> Page ကို reload လုပ်ရင် model အားလုံး ပျက်သွားပါမယ်။ ဘယ်ကိုမှ upload မလုပ်ပါဘူး — server side ကိုက မရှိတာပါ။",
+    limitForecast: "<b>Forecast က ကူးထည့်တဲ့ column တစ်ခုပေါ်က window model အသေးစားပါ</b> — တန်ဖိုးတွေထဲက level/trend/seasonality ကို လိုက်နိုင်ပေမယ့် အပြင် အကြောင်းရင်းတွေကို မသိနိုင်ပါဘူး။ မယုံခင် validation MAE ကို naive baseline နဲ့ ယှဉ်ကြည့်ပါ။",
+    limitWasm: "<code>.wasm</code> က engine crate တစ်ခုလုံး (~0.9 MB) ပါ။ Browser export တွေက CLI သုံးတဲ့ <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>/<code>forecast</code> module တွေပေါ်က အလွှာပါးပါးလေးပဲ ဖြစ်ပါတယ်။",
     trainingMlp: "Worker ထဲမှာ MLP train လုပ်နေပါတယ်… {secs} စက္ကန့်",
     trainingGpt: "Worker ထဲမှာ GPT အသေးစား train လုပ်နေပါတယ်… {secs} စက္ကန့် (tab ဆက်သုံးလို့ ရပါတယ်၊ ရပ်ချင်ရင် Cancel နှိပ်ပါ)",
     generating: "ထုတ်လုပ်နေပါတယ်… {secs} စက္ကန့်",
@@ -315,8 +367,8 @@ let fallbackEx = null;      // main-thread exports if no Worker
 let busy = false;
 let currentOp = null;       // {reject, timer} for cancel/timeout
 let respawnPromise = null;  // resolves when a fresh worker is ready
-const last = { csv: null, gpt: null, gen: null };       // {r, secs}
-const statusState = { csv: null, gpt: null, gen: null }; // {kind, key, vars} | {kind, raw}
+const last = { csv: null, gpt: null, gen: null, fc: null }; // {r, secs}
+const statusState = { csv: null, gpt: null, gen: null, fc: null }; // {kind, key, vars} | {kind, raw}
 
 // ---- worker body (serialized with toString; must be self-contained) ----
 function workerMain() {
@@ -327,6 +379,12 @@ function workerMain() {
     return JSON.parse(dec.decode(bytes.slice()));
   }
   function callWithText(fn, text, args) {
+    // A newer page against an older .wasm (e.g. no forecast
+    // export yet): report it as data, never throw or fake it.
+    if (typeof ex[fn] !== "function") {
+      return { ok: false, code: "missing_export",
+               error: fn + " is not in this engine build" };
+    }
     const data = enc.encode(text);
     const ptr = ex.mmte_wasm_alloc(data.length);
     if (!ptr && data.length) throw new Error("wasm allocation failed");
@@ -353,6 +411,7 @@ function workerMain() {
         ex = instance.exports;
         ex.mmte_wasm_version();
         result = readOutput();
+        result.exports = Object.keys(ex);
       } else {
         result = callWithText(m.op, m.text, m.args);
       }
@@ -428,6 +487,7 @@ async function loadEngine() {
     fallbackEx = instance.exports;
     fallbackEx.mmte_wasm_version();
     engineInfo = readFallbackOutput();
+    engineInfo.exports = Object.keys(fallbackEx);
   }
   renderEngineInfo();
   setButtonsEnabled(true);
@@ -439,6 +499,10 @@ function readFallbackOutput() {
   return JSON.parse(fbDec.decode(bytes.slice()));
 }
 function callFallback(fn, text, args) {
+  if (typeof fallbackEx[fn] !== "function") {
+    return { ok: false, code: "missing_export",
+             error: fn + " is not in this engine build" };
+  }
   const data = fbEnc.encode(text);
   const ptr = fallbackEx.mmte_wasm_alloc(data.length);
   if (!ptr && data.length) throw new Error("wasm allocation failed");
@@ -479,8 +543,24 @@ function runOp(op, text, args) {
 }
 
 // ---- UI helpers ----
+function hasForecastExport() {
+  return !!(engineInfo && Array.isArray(engineInfo.exports) &&
+    engineInfo.exports.includes("mmte_wasm_forecast"));
+}
+function updateForecastAvailability() {
+  const note = $("fc-note");
+  if (!engineInfo || hasForecastExport()) {
+    note.hidden = true;
+    note.textContent = "";
+  } else {
+    note.hidden = false;
+    note.textContent = t("fcUpdating");
+  }
+}
 function setButtonsEnabled(on) {
   for (const id of ["csv-train", "gpt-train", "gen-run"]) $(id).disabled = !on;
+  // Forecast additionally needs the export in this .wasm build.
+  $("fc-train").disabled = !on || !hasForecastExport();
 }
 function setStatus(section, kind, key, vars) {
   statusState[section] = { kind, key, vars };
@@ -507,6 +587,7 @@ function renderEngineInfo() {
     dModel: engineInfo.gpt.d_model, nLayer: engineInfo.gpt.n_layer,
     context: engineInfo.gpt.context,
   }) + " " + t(fallbackEx ? "fallbackNote" : "workerNote");
+  updateForecastAvailability();
 }
 
 function lossChart(history) {
@@ -573,6 +654,21 @@ function renderGen() {
     `<div class="output"><b>${esc(r.prompt)}</b>${esc(r.completion)}</div>`;
 }
 
+function renderFc() {
+  if (!last.fc) return;
+  const r = last.fc.r;
+  const lines = r.forecast.map((v, i) => `${i + 1}. ${Number(v).toFixed(4)}`);
+  $("fc-result").innerHTML = `
+    <div class="stats">
+      <span>${esc(t("statPoints"))} <b>${r.points}</b></span>
+      <span>${esc(t("statWindow"))} <b>${r.window}</b></span>
+      <span>${esc(t("statHorizon"))} <b>${r.horizon}</b></span>
+      <span>${esc(t("statValMae"))} <b>${r.val_mae}</b></span>
+      <span>${esc(t("statNaiveMae"))} <b>${r.naive_val_mae}</b></span>
+    </div>
+    <div class="output">${esc(t("forecastNext", { n: r.forecast.length }))}\n${esc(lines.join("\n"))}</div>`;
+}
+
 function applyLang() {
   document.documentElement.lang = lang === "my" ? "my" : "en";
   document.title = t("title");
@@ -581,8 +677,9 @@ function applyLang() {
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-html]").forEach(el => { el.innerHTML = t(el.dataset.i18nHtml); });
   renderEngineInfo();
-  for (const s of ["csv", "gpt", "gen"]) renderStatus(s);
-  renderCsv(); renderGpt(); renderGen();
+  for (const s of ["csv", "gpt", "gen", "fc"]) renderStatus(s);
+  renderCsv(); renderGpt(); renderGen(); renderFc();
+  updateForecastAvailability();
 }
 $("lang-en").addEventListener("click", () => { lang = "en"; applyLang(); });
 $("lang-my").addEventListener("click", () => { lang = "my"; applyLang(); });
@@ -625,7 +722,7 @@ async function runTask(section, busyKey, work) {
     setButtonsEnabled(!!(worker || fallbackEx));
   }
 }
-for (const section of ["csv", "gpt", "gen"]) {
+for (const section of ["csv", "gpt", "gen", "fc"]) {
   $(section + "-cancel").addEventListener("click", () => {
     if (currentOp) currentOp.cancel();
   });
@@ -707,6 +804,53 @@ $("gen-run").addEventListener("click", () => {
     last.gen = { r };
     setStatus("gen", "ok", "generated", { n: r.generated_tokens });
     renderGen();
+  });
+});
+
+// ---- Forecast ----
+// Contract (integrator adds the export to src/wasm.rs):
+//   mmte_wasm_forecast(ptr, len, window, horizon, epochs) -> i32
+// Input text: one numeric column — numbers separated by commas,
+// spaces or new lines, optional header line. Success JSON:
+// {ok, points, window, horizon, epochs, val_mae, naive_val_mae,
+//  forecast:[...]}. Until the export exists in the .wasm, the
+// button stays disabled with the "engine updating" note above
+// and a missing_export reply maps to the same message — the
+// forecast is never computed in JavaScript.
+const SAMPLE_SERIES =
+  "12, 15, 14, 18, 22, 30, 26, 13, 16, 15, 19, 23, 31, 27, " +
+  "14, 17, 16, 20, 24, 32, 28, 15, 18, 17, 21, 25, 33, 29, " +
+  "16, 19, 18, 22, 26, 34, 30, 17, 20, 19, 23, 27, 35, 31, " +
+  "18, 21, 20, 24, 28, 36";
+$("fc-sample").addEventListener("click", () => { $("fc-input").value = SAMPLE_SERIES; });
+$("fc-input").value = SAMPLE_SERIES;
+
+$("fc-train").addEventListener("click", () => {
+  if (!$("fc-input").value.trim()) {
+    setStatus("fc", "error", "fcEmpty");
+    return;
+  }
+  runTask("fc", "trainingForecast", async (_elapsed, t0) => {
+    const r = await runOp("mmte_wasm_forecast", $("fc-input").value, [
+      Number($("fc-window").value) || 24,
+      Number($("fc-horizon").value) || 6,
+      Number($("fc-epochs").value) || 100]);
+    const secs = ((performance.now() - t0) / 1000).toFixed(2);
+    if (!r.ok) {
+      if (r.code === "missing_export") setStatus("fc", "error", "fcUpdating");
+      else setRawStatus("fc", "error", r.error); // engine errors are English
+      last.fc = null; $("fc-result").innerHTML = "";
+      return;
+    }
+    if (!Array.isArray(r.forecast) || !r.forecast.length ||
+        r.forecast.some(v => typeof v !== "number" || !Number.isFinite(v))) {
+      setStatus("fc", "error", "failed", { msg: "malformed forecast reply" });
+      last.fc = null; $("fc-result").innerHTML = "";
+      return;
+    }
+    last.fc = { r, secs };
+    setStatus("fc", "ok", "trainedForecast", { secs });
+    renderFc();
   });
 });
 

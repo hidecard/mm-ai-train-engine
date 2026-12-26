@@ -15,6 +15,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use mm_ai_train_engine::augment::{augment_dataset, AugmentConfig};
 use mm_ai_train_engine::checkpoint::{
     load_any_model, load_model_any_with_resume, load_text_train_checkpoint,
     save_gpt_train_checkpoint, save_image_model_any, save_llama_train_checkpoint, save_model_any,
@@ -44,6 +45,7 @@ use mm_ai_train_engine::train::{accuracy, train_epoch_regression};
 use mm_ai_train_engine::train::{
     train_epoch_classification_with_stats, train_epoch_regression_with_stats, TrainOptions,
 };
+use mm_ai_train_engine::tune::{train_with_params, tune_mlp, SearchKind, TuneConfig};
 
 const MAIN_HELP: &str = "\
 Mm AI Train Engine — free offline AI training tool (pure Rust, from scratch)
@@ -54,6 +56,7 @@ USAGE:
 
 COMMANDS:
     train         Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
+    tune          Hyperparameter search (grid/random)  (အကောင်းဆုံး setting ရှာရန်)
     tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
     extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
     train-text    Train a tiny GPT/llama text model    (text model train လုပ်ရန်)
@@ -171,6 +174,44 @@ EXAMPLE:
     mm-ai-train train --config mm-ai-train.conf --data examples/sample.csv --label label
     mm-ai-train tables --data data.db
     mm-ai-train train --data data.db --table samples --label label --out model.bin
+";
+
+const TUNE_HELP: &str = "\
+mm-ai-train tune — hyperparameter search for a tabular MLP (grid or random)
+CSV data အတွက် lr/hidden/epochs အကောင်းဆုံး setting ကို ရှာပေးပါတယ်။
+
+USAGE:
+    mm-ai-train tune --data <file.csv> --label <column> [options]
+
+Each trial trains a single-hidden-layer MLP on part of the data and is
+scored on held-out validation rows (accuracy for classification, RMSE
+for regression). The winning parameters are then retrained on ALL rows
+and saved like `train` does (standardization stats stored in the file).
+Limit: single hidden layer only — tune searches width, not depth.
+
+OPTIONS:
+    --data <path>        CSV training file [required]
+    --label <column>     Label column (classification) or target
+                         column(s), comma-separated (regression) [required]
+    --task <kind>        classification | regression [default: classification]
+    --search <kind>      grid | random [default: grid]
+    --trials <n>         Random-search draws [default: 20; grid ignores it]
+    --lrs <rates>        Candidate learning rates [default: 0.001,0.01,0.05]
+    --hidden <sizes>     Candidate hidden widths [default: 16,32]
+    --epochs <counts>    Candidate epoch counts [default: 50]
+    --val-fraction <f>   Held-out validation fraction [default: 0.2]
+    --seed <n>           Random seed [default: 42]
+    --batch-size <n>     Mini-batch size [default: 32]
+    --log-uniform-lr     Random search: sample lr log-uniformly
+                         (from --lr-range, else min/max of --lrs)
+    --lr-range <lo,hi>   Log-uniform lr range, e.g. 0.0001,0.1
+    --activation <name>  relu | tanh | sigmoid [default: relu]
+    --out <path>         Model file to write [default: model.bin]
+                         .json / .gguf by extension, like `train`
+
+EXAMPLE:
+    mm-ai-train tune --data examples/sample.csv --label label --out tuned.bin
+    mm-ai-train tune --data examples/sample.csv --label label --search random --trials 12 --log-uniform-lr --lr-range 0.0001,0.1
 ";
 
 const PREDICT_HELP: &str = "\
@@ -441,11 +482,19 @@ OPTIONS:
     --lr <rate>       Learning rate [default: 0.005]
     --batch <n>       Batch size [default: 32]
     --seed <n>        Random seed [default: 42]
+    --augment         Augment the training split only (flip/shift/
+                      brightness/contrast/rotate/crop; validation
+                      images are never augmented). Caution: flipping
+                      changes meaning for chiral classes (digits,
+                      letters, left vs right) — do not use there.
+    --aug-copies <n>  Augmented copies per training image, 1..=16
+                      [default: 3; implies --augment]
     --config <path>   Config file with default option values (key=value;
                       see `mm-ai-train train --help`, or MM_AI_TRAIN_CONFIG)
 
 EXAMPLE:
     mm-ai-train train-image --data data/shapes --epochs 30 --out shapes.bin
+    mm-ai-train train-image --data data/shapes --augment --aug-copies 3 --out shapes.bin
     mm-ai-train predict-image --model shapes.bin --input test.pgm
 ";
 
@@ -561,13 +610,20 @@ USAGE:
 DATA: one numeric column (header optional), or pick a column with
 --column <name>. --model mlp (default) is a window MLP; --model gru
 is a single-layer GRU read one value per step (BPTT, slower).
-Both: last --window values predict next --horizon (univariate,
-no prediction intervals). Validation is the most recent segment;
-MAE/RMSE are compared with a naive last-value baseline.
+Both: last --window values predict next --horizon (no prediction
+intervals). Validation is the most recent segment; MAE/RMSE are
+compared with a naive last-value baseline.
+
+Multivariate: --columns a,b,c --target a reads several columns; the
+model sees the last --window steps of every column and predicts the
+next --horizon values of the target column ONLY (the other columns
+are inputs, not forecast). Column names are stored in the GGUF.
 
 OPTIONS:
     --data <path>     CSV file [required]
     --column <name>   Numeric column name (multi-column CSV)
+    --columns <names> Multivariate input columns, comma-separated
+    --target <name>   Multivariate target column (one of --columns)
     --out <path>      GGUF model file [default: forecast-model.gguf]
     --window <n>      Past values per input [default: 24]
     --horizon <n>     Future values to predict [default: 6]
@@ -580,6 +636,7 @@ OPTIONS:
 EXAMPLE:
     mm-ai-train train-forecast --data sales.csv --column sales --out sales.gguf
     mm-ai-train train-forecast --data sales.csv --model gru --out sales-gru.gguf
+    mm-ai-train train-forecast --data sales.csv --columns sales,temp,rain --target sales --out sales-multi.gguf
     mm-ai-train predict-forecast --model sales.gguf --data sales.csv --column sales
 ";
 
@@ -593,15 +650,21 @@ USAGE:
 
 --input takes the most recent values (at least the model's window),
 comma-separated. --data reads the series from CSV and uses its tail.
+A multivariate model (trained with --columns) needs --data: the CSV
+must carry the model's stored columns (or name them with --columns);
+--input alone cannot supply several columns.
 
 OPTIONS:
     --model <path>   Forecast GGUF from `train-forecast` [required]
-    --input <vals>   Recent values, comma-separated
+    --input <vals>   Recent values, comma-separated (univariate only)
     --data <path>    CSV file to take recent values from
-    --column <name>  Numeric column name for --data
+    --column <name>  Numeric column name for --data (univariate)
+    --columns <names> Column names for --data (multivariate;
+                      default: the model's stored columns)
 
 EXAMPLE:
     mm-ai-train predict-forecast --model sales.gguf --input \"10,12,11,13\"
+    mm-ai-train predict-forecast --model sales-multi.gguf --data sales.csv
 ";
 
 const TABLES_HELP: &str = "\
@@ -844,6 +907,10 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{TRAIN_HELP}");
             Ok(())
         }
+        "tune" if wants_help => {
+            print!("{TUNE_HELP}");
+            Ok(())
+        }
         "train-text" if wants_help => {
             print!("{TRAIN_TEXT_HELP}");
             Ok(())
@@ -929,6 +996,7 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             Ok(())
         }
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
+        "tune" => cmd_tune(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
@@ -1087,6 +1155,303 @@ fn split_list(raw: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Extract a boolean flag (`--name`, `--name=true/false`) from raw
+/// args before [`parse_options`], which expects every flag to carry
+/// a value. Returns (present-and-true, remaining args).
+fn extract_bool_flag(
+    args: &[String],
+    name: &str,
+) -> std::result::Result<(bool, Vec<String>), String> {
+    let mut present = false;
+    let mut rest = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == &format!("--{name}") {
+            present = true;
+        } else if let Some(value) = arg.strip_prefix(&format!("--{name}=")) {
+            present = match value {
+                "true" | "yes" | "1" => true,
+                "false" | "no" | "0" => false,
+                other => return Err(format!("--{name} takes true or false, got {other:?}")),
+            };
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((present, rest))
+}
+
+// -------------------------------------------------------------------- tune
+
+fn cmd_tune(args: &[String]) -> Result<()> {
+    let (log_uniform_lr, args) =
+        extract_bool_flag(args, "log-uniform-lr").map_err(to_engine_error)?;
+    let options = parse_options(
+        &args,
+        &[
+            "data",
+            "label",
+            "task",
+            "search",
+            "trials",
+            "lrs",
+            "hidden",
+            "epochs",
+            "val-fraction",
+            "seed",
+            "batch-size",
+            "lr-range",
+            "activation",
+            "out",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let label = required(&options, "label")
+        .map_err(to_engine_error)?
+        .to_string();
+    let regression = match options.get("task").map(|s| s.as_str()) {
+        None | Some("classification") => false,
+        Some("regression") => true,
+        Some(other) => {
+            return Err(to_engine_error(format!(
+                "unknown --task {other:?} (use classification or regression)"
+            )))
+        }
+    };
+    let extension = Path::new(&data_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension != "csv" {
+        return Err(to_engine_error(format!(
+            "tune reads CSV data; {data_path:?} is not a .csv file \
+             (use `train` for JSONL/SQLite)"
+        )));
+    }
+    // Reuse the train CSV loader: for regression the --label value
+    // names the target column(s).
+    let mut load_options = options.clone();
+    if regression {
+        load_options.insert("target".to_string(), label.clone());
+    }
+    let (dataset, feature_names, label_name, class_names) =
+        load_csv(&data_path, &load_options, regression)?;
+    let output_names: Vec<String> = if regression {
+        split_list(&label_name)
+    } else {
+        Vec::new()
+    };
+
+    // Same standardization as `train`: tune on standardized data and
+    // carry the stats into the saved model file.
+    let (mean, std) = standardization_stats(dataset.inputs());
+    let (target_mean, target_std) = if regression {
+        standardization_stats(dataset.targets())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let standardized = standardize_dataset(&dataset, &mean, &std, &target_mean, &target_std)?;
+
+    let parse_list = |key: &str, default: &str| -> Vec<String> {
+        split_list(options.get(key).map(|s| s.as_str()).unwrap_or(default))
+    };
+    let lrs: Vec<f32> = parse_list("lrs", "0.001,0.01,0.05")
+        .iter()
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|_| to_engine_error(format!("--lrs value {s:?} is not a number")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let hidden_sizes: Vec<usize> = parse_list("hidden", "16,32")
+        .iter()
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| to_engine_error(format!("--hidden value {s:?} is not a size")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let epochs_list: Vec<usize> = parse_list("epochs", "50")
+        .iter()
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| to_engine_error(format!("--epochs value {s:?} is not a count")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let lr_range = match options.get("lr-range") {
+        Some(raw) => {
+            let parts = split_list(raw);
+            if parts.len() != 2 {
+                return Err(to_engine_error(format!(
+                    "--lr-range needs two values lo,hi, got {raw:?}"
+                )));
+            }
+            let lo: f32 = parts[0].parse().map_err(|_| {
+                to_engine_error(format!("--lr-range value {:?} is not a number", parts[0]))
+            })?;
+            let hi: f32 = parts[1].parse().map_err(|_| {
+                to_engine_error(format!("--lr-range value {:?} is not a number", parts[1]))
+            })?;
+            Some((lo, hi))
+        }
+        None => None,
+    };
+    let search = match options.get("search").map(|s| s.as_str()) {
+        None => SearchKind::Grid,
+        Some(name) => SearchKind::from_name(name).ok_or_else(|| {
+            to_engine_error(format!("unknown --search {name:?} (use grid or random)"))
+        })?,
+    };
+    let activation = Activation::from_name(
+        options
+            .get("activation")
+            .map(|s| s.as_str())
+            .unwrap_or("relu"),
+    )
+    .ok_or_else(|| to_engine_error("unknown --activation (use relu, tanh or sigmoid)".into()))?;
+    let config = TuneConfig {
+        search,
+        lrs,
+        hidden_sizes,
+        epochs_list,
+        trials: parse_or(&options, "trials", 20).map_err(to_engine_error)?,
+        seed: parse_or(&options, "seed", 42).map_err(to_engine_error)?,
+        val_fraction: parse_or(&options, "val-fraction", 0.2).map_err(to_engine_error)?,
+        batch_size: parse_or(&options, "batch-size", 32).map_err(to_engine_error)?,
+        activation,
+        log_uniform_lr,
+        lr_range,
+    };
+    let out_path = options
+        .get("out")
+        .cloned()
+        .unwrap_or_else(|| "model.bin".to_string());
+
+    println!("data: {data_path} ({} samples)", dataset.len());
+    println!("features: {}", feature_names.join(", "));
+    if regression {
+        println!("task: regression (target: {label_name})");
+    } else {
+        println!(
+            "task: classification (label: {label_name}, classes: {})",
+            class_names.join(", ")
+        );
+    }
+    println!(
+        "search: {} (seed {}, validation fraction {})",
+        config.search.name(),
+        config.seed,
+        config.val_fraction
+    );
+
+    let result = tune_mlp(&standardized, &config)?;
+    println!(
+        "split: {} train / {} validation samples",
+        result.train_size, result.val_size
+    );
+    println!(
+        "{:>5}  {:>10}  {:>6}  {:>6}  {:>14}  {:>12}",
+        "trial",
+        "lr",
+        "hidden",
+        "epochs",
+        result.metric.name(),
+        "train_loss"
+    );
+    for trial in &result.trials {
+        let marker = if trial.index == result.best.index {
+            " *"
+        } else {
+            ""
+        };
+        println!(
+            "{:>5}  {:>10.6}  {:>6}  {:>6}  {:>14.6}  {:>12.6}{marker}",
+            trial.index,
+            trial.params.lr,
+            trial.params.hidden,
+            trial.params.epochs,
+            trial.val_metric,
+            trial.train_loss
+        );
+    }
+    let best = result.best_params();
+    println!(
+        "best: lr={} hidden={} epochs={} {}={:.6} (trial {})",
+        best.lr,
+        best.hidden,
+        best.epochs,
+        result.metric.name(),
+        result.best_val_metric(),
+        result.best.index
+    );
+
+    // Retrain the winner on ALL rows, exactly like `train` saves.
+    let (model, final_loss) = train_with_params(
+        &standardized,
+        &best,
+        config.batch_size,
+        config.activation,
+        config.seed,
+    )?;
+    let flat_inputs: Vec<f32> = standardized.inputs().iter().flatten().copied().collect();
+    let (final_accuracy, metric_line) = if regression {
+        let raw_preds = model.predict(&flat_inputs, standardized.len())?;
+        let out_dim = standardized.target_dim();
+        let preds: Vec<f32> = raw_preds
+            .chunks(out_dim)
+            .flat_map(|chunk| {
+                chunk
+                    .iter()
+                    .zip(&target_mean)
+                    .zip(&target_std)
+                    .map(|((v, m), s)| v * s + m)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let targets: Vec<f32> = dataset.targets().iter().flatten().copied().collect();
+        let mse = preds
+            .iter()
+            .zip(&targets)
+            .map(|(p, t)| (p - t) * (p - t))
+            .sum::<f32>()
+            / targets.len() as f32;
+        (None, format!("final train RMSE: {:.6}", mse.sqrt()))
+    } else {
+        let acc = accuracy(&model, &flat_inputs, standardized.labels())? as f64;
+        (
+            Some(acc),
+            format!("final train accuracy: {:.1}%", acc * 100.0),
+        )
+    };
+    println!("retrained best on all {} samples", standardized.len());
+    println!(
+        "model: MLP {:?} activation={}",
+        model.sizes(),
+        activation.name()
+    );
+    println!("{metric_line}");
+    let model_file = ModelFile {
+        sizes: model.sizes(),
+        activation,
+        classification: !regression,
+        feature_names,
+        label_name,
+        class_names,
+        output_names,
+        mean,
+        std,
+        target_mean,
+        target_std,
+        final_loss,
+        final_accuracy,
+        params: model.params().to_vec(),
+    };
+    save_model_any(&out_path, &model_file)?;
+    println!("saved model to {out_path}");
+    Ok(())
 }
 
 // ------------------------------------------------------------------- train
@@ -2336,11 +2701,18 @@ fn cmd_inspect(args: &[String]) -> Result<()> {
             println!("model file: {model_path}");
             println!("task: forecasting ({})", model.model.kind().name());
             println!(
-                "architecture: window {} -> hidden sizes {:?} -> horizon {}",
+                "architecture: window {} -> sizes {:?} -> horizon {}",
                 model.model.window(),
                 model.model.sizes(),
                 model.model.horizon()
             );
+            if model.model.is_multivariate() {
+                println!(
+                    "columns: {} (target: {})",
+                    model.model.column_names().join(", "),
+                    model.model.target_name().unwrap_or("?")
+                );
+            }
             println!("trained on: {} points", model.train_points);
             println!(
                 "validation MAE: {:.4}  RMSE: {:.4} (naive MAE: {:.4})",
@@ -3544,8 +3916,9 @@ fn split_dataset(
 }
 
 fn cmd_train_image(args: &[String]) -> Result<()> {
+    let (augment_flag, args) = extract_bool_flag(args, "augment").map_err(to_engine_error)?;
     let options = parse_options_with_config(
-        args,
+        &args,
         "train-image",
         &[
             "data",
@@ -3558,9 +3931,20 @@ fn cmd_train_image(args: &[String]) -> Result<()> {
             "lr",
             "batch",
             "seed",
+            "augment",
+            "aug-copies",
         ],
     )
     .map_err(to_engine_error)?;
+    let augment_flag = augment_flag
+        || matches!(
+            options.get("augment").map(|s| s.as_str()),
+            Some("true" | "yes" | "1")
+        );
+    let aug_copies: Option<usize> = match options.get("aug-copies") {
+        Some(_) => Some(parse_or(&options, "aug-copies", 3).map_err(to_engine_error)?),
+        None => None,
+    };
     let data_path = required(&options, "data")
         .map_err(to_engine_error)?
         .to_string();
@@ -3634,6 +4018,26 @@ fn cmd_train_image(args: &[String]) -> Result<()> {
             train_set.len()
         ),
     }
+    // Augmentation expands the TRAINING split only, after the split,
+    // so validation accuracy stays measured on real, unseen images.
+    let train_set = if augment_flag || aug_copies.is_some() {
+        let copies = aug_copies.unwrap_or(3);
+        let config = AugmentConfig {
+            copies_per_image: copies,
+            seed,
+            ..AugmentConfig::default()
+        };
+        let expanded = augment_dataset(&train_set, &config)?;
+        println!(
+            "augmentation: {} train images -> {} ({} augmented copies per image; validation untouched)",
+            train_set.len(),
+            expanded.len(),
+            copies
+        );
+        expanded
+    } else {
+        train_set
+    };
 
     let config = CnnConfig {
         input_size: size,
@@ -4070,7 +4474,8 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
     let options = parse_options(
         args,
         &[
-            "data", "out", "window", "horizon", "epochs", "hidden", "lr", "seed", "column", "model",
+            "data", "out", "window", "horizon", "epochs", "hidden", "lr", "seed", "column",
+            "columns", "target", "model",
         ],
     )
     .map_err(to_engine_error)?;
@@ -4101,18 +4506,70 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
         mm_ai_train_engine::forecast::ForecastKind::Mlp => parse_hidden(&options, &[64, 32])?,
     };
     let text = std::fs::read_to_string(&data_path)?;
-    let series = mm_ai_train_engine::forecast::parse_series_csv(
-        &text,
-        options.get("column").map(|s| s.as_str()),
-    )?;
-    println!(
-        "data: {data_path} ({} points, model {}, window {window}, horizon {horizon})",
-        series.len(),
-        kind.name()
-    );
-    let (model, report) = mm_ai_train_engine::forecast::ForecastModel::train_with_kind(
-        kind, &series, window, horizon, &hidden, epochs, lr, seed,
-    )?;
+    // Multivariate (--columns a,b,c --target a) or the legacy
+    // univariate path, unchanged. `series` is the target column in
+    // both cases (for the next-values forecast print + train_points).
+    let columns: Vec<String> = match options.get("columns") {
+        Some(raw) => split_list(raw),
+        None => Vec::new(),
+    };
+    let (model, report, series) = if !columns.is_empty() {
+        if options.contains_key("column") {
+            return Err(to_engine_error(
+                "--column is univariate; use --columns a,b,c --target a for multivariate".into(),
+            ));
+        }
+        let target = required(&options, "target").map_err(to_engine_error)?;
+        let target_idx = columns.iter().position(|c| c == target).ok_or_else(|| {
+            to_engine_error(format!(
+                "--target {target:?} is not one of --columns {}",
+                columns.join(",")
+            ))
+        })?;
+        let refs: Vec<&str> = columns.iter().map(|s| s.as_str()).collect();
+        let multi = mm_ai_train_engine::forecast::parse_series_csv_multi(&text, &refs)?;
+        let points = multi.first().map_or(0, |c| c.len());
+        println!(
+            "data: {data_path} ({points} points, columns {}, target {target}, model {}, window {window}, horizon {horizon})",
+            columns.join(", "),
+            kind.name()
+        );
+        let (mut model, report) =
+            mm_ai_train_engine::forecast::ForecastModel::train_multi_with_kind(
+                kind, &multi, target_idx, window, horizon, &hidden, epochs, lr, seed,
+            )?;
+        model.set_column_names(columns.clone())?;
+        let forecast = model.predict_multi_columns(&multi)?;
+        println!(
+            "next {horizon} forecast ({target}): [{}]",
+            forecast
+                .iter()
+                .map(|v| format!("{v:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        (model, report, multi[target_idx].clone())
+    } else {
+        if options.contains_key("target") {
+            return Err(to_engine_error(
+                "--target needs --columns a,b,c (multivariate);                  use --column for a single column"
+                    .into(),
+            ));
+        }
+        let series = mm_ai_train_engine::forecast::parse_series_csv(
+            &text,
+            options.get("column").map(|s| s.as_str()),
+        )?;
+        println!(
+            "data: {data_path} ({} points, model {}, window {window}, horizon {horizon})",
+            series.len(),
+            kind.name()
+        );
+        let (model, report) = mm_ai_train_engine::forecast::ForecastModel::train_with_kind(
+            kind, &series, window, horizon, &hidden, epochs, lr, seed,
+        )?;
+        (model, report, series)
+    };
     println!("final train loss: {:.6}", report.final_loss);
     println!("train MAE: {:.4}", report.train_mae);
     println!(
@@ -4128,15 +4585,17 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
     } else {
         println!("note: model does not beat the naive baseline yet; try more data/epochs");
     }
-    let forecast = model.predict(&series)?;
-    println!(
-        "next {horizon} forecast: [{}]",
-        forecast
-            .iter()
-            .map(|v| format!("{v:.4}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    if !model.is_multivariate() {
+        let forecast = model.predict(&series)?;
+        println!(
+            "next {horizon} forecast: [{}]",
+            forecast
+                .iter()
+                .map(|v| format!("{v:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     let model_file = mm_ai_train_engine::checkpoint::ForecastModelFile {
         model,
         val_mae: report.val_mae as f64,
@@ -4151,8 +4610,8 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
 }
 
 fn cmd_predict_forecast(args: &[String]) -> Result<()> {
-    let options =
-        parse_options(args, &["model", "input", "data", "column"]).map_err(to_engine_error)?;
+    let options = parse_options(args, &["model", "input", "data", "column", "columns"])
+        .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let file = match load_any_model(model_path)? {
         AnyModelFile::Forecast(file) => file,
@@ -4162,27 +4621,63 @@ fn cmd_predict_forecast(args: &[String]) -> Result<()> {
             )))
         }
     };
-    let recent: Vec<f32> = if let Some(input) = options.get("input") {
-        input
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .map(|v| {
-                v.parse::<f32>()
-                    .map_err(|_| to_engine_error(format!("--input value {v:?} is not a number")))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else if let Some(data_path) = options.get("data") {
+    let forecast = if file.model.is_multivariate() {
+        // Multivariate: --data CSV carrying the model's stored
+        // columns (or --columns to name them in the file).
+        if options.contains_key("input") || options.contains_key("column") {
+            return Err(to_engine_error(format!(
+                "this is a multivariate forecast model (columns {}, target {});                  predict with --data <file.csv> carrying those columns",
+                file.model.column_names().join(", "),
+                file.model.target_name().unwrap_or("?")
+            )));
+        }
+        let data_path = required(&options, "data").map_err(to_engine_error)?;
+        let columns: Vec<String> = match options.get("columns") {
+            Some(raw) => split_list(raw),
+            None => file.model.column_names().to_vec(),
+        };
+        if columns.len() != file.model.n_columns() {
+            return Err(to_engine_error(format!(
+                "--columns has {} name(s) but the model takes {} columns ({})",
+                columns.len(),
+                file.model.n_columns(),
+                file.model.column_names().join(", ")
+            )));
+        }
         let text = std::fs::read_to_string(data_path)?;
-        mm_ai_train_engine::forecast::parse_series_csv(
-            &text,
-            options.get("column").map(|s| s.as_str()),
-        )?
+        let refs: Vec<&str> = columns.iter().map(|s| s.as_str()).collect();
+        let multi = mm_ai_train_engine::forecast::parse_series_csv_multi(&text, &refs)?;
+        file.model.predict_multi_columns(&multi)?
     } else {
-        return Err(to_engine_error(
-            "predict-forecast needs --input \"v1,v2,...\" or --data <file.csv>".into(),
-        ));
+        if options.contains_key("columns") {
+            return Err(to_engine_error(
+                "--columns is for multivariate models; this model is univariate                  (use --column or --input)"
+                    .into(),
+            ));
+        }
+        let recent: Vec<f32> = if let Some(input) = options.get("input") {
+            input
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(|v| {
+                    v.parse::<f32>().map_err(|_| {
+                        to_engine_error(format!("--input value {v:?} is not a number"))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else if let Some(data_path) = options.get("data") {
+            let text = std::fs::read_to_string(data_path)?;
+            mm_ai_train_engine::forecast::parse_series_csv(
+                &text,
+                options.get("column").map(|s| s.as_str()),
+            )?
+        } else {
+            return Err(to_engine_error(
+                "predict-forecast needs --input \"v1,v2,...\" or --data <file.csv>".into(),
+            ));
+        };
+        file.model.predict(&recent)?
     };
-    let forecast = file.model.predict(&recent)?;
     println!(
         "forecast (next {} values): [{}]",
         forecast.len(),

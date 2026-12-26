@@ -1,7 +1,8 @@
 /// Mm AI Train Engine app: Train page + Bot page.
 ///
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
-/// (see trainer.dart); Text Q&A mode trains a tiny GPT through the
+/// (see trainer.dart), with an optional Tune search through the
+/// Rust engine (`mmte_tune_json`); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
 /// Image mode trains a tiny CNN on labelled image classes
 /// (`mmte_train_image_json`), Audio mode trains a classifier on
@@ -170,6 +171,7 @@ class MmApp extends StatefulWidget {
     this.pickAudioFiles = pickAudioFilesWithFilePicker,
     this.forecastTrainRunner,
     this.forecastEngine,
+    this.tuneRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -212,6 +214,13 @@ class MmApp extends StatefulWidget {
   final AudioFilesPicker pickAudioFiles;
   final ForecastTrainRunner? forecastTrainRunner;
   final ForecastEngine? forecastEngine;
+
+  /// Injectable CSV tune search runner for tests. Null means:
+  /// search with the Rust engine in a background isolate when
+  /// its native library loaded with `mmte_tune_json`, else the
+  /// Train page says tune needs a newer build and normal CSV
+  /// training keeps working.
+  final TuneRunner? tuneRunner;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -285,6 +294,7 @@ class _MmAppState extends State<MmApp> {
         pickAudioFiles: widget.pickAudioFiles,
         forecastTrainRunner: widget.forecastTrainRunner,
         forecastEngine: widget.forecastEngine,
+        tuneRunner: widget.tuneRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -312,6 +322,7 @@ class HomePage extends StatefulWidget {
     this.pickAudioFiles = pickAudioFilesWithFilePicker,
     this.forecastTrainRunner,
     this.forecastEngine,
+    this.tuneRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -341,6 +352,7 @@ class HomePage extends StatefulWidget {
   final AudioFilesPicker pickAudioFiles;
   final ForecastTrainRunner? forecastTrainRunner;
   final ForecastEngine? forecastEngine;
+  final TuneRunner? tuneRunner;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -527,6 +539,7 @@ class _HomePageState extends State<HomePage> {
         audioTrainRunner: widget.audioTrainRunner,
         pickAudioFiles: widget.pickAudioFiles,
         forecastTrainRunner: widget.forecastTrainRunner,
+        tuneRunner: widget.tuneRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
@@ -666,6 +679,8 @@ class TrainPage extends StatefulWidget {
     this.pickAudioFiles = pickAudioFilesWithFilePicker,
     this.forecastTrainRunner,
     this.forecastTrainAvailable,
+    this.tuneRunner,
+    this.tuneAvailable,
     this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
@@ -740,6 +755,17 @@ class TrainPage extends StatefulWidget {
   /// loaded with `mmte_train_forecast_json`.
   final bool? forecastTrainAvailable;
 
+  /// CSV tune search runner; null = the Rust engine in a
+  /// background isolate ([tuneInIsolate]). Injectable for
+  /// widget tests.
+  final TuneRunner? tuneRunner;
+
+  /// Override for whether tune is available; null = available
+  /// when a runner is injected or the Rust library loaded with
+  /// `mmte_tune_json`. Tests use this to show the
+  /// no-Rust-engine fallback deterministically.
+  final bool? tuneAvailable;
+
   /// Model library storage: "Save to library" and file saves
   /// (JSON/GGUF) add the trained model here. Injectable for tests.
   final LibraryStoreLoader libraryStoreLoader;
@@ -767,6 +793,13 @@ class _TrainPageState extends State<TrainPage> {
   final List<EpochResult> _history = [];
   MmModel? _trainedModel;
   String? _trainError;
+
+  // CSV tune search state (Rust `mmte_tune_json`).
+  bool _tuneEnabled = false;
+  final _tuneTrialsController = TextEditingController(text: '12');
+  bool _tuneTraining = false;
+  RustTuneResult? _tuneResult;
+  String? _tuneError;
 
   // Text Q&A mode state.
   _TrainMode _mode = _TrainMode.csv;
@@ -815,6 +848,8 @@ class _TrainPageState extends State<TrainPage> {
   final _forecastModelNameController = TextEditingController(
     text: 'My forecast model',
   );
+  final _forecastTargetController = TextEditingController();
+  final _forecastExtraColumnsController = TextEditingController();
   String _forecastModelKind = 'mlp';
   bool _forecastTraining = false;
   RustForecastTrainResult? _forecastTrainResult;
@@ -852,6 +887,12 @@ class _TrainPageState extends State<TrainPage> {
   ForecastTrainRunner get _forecastTrainRunner =>
       widget.forecastTrainRunner ?? trainForecastInIsolate;
 
+  bool get _tuneAvailable =>
+      widget.tuneAvailable ??
+      (widget.tuneRunner != null || (RustEngine.tryLoad()?.canTune ?? false));
+
+  TuneRunner get _tuneRunner => widget.tuneRunner ?? tuneInIsolate;
+
   @override
   void dispose() {
     for (final c in [
@@ -871,6 +912,9 @@ class _TrainPageState extends State<TrainPage> {
       _forecastHorizonController,
       _forecastEpochsController,
       _forecastModelNameController,
+      _forecastTargetController,
+      _forecastExtraColumnsController,
+      _tuneTrialsController,
     ]) {
       c.dispose();
     }
@@ -945,6 +989,8 @@ class _TrainPageState extends State<TrainPage> {
       _history.clear();
       _trainedModel = null;
       _trainError = null;
+      _tuneResult = null;
+      _tuneError = null;
     });
     try {
       final trainer = Trainer.fromCsv(
@@ -988,6 +1034,156 @@ class _TrainPageState extends State<TrainPage> {
       if (mounted) setState(() => _trainError = e.toString());
     } finally {
       if (mounted) setState(() => _training = false);
+    }
+  }
+
+  /// Tune search (`mmte_tune_json`): random search over
+  /// lr/hidden/epochs on the pasted CSV, in a background
+  /// isolate. No Dart fallback — without the Rust engine the
+  /// toggle card already explained, and a failure here shows
+  /// the engine's own error after a MY+EN prefix.
+  Future<void> _trainTune() async {
+    final label = _labelColumn;
+    final trials = int.tryParse(_tuneTrialsController.text.trim());
+    String? error;
+    if (_table == null || label == null) {
+      error =
+          'CSV data အရင် ထည့်ပါ။ '
+          'Paste CSV data (with a header row) first.';
+    } else if (trials == null || trials < 1 || trials > 100) {
+      error =
+          'Trials က 1 ကနေ 100 အတွင်း ဖြစ်ရပါမယ်။ '
+          'Trials must be between 1 and 100.';
+    }
+    if (error != null) {
+      setState(() => _tuneError = error);
+      return;
+    }
+    setState(() {
+      _tuneTraining = true;
+      _tuneResult = null;
+      _tuneError = null;
+      _trainedModel = null;
+      _trainError = null;
+    });
+    RustTuneResult result;
+    try {
+      result = await _tuneRunner(
+        encodeTuneRequest(
+          csv: _csvController.text,
+          label: label!,
+          search: 'random',
+          trials: trials!,
+          seed: 42,
+        ),
+      );
+    } catch (e) {
+      result = RustTuneResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _tuneTraining = false;
+      if (result.ok) {
+        _tuneResult = result;
+      } else {
+        _tuneError =
+            'Tune မရပါ။ Could not tune: ${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  Future<void> _saveTuneGguf() async {
+    final bytes = _tuneResult?.ggufBytes;
+    if (bytes == null) return;
+    final fileName = '${_suggestedBaseName()}.gguf';
+    final String? savedPath;
+    try {
+      savedPath = await widget.saveBytesFile(fileName: fileName, bytes: bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not save GGUF file: $e')));
+      }
+      return;
+    }
+    if (savedPath == null || !mounted) return; // cancelled: change nothing
+    final modelJson = _tuneResult?.modelJson;
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'gguf',
+      bytes: bytes,
+      companionJsonBytes: modelJson == null
+          ? null
+          : Uint8List.fromList(utf8.encode(modelJson)),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved model GGUF to $savedPath${_librarySuffix(added)}'),
+      ),
+    );
+  }
+
+  Future<void> _saveTuneToLibrary() async {
+    final bytes = _tuneResult?.ggufBytes;
+    if (bytes == null) return;
+    final modelJson = _tuneResult?.modelJson;
+    final added = await _addToLibrary(
+      name: _modelNameController.text,
+      kind: SavedModelKind.mlp,
+      format: 'gguf',
+      bytes: bytes,
+      companionJsonBytes: modelJson == null
+          ? null
+          : Uint8List.fromList(utf8.encode(modelJson)),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          added
+              ? 'Library ထဲ သိမ်းပြီးပါပြီ။ Saved "${_modelNameController.text}" to the library.'
+              : 'Library ထဲ မသိမ်းရပါ။ Could not save to the library.',
+        ),
+      ),
+    );
+  }
+
+  /// Use the tuned model in the Bot MLP flow. That flow runs
+  /// the model JSON, so it needs the reply's `model_json`;
+  /// without it, say so honestly instead of faking a bot model
+  /// from the GGUF (Save GGUF / library still work).
+  void _useTunedInBot() {
+    final modelJson = _tuneResult?.modelJson;
+    if (modelJson == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 6),
+          content: Text(
+            'ဒီ engine reply မှာ model JSON မပါလို့ Bot မှာ သုံးမရသေးပါ — '
+            'GGUF အဖြစ် သိမ်းထားနိုင်ပါတယ်။ '
+            'This engine reply carried no model JSON, so the Bot '
+            'cannot run the tuned model yet — Save GGUF still works.',
+          ),
+        ),
+      );
+      return;
+    }
+    try {
+      widget.onUseInBot(
+        MmModel.fromJsonString(modelJson),
+        _modelNameController.text,
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Bot မှာ သုံးမရပါ။ Could not use the tuned model in Bot: $e',
+          ),
+        ),
+      );
     }
   }
 
@@ -2290,9 +2486,32 @@ class _TrainPageState extends State<TrainPage> {
   void _loadSampleSeries() {
     setState(() {
       _forecastSeriesController.text = _sampleSeries;
+      // The sample is a single series; clear the column fields
+      // so it stays a valid univariate paste.
+      _forecastTargetController.clear();
+      _forecastExtraColumnsController.clear();
       _forecastTrainResult = null;
       _forecastTrainError = null;
     });
+  }
+
+  /// Forecast columns from the target/extra fields, or the
+  /// error to show. Empty list = univariate (legacy) training.
+  (List<String>, String?) _forecastColumns() {
+    try {
+      return (
+        buildForecastColumns(
+          target: _forecastTargetController.text,
+          extraColumns: _forecastExtraColumnsController.text,
+        ),
+        null,
+      );
+    } on FormatException catch (e) {
+      return (
+        const [],
+        'Column နာမည်တွေ စစ်ပါ။ Check the column names: ${e.message}',
+      );
+    }
   }
 
   /// Numbers from the pasted series: comma/space/newline
@@ -2312,33 +2531,60 @@ class _TrainPageState extends State<TrainPage> {
   }
 
   Future<void> _trainForecast() async {
-    final (series, badToken) = _parseSeries();
     final window = int.tryParse(_forecastWindowController.text.trim());
     final horizon = int.tryParse(_forecastHorizonController.text.trim());
     final epochs = int.tryParse(_forecastEpochsController.text.trim());
-    String? error;
-    if (badToken != null) {
-      error =
-          '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
-          '"$badToken" is not a number — paste numbers separated '
-          'by commas, spaces or new lines.';
-    } else if (series == null || series.isEmpty) {
-      error =
-          'ကိန်းဂဏန်းတွေ အရင် ထည့်ပါ။ '
-          'Paste a series of numbers first, or load the sample.';
-    } else if (window == null || window < 1) {
+    final (columns, columnsError) = _forecastColumns();
+    final multivariate = columns.length > 1;
+    List<double> series = const [];
+    List<List<double>> rows = const [];
+    String? error = columnsError;
+    if (error == null && multivariate) {
+      try {
+        rows = parseForecastRows(
+          _forecastSeriesController.text,
+          columnCount: columns.length,
+          columns: columns,
+        );
+      } on FormatException catch (e) {
+        error = 'Row တွေ စစ်ပါ။ Check the rows: ${e.message}';
+      }
+      if (error == null && rows.isEmpty) {
+        error =
+            'Row တွေ အရင် ထည့်ပါ။ '
+            'Paste one row per line first '
+            '(${columns.join(', ')} values per row).';
+      }
+    } else if (error == null) {
+      final (parsed, badToken) = _parseSeries();
+      if (badToken != null) {
+        error =
+            '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
+            '"$badToken" is not a number — paste numbers separated '
+            'by commas, spaces or new lines.';
+      } else if (parsed == null || parsed.isEmpty) {
+        error =
+            'ကိန်းဂဏန်းတွေ အရင် ထည့်ပါ။ '
+            'Paste a series of numbers first, or load the sample.';
+      } else {
+        series = parsed;
+      }
+    }
+    final points = multivariate ? rows.length : series.length;
+    if (error == null && (window == null || window < 1)) {
       error = 'Window က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ Window must be 1 or more.';
-    } else if (horizon == null || horizon < 1) {
+    } else if (error == null && (horizon == null || horizon < 1)) {
       error = 'Horizon က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ Horizon must be 1 or more.';
-    } else if (epochs == null || epochs < 1) {
+    } else if (error == null && (epochs == null || epochs < 1)) {
       error = 'Epochs က 1 နှင့်အထက် ဖြစ်ရပါမယ်။ Epochs must be 1 or more.';
-    } else if (series.length <= window + horizon) {
+    } else if (error == null && points <= window! + horizon!) {
       error =
-          'ကိန်းဂဏန်း ${series.length} ခုက window $window + horizon '
-          '$horizon အတွက် မလုံလောက်ပါ။ '
-          '${series.length} values is not enough for window '
-          '$window + horizon $horizon — paste more values or use '
-          'a smaller window/horizon.';
+          '${multivariate ? 'Row' : 'ကိန်းဂဏန်း'} $points ခုက window '
+          '$window + horizon $horizon အတွက် မလုံလောက်ပါ။ '
+          '$points ${multivariate ? 'rows' : 'values'} is not enough '
+          'for window $window + horizon $horizon — paste more '
+          '${multivariate ? 'rows' : 'values'} or use a smaller '
+          'window/horizon.';
     }
     if (error != null) {
       setState(() => _forecastTrainError = error);
@@ -2355,13 +2601,31 @@ class _TrainPageState extends State<TrainPage> {
       // native training never blocks the UI.
       result = await _forecastTrainRunner(
         encodeForecastTrainRequest(
-          series: series!,
+          series: series,
+          rows: rows,
+          columns: columns,
+          target: columns.isEmpty ? null : columns.first,
           window: window!,
           horizon: horizon!,
           epochs: epochs!,
           model: _forecastModelKind,
         ),
       );
+      // An older engine build may ignore columns/target and
+      // train a univariate model; its reply echoes no columns.
+      // Never present that as the requested column model.
+      if (result.ok &&
+          columns.isNotEmpty &&
+          (result.columns.join(',') != columns.join(',') ||
+              result.target != columns.first)) {
+        result = RustForecastTrainResult.failure(
+          'this Rust engine build does not support forecast '
+          'columns yet (it did not echo columns '
+          '${columns.join(', ')}); update the app/engine, or '
+          'clear the target/extra column fields to train a '
+          'single series',
+        );
+      }
     } catch (e) {
       result = RustForecastTrainResult.failure('$e');
     }
@@ -2441,8 +2705,21 @@ class _TrainPageState extends State<TrainPage> {
   Widget _buildForecastTrain(BuildContext context) {
     final available = _forecastTrainAvailable;
     final result = _forecastTrainResult;
+    final (columns, _) = _forecastColumns();
+    final multivariate = columns.length > 1;
     final (series, _) = _parseSeries();
-    final count = series?.length ?? 0;
+    var count = series?.length ?? 0;
+    if (multivariate) {
+      try {
+        count = parseForecastRows(
+          _forecastSeriesController.text,
+          columnCount: columns.length,
+          columns: columns,
+        ).length;
+      } on FormatException {
+        count = 0;
+      }
+    }
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -2496,7 +2773,8 @@ class _TrainPageState extends State<TrainPage> {
               icon: const Icon(Icons.dataset),
               label: const Text('Load sample series'),
             ),
-            if (count > 0) Text('$count value(s)'),
+            if (count > 0)
+              Text(multivariate ? '$count row(s)' : '$count value(s)'),
           ],
         ),
         const SizedBox(height: 12),
@@ -2504,13 +2782,61 @@ class _TrainPageState extends State<TrainPage> {
           controller: _forecastSeriesController,
           maxLines: 6,
           enabled: !_forecastTraining,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Series (numbers, comma/space/newline separated)',
-            hintText: '12, 15, 14, 18, 22, …',
-            border: OutlineInputBorder(),
+          keyboardType: multivariate
+              ? TextInputType.multiline
+              : TextInputType.number,
+          decoration: InputDecoration(
+            labelText: multivariate
+                ? 'Rows (one row per line: ${columns.join(', ')})'
+                : 'Series (numbers, comma/space/newline separated)',
+            hintText: multivariate
+                ? '12, 30, 2\n15, 31, 0\n14, 29, 5'
+                : '12, 15, 14, 18, 22, …',
+            border: const OutlineInputBorder(),
           ),
           onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            SizedBox(
+              width: 180,
+              child: TextField(
+                controller: _forecastTargetController,
+                enabled: !_forecastTraining,
+                decoration: const InputDecoration(
+                  labelText: 'Target column (optional)',
+                  hintText: 'sales',
+                  border: OutlineInputBorder(),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            SizedBox(
+              width: 260,
+              child: TextField(
+                controller: _forecastExtraColumnsController,
+                enabled: !_forecastTraining,
+                decoration: const InputDecoration(
+                  labelText: 'Extra columns (comma names, optional)',
+                  hintText: 'temp, rain',
+                  border: OutlineInputBorder(),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Extra column တွေ ထည့်ရင် row တစ်ကြောင်းစီမှာ '
+          'target, extra… အစဉ်အတိုင်း တန်ဖိုးတွေ ထည့်ပါ။ '
+          'Optional: with extra columns, paste one row per line '
+          'with values in target, extra… order (a header line '
+          'naming the columns also works). Leave both empty for '
+          'a single series.',
         ),
         const SizedBox(height: 12),
         Wrap(
@@ -2597,6 +2923,11 @@ class _TrainPageState extends State<TrainPage> {
                     'naive MAE ${result.naiveValMae.toStringAsFixed(4)} · '
                     'GGUF ${((result.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
                   ),
+                  if (result.columns.isNotEmpty)
+                    Text(
+                      'columns: ${result.columns.join(', ')} · '
+                      'target: ${result.target ?? result.columns.first}',
+                    ),
                   const SizedBox(height: 8),
                   Text(
                     'Forecast: '
@@ -2638,6 +2969,7 @@ class _TrainPageState extends State<TrainPage> {
   Widget _modeToggle() {
     final busy =
         _training ||
+        _tuneTraining ||
         _textTraining ||
         _imageTraining ||
         _audioTraining ||
@@ -3013,13 +3345,76 @@ class _TrainPageState extends State<TrainPage> {
             _numberField(_modelNameController, 'Model name'),
           ],
         ),
+        const SizedBox(height: 8),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Tune (search best)'),
+          subtitle: const Text(
+            'lr / hidden / epochs ကို အကောင်းဆုံး ရှာပေးပါတယ် (Rust engine)။ '
+            'Random search for the best lr / hidden / epochs '
+            'instead of the values above.',
+          ),
+          value: _tuneEnabled,
+          onChanged: (_training || _tuneTraining)
+              ? null
+              : (v) => setState(() {
+                  _tuneEnabled = v;
+                  _tuneError = null;
+                }),
+        ),
+        if (_tuneEnabled) ...[
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [_numberField(_tuneTrialsController, 'Trials')],
+          ),
+          const SizedBox(height: 8),
+          if (!_tuneAvailable)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(Icons.memory),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Tune ရန် Rust engine build လိုပါတယ်။ '
+                        'ဒီ install မှာ Rust engine မပါသေးလို့ tune '
+                        'မရသေးပါ — ပုံမှန် Train ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+                        'Tune needs the Rust engine build, which is '
+                        'not in this install yet. '
+                        'Normal Train still works.',
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
         const SizedBox(height: 16),
         Row(
           children: [
             FilledButton.icon(
-              onPressed: _table == null || _training ? null : _train,
+              onPressed: _tuneEnabled
+                  ? ((_table == null ||
+                            _tuneTraining ||
+                            _training ||
+                            !_tuneAvailable)
+                        ? null
+                        : _trainTune)
+                  : (_table == null || _training || _tuneTraining
+                        ? null
+                        : _train),
               icon: const Icon(Icons.play_arrow),
-              label: Text(_training ? 'Training…' : 'Train'),
+              label: Text(
+                _tuneEnabled
+                    ? (_tuneTraining ? 'Tuning…' : 'Run tune search')
+                    : (_training ? 'Training…' : 'Train'),
+              ),
             ),
             const SizedBox(width: 8),
             if (_training)
@@ -3038,6 +3433,82 @@ class _TrainPageState extends State<TrainPage> {
               style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
           ),
+        if (_tuneTraining) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'ဒီ device ပေါ်မှာ tune ရှာနေပါတယ်၊ စောင့်ပါ… '
+            'Searching on this device — please wait.',
+          ),
+        ],
+        if (_tuneError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _tuneError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (_tuneResult != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Tuned: ${_modelNameController.text}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'Best: lr ${_tuneResult!.best!.lr} · '
+                    'hidden ${_tuneResult!.best!.hidden.join(',')} · '
+                    'epochs ${_tuneResult!.best!.epochs} · '
+                    'validation metric '
+                    '${_tuneResult!.valMetric.toStringAsFixed(4)} · '
+                    'GGUF ${((_tuneResult!.ggufBytes?.length ?? 0) / 1024).toStringAsFixed(0)} KB',
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Trials (${_tuneResult!.trials.length}):',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  for (var i = 0; i < _tuneResult!.trials.length; i++)
+                    Text(
+                      '#${i + 1} lr ${_tuneResult!.trials[i].lr} · '
+                      'hidden ${_tuneResult!.trials[i].hidden.join(',')} · '
+                      'epochs ${_tuneResult!.trials[i].epochs} · '
+                      'val ${_tuneResult!.trials[i].valMetric.toStringAsFixed(4)}',
+                    ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _useTunedInBot,
+                        icon: const Icon(Icons.chat_bubble),
+                        label: const Text('Use in Bot'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveTuneGguf,
+                        icon: const Icon(Icons.archive),
+                        label: const Text('Save GGUF file'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _saveTuneToLibrary,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text('Save to library'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (_history.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
@@ -4411,6 +4882,16 @@ class _BotPageState extends State<BotPage> {
     final shape = (window != null && horizon != null)
         ? 'Window $window past values → forecast $horizon next values.\n'
         : '';
+    if (info != null && info.isMultivariateForecast) {
+      final target = info.target ?? info.columns.first;
+      return 'မင်္ဂလာပါ! Hello, I am the $name forecast bot.\n'
+          '$shape'
+          'Columns: ${info.columns.join(', ')} · target: $target\n'
+          'Row တစ်ကြောင်းစီမှာ ${info.columns.join(', ')} '
+          'အစဉ်အတိုင်း တန်ဖိုးတွေ ထည့်ပါ။ '
+          'Type one row per line with values in '
+          '${info.columns.join(', ')} order below, then tap Predict.';
+    }
     return 'မင်္ဂလာပါ! Hello, I am the $name forecast bot.\n'
         '$shape'
         'နောက်ဆုံး တန်ဖိုးတွေကို ကော်မာခြားပြီး ထည့်ပါ။ '
@@ -4602,48 +5083,89 @@ class _BotPageState extends State<BotPage> {
     _scrollToBottom();
   }
 
-  /// One forecast prediction round: parse the recent values
-  /// typed comma/space/newline-separated (bad token, empty, or
-  /// fewer than the model's window = a clear MY+EN message and
-  /// the engine is not called), then show the horizon values
-  /// as a numbered list — or a clear MY+EN error bubble. The
-  /// prediction itself only runs in the Rust engine.
+  /// One forecast prediction round. Univariate models: parse
+  /// the recent values typed comma/space/newline-separated.
+  /// Multi-column models (metadata `columns` > 1): parse one
+  /// row per line, values in column order, and predict through
+  /// the row interface — an engine without row support gets an
+  /// honest MY+EN message, never a one-column fallback. Bad
+  /// input = a clear MY+EN message and the engine is not
+  /// called. The prediction itself only runs in Rust.
   Future<void> _predictForecast() async {
     final engine = _forecastEngine;
     final bytes = _forecastModelBytes;
     if (engine == null || bytes == null || _forecastBusy) return;
-    final tokens = _forecastValuesController.text
-        .split(RegExp(r'[,\s;]+'))
-        .where((t) => t.isNotEmpty)
-        .toList();
-    final values = <double>[];
-    String? badToken;
-    for (final token in tokens) {
-      final value = double.tryParse(token);
-      if (value == null || !value.isFinite) {
-        badToken = token;
-        break;
-      }
-      values.add(value);
-    }
-    final window = _forecastModelInfo?.window;
+    final info = _forecastModelInfo;
+    final multivariate = info != null && info.isMultivariateForecast;
+    final window = info?.window;
+    final text = _forecastValuesController.text;
+    List<double> values = const [];
+    List<List<double>> rows = const [];
     String? error;
-    if (badToken != null) {
-      error =
-          '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
-          '"$badToken" is not a number — type recent values '
-          'separated by commas, e.g. 12, 15, 14, 18.';
-    } else if (values.isEmpty) {
-      error =
-          'နောက်ဆုံး တန်ဖိုးတွေ အရင် ထည့်ပါ။ '
-          'Type the recent values first, comma-separated'
-          '${window != null ? ' (at least $window values)' : ''}.';
-    } else if (window != null && values.length < window) {
-      error =
-          'တန်ဖိုး ${values.length} ခုပဲ ရှိပါတယ် — ဒီ model က '
-          'နောက်ဆုံး $window ခု လိုပါတယ်။ '
-          'Only ${values.length} value(s) — this model needs '
-          'the last $window values (its window).';
+    if (multivariate) {
+      try {
+        rows = parseForecastRows(
+          text,
+          columnCount: info.columns.length,
+          columns: info.columns,
+        );
+      } on FormatException catch (e) {
+        error = 'Row တွေ စစ်ပါ။ Check the rows: ${e.message}';
+      }
+      if (error == null && rows.isEmpty) {
+        error =
+            'နောက်ဆုံး row တွေ အရင် ထည့်ပါ။ '
+            'Type the recent rows first, one row per line '
+            '(${info.columns.join(', ')} per row'
+            '${window != null ? ', at least $window rows' : ''}).';
+      } else if (error == null && window != null && rows.length < window) {
+        error =
+            'Row ${rows.length} ကြောင်းပဲ ရှိပါတယ် — ဒီ model က '
+            'နောက်ဆုံး $window ကြောင်း လိုပါတယ်။ '
+            'Only ${rows.length} row(s) — this model needs '
+            'the last $window rows (its window).';
+      } else if (error == null && engine is! MultivariateForecastEngine) {
+        error =
+            'ဒီ multi-column forecast model ကို predict ရန် '
+            'engine အသစ် လိုပါတယ်။ '
+            'This multi-column forecast model '
+            '(${info.columns.join(', ')}) needs a newer Rust '
+            'engine build with row prediction — this install '
+            'cannot predict it, and no single-column guess was made.';
+      }
+    } else {
+      final tokens = text
+          .split(RegExp(r'[,\s;]+'))
+          .where((t) => t.isNotEmpty)
+          .toList();
+      final parsed = <double>[];
+      String? badToken;
+      for (final token in tokens) {
+        final value = double.tryParse(token);
+        if (value == null || !value.isFinite) {
+          badToken = token;
+          break;
+        }
+        parsed.add(value);
+      }
+      values = parsed;
+      if (badToken != null) {
+        error =
+            '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
+            '"$badToken" is not a number — type recent values '
+            'separated by commas, e.g. 12, 15, 14, 18.';
+      } else if (values.isEmpty) {
+        error =
+            'နောက်ဆုံး တန်ဖိုးတွေ အရင် ထည့်ပါ။ '
+            'Type the recent values first, comma-separated'
+            '${window != null ? ' (at least $window values)' : ''}.';
+      } else if (window != null && values.length < window) {
+        error =
+            'တန်ဖိုး ${values.length} ခုပဲ ရှိပါတယ် — ဒီ model က '
+            'နောက်ဆုံး $window ခု လိုပါတယ်။ '
+            'Only ${values.length} value(s) — this model needs '
+            'the last $window values (its window).';
+      }
     }
     if (error != null) {
       setState(() {
@@ -4656,7 +5178,12 @@ class _BotPageState extends State<BotPage> {
     setState(() {
       _forecastBusy = true;
       _messages.add(
-        _Message(values.map((v) => v.toString()).join(', '), fromBot: false),
+        _Message(
+          multivariate
+              ? text.trim()
+              : values.map((v) => v.toString()).join(', '),
+          fromBot: false,
+        ),
       );
       _messages.add(thinking);
     });
@@ -4666,7 +5193,23 @@ class _BotPageState extends State<BotPage> {
     await Future<void>.delayed(const Duration(milliseconds: 50));
     RustForecastPredictResult result;
     try {
-      result = engine.predictForecast(bytes, values);
+      result = multivariate
+          ? (engine as MultivariateForecastEngine).predictForecastRows(
+              bytes,
+              rows,
+            )
+          : engine.predictForecast(bytes, values);
+      // A reply echoing different columns than the model
+      // metadata is not this model's forecast; say so.
+      if (multivariate &&
+          result.error == null &&
+          result.columns.isNotEmpty &&
+          result.columns.join(',') != info.columns.join(',')) {
+        result = RustForecastPredictResult.failure(
+          'engine replied for columns ${result.columns.join(', ')}, '
+          'not this model\'s ${info.columns.join(', ')}',
+        );
+      }
     } catch (e) {
       result = RustForecastPredictResult.failure('$e');
     }
@@ -4925,6 +5468,7 @@ class _BotPageState extends State<BotPage> {
                           ? 'Forecast prediction'
                                 '${_forecastModelInfo?.window == null ? '' : ' · window ${_forecastModelInfo!.window}'}'
                                 '${_forecastModelInfo?.horizon == null ? '' : ' · horizon ${_forecastModelInfo!.horizon}'}'
+                                '${_forecastModelInfo == null || _forecastModelInfo!.columns.isEmpty ? '' : ' · columns: ${_forecastModelInfo!.columns.join(', ')}'}'
                           : _audioMode
                           ? 'Audio classification'
                                 '${_audioModelInfo == null || _audioModelInfo!.classes.isEmpty ? '' : ' · classes: ${_audioModelInfo!.classes.join(', ')}'}'
@@ -5138,12 +5682,26 @@ class _BotPageState extends State<BotPage> {
                     controller: _forecastValuesController,
                     enabled: !_forecastBusy,
                     minLines: 1,
-                    maxLines: 3,
-                    keyboardType: TextInputType.number,
+                    maxLines:
+                        (_forecastModelInfo?.isMultivariateForecast ?? false)
+                        ? 6
+                        : 3,
+                    keyboardType:
+                        (_forecastModelInfo?.isMultivariateForecast ?? false)
+                        ? TextInputType.multiline
+                        : TextInputType.number,
                     textInputAction: TextInputAction.send,
                     decoration: InputDecoration(
-                      labelText: 'Recent values (comma-separated)',
-                      hintText: _forecastModelInfo?.window != null
+                      labelText:
+                          (_forecastModelInfo?.isMultivariateForecast ?? false)
+                          ? 'Recent rows (one row per line)'
+                          : 'Recent values (comma-separated)',
+                      hintText:
+                          (_forecastModelInfo?.isMultivariateForecast ?? false)
+                          ? '${_forecastModelInfo!.columns.join(', ')} '
+                                'per line'
+                                '${_forecastModelInfo!.window == null ? '' : ' — last ${_forecastModelInfo!.window} rows'}'
+                          : _forecastModelInfo?.window != null
                           ? 'Last ${_forecastModelInfo!.window} values, e.g. 12, 15, 14, …'
                           : 'e.g. 12, 15, 14, 18, …',
                       border: const OutlineInputBorder(),

@@ -29,18 +29,21 @@
 ///   char* mmte_predict_audio_json(const char* input_json); // caller frees
 ///   char* mmte_train_forecast_json(const char* input_json); // caller frees
 ///   char* mmte_predict_forecast_json(const char* input_json); // caller frees
+///   char* mmte_tune_json(const char* input_json); // caller frees
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
-/// pair and the forecast train/predict pair are looked up
+/// pair, the forecast train/predict pair and the CSV tune entry
+/// point are looked up
 /// optionally: an older native library without them still
 /// predicts, GGUF export reports unavailable (null) so the UI
 /// can point at JSON save, and text Q&A / text training / image
 /// training / image prediction / audio training / audio
-/// prediction / forecast training / forecast prediction report
+/// prediction / forecast training / forecast prediction / tune
+/// report
 /// unavailable so the UI can explain instead of failing
 /// silently. Text chat, text training, the image CNN, audio
-/// classification and forecast training/prediction have no
+/// classification, forecast training/prediction and tune have no
 /// pure-Dart fallback — they only run in Rust —
 /// so the Bot page keeps its MLP flow and the Train page keeps
 /// its CSV flow, each showing a clear message when the Rust
@@ -99,6 +102,7 @@ typedef _PredictAudioNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _TrainForecastNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _PredictForecastNative =
     Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _TuneNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -177,6 +181,8 @@ class RustModelInfo {
     this.inputSize,
     this.window,
     this.horizon,
+    this.columns = const [],
+    this.target,
   });
 
   /// "text" | "mlp" | "image" | "audio" | "forecast".
@@ -204,6 +210,17 @@ class RustModelInfo {
   final int? window;
   final int? horizon;
 
+  /// Column names a forecast model was trained on, in row
+  /// order (target first for models trained in this app), from
+  /// the model-info reply's `columns`. Empty for univariate
+  /// models from older engine builds (no column metadata) and
+  /// for non-forecast models.
+  final List<String> columns;
+
+  /// Forecast target column name (`target` in the reply), or
+  /// null when the reply carries none.
+  final String? target;
+
   /// True only for image (tiny CNN) models that can predict
   /// images.
   bool get isImage => kind == 'image';
@@ -216,6 +233,11 @@ class RustModelInfo {
   /// predict the next [horizon] values from the last [window]
   /// values on the Bot page.
   bool get isForecast => kind == 'forecast';
+
+  /// True for forecast models trained on more than one column:
+  /// the Bot page then asks for one multi-column row per line
+  /// instead of a flat list of recent values.
+  bool get isMultivariateForecast => isForecast && columns.length > 1;
 }
 
 /// Parse the JSON reply from `mmte_model_info_json`. Returns null on
@@ -245,6 +267,19 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
   final inputSizeRaw = decoded['input_size'];
   final windowRaw = decoded['window'];
   final horizonRaw = decoded['horizon'];
+  // Forecast column metadata: absent on older builds (univariate,
+  // columns stays empty). Present but malformed = reject the info
+  // rather than guess a row layout for prediction.
+  final columnsRaw = decoded['columns'];
+  if (columnsRaw != null &&
+      (columnsRaw is! List ||
+          columnsRaw.any((c) => c is! String || c.trim().isEmpty))) {
+    return null;
+  }
+  final targetRaw = decoded['target'];
+  if (targetRaw != null && (targetRaw is! String || targetRaw.trim().isEmpty)) {
+    return null;
+  }
   return RustModelInfo(
     kind: kind,
     name: name,
@@ -259,6 +294,10 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
     inputSize: inputSizeRaw is num ? inputSizeRaw.toInt() : null,
     window: windowRaw is num && windowRaw > 0 ? windowRaw.toInt() : null,
     horizon: horizonRaw is num && horizonRaw > 0 ? horizonRaw.toInt() : null,
+    columns: columnsRaw is List
+        ? [for (final c in columnsRaw) (c as String).trim()]
+        : const [],
+    target: targetRaw is String ? targetRaw.trim() : null,
   );
 }
 
@@ -1169,6 +1208,8 @@ class RustForecastTrainResult {
     required this.naiveValMae,
     required this.forecast,
     required this.ggufBytes,
+    this.columns = const [],
+    this.target,
   }) : error = null;
 
   const RustForecastTrainResult.failure(String message)
@@ -1176,6 +1217,8 @@ class RustForecastTrainResult {
       naiveValMae = 0,
       forecast = const [],
       ggufBytes = null,
+      columns = const [],
+      target = null,
       error = message;
 
   /// Held-out validation MAE of the trained model.
@@ -1190,23 +1233,153 @@ class RustForecastTrainResult {
   /// Trained forecast GGUF bytes, or null on failure.
   final Uint8List? ggufBytes;
 
+  /// Columns the engine says it trained on (echo of the
+  /// request's `columns`), in row order. Empty when the reply
+  /// carries no echo — an older engine build that ignored the
+  /// multivariate fields. The Train page compares this with
+  /// the requested columns so an old engine's univariate model
+  /// is never presented as a multivariate one.
+  final List<String> columns;
+
+  /// Target column the engine echoes, or null with no echo.
+  final String? target;
+
   final String? error;
 
   bool get ok => error == null && ggufBytes != null;
 }
 
-/// Encode one `mmte_train_forecast_json` request:
-/// `{"series":[1.0,...],"window":24,"horizon":6,"epochs":100}`.
+/// Column names from a comma-separated field ("temp, rain"):
+/// trimmed, empties dropped, order kept. Pure, unit-testable.
+List<String> parseColumnNameList(String text) => [
+  for (final part in text.split(','))
+    if (part.trim().isNotEmpty) part.trim(),
+];
+
+/// The forecast column list for the Train page fields: the
+/// [target] column first, then the [extraColumns] names in the
+/// order typed. Both fields empty = univariate training and an
+/// empty list (the legacy request shape). Extra columns without
+/// a target, duplicate names, and purely numeric names (they
+/// would be confused with data rows) throw [FormatException]
+/// with a message the UI shows after its MY+EN prefix.
+List<String> buildForecastColumns({
+  required String target,
+  required String extraColumns,
+}) {
+  final targetName = target.trim();
+  final extras = parseColumnNameList(extraColumns);
+  if (targetName.isEmpty && extras.isEmpty) return const [];
+  if (targetName.isEmpty) {
+    throw const FormatException(
+      'extra columns need a target column name first',
+    );
+  }
+  final columns = [targetName, ...extras];
+  final seen = <String>{};
+  for (final name in columns) {
+    if (double.tryParse(name) != null) {
+      throw FormatException(
+        'column name "$name" is a number — use a name like "sales"',
+      );
+    }
+    if (!seen.add(name.toLowerCase())) {
+      throw FormatException('column name "$name" is repeated');
+    }
+  }
+  return columns;
+}
+
+/// Parse multi-column forecast rows: one row per line, values
+/// separated by commas/spaces/tabs, exactly [columnCount]
+/// finite numbers per row, oldest row first. An optional first
+/// header line naming [columns] (in any order) is recognised
+/// and its order is undone, so a pasted CSV with a header row
+/// works. Anything else throws [FormatException] naming the
+/// offending line/token. Pure, unit-testable.
+List<List<double>> parseForecastRows(
+  String text, {
+  required int columnCount,
+  List<String> columns = const [],
+}) {
+  final rows = <List<double>>[];
+  // order[i] = index in the pasted row of columns[i]; identity
+  // unless a header line reorders the pasted columns.
+  var order = [for (var i = 0; i < columnCount; i++) i];
+  var firstLine = true;
+  final lines = text.split('\n');
+  for (var lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    final line = lines[lineIndex].trim();
+    if (line.isEmpty) continue;
+    final tokens = line
+        .split(RegExp(r'[,\s;]+'))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final values = [for (final t in tokens) double.tryParse(t)];
+    if (values.any((v) => v == null || !v.isFinite)) {
+      // A non-numeric first line can only be a header naming the
+      // columns; anything else is a data error, said plainly.
+      if (firstLine && columns.length == columnCount && columnCount > 0) {
+        final lower = [for (final c in columns) c.toLowerCase()];
+        final header = [for (final t in tokens) t.toLowerCase()];
+        if (header.length == columnCount &&
+            header.toSet().containsAll(lower) &&
+            lower.toSet().containsAll(header)) {
+          order = [for (final name in lower) header.indexOf(name)];
+          firstLine = false;
+          continue;
+        }
+      }
+      final bad = tokens[values.indexWhere((v) => v == null || !v.isFinite)];
+      throw FormatException(
+        'line ${lineIndex + 1}: "$bad" is not a number — one row '
+        'per line, $columnCount comma-separated values per row',
+      );
+    }
+    firstLine = false;
+    if (tokens.length != columnCount) {
+      throw FormatException(
+        'line ${lineIndex + 1} has ${tokens.length} value(s), '
+        'expected $columnCount (one per column)',
+      );
+    }
+    final row = [for (final v in values) v!];
+    rows.add([for (final i in order) row[i]]);
+  }
+  return rows;
+}
+
+/// Encode one `mmte_train_forecast_json` request.
+///
+/// Univariate (legacy shape, unchanged):
+/// `{"series":[1.0,...],"window":24,"horizon":6,"epochs":100,
+/// "model":"mlp"}` — optionally with `"columns":["sales"],
+/// "target":"sales"` naming the single column.
+///
+/// Multivariate ([rows] non-empty, one row per time step,
+/// values in [columns] order, target first):
+/// `{"rows":[[12.0,30.0],...],"columns":["sales","temp"],
+/// "target":"sales","window":24,"horizon":6,"epochs":100,
+/// "model":"mlp"}` — no `series` key, so an older engine
+/// build that does not know `rows`/`columns` fails with an
+/// error instead of silently training a univariate model.
+/// The reply must echo `columns`/`target` (see
+/// [RustForecastTrainResult.columns]).
 /// Pure function so the request shape is unit-testable.
 String encodeForecastTrainRequest({
-  required List<double> series,
+  List<double> series = const [],
+  List<List<double>> rows = const [],
+  List<String> columns = const [],
+  String? target,
   int window = 24,
   int horizon = 6,
   int epochs = 100,
   String model = 'mlp',
 }) {
   return jsonEncode({
-    'series': series,
+    if (rows.isNotEmpty) 'rows': rows else 'series': series,
+    if (columns.isNotEmpty) 'columns': columns,
+    if (target != null && target.trim().isNotEmpty) 'target': target.trim(),
     'window': window,
     'horizon': horizon,
     'epochs': epochs,
@@ -1217,7 +1390,10 @@ String encodeForecastTrainRequest({
 /// Parse the JSON reply from `mmte_train_forecast_json`
 /// (`{"ok":true,"val_mae":...,"naive_val_mae":...,
 /// "forecast":[...],"gguf_b64":"..."}` or
-/// `{"ok":false,"error":"..."}`). Malformed replies,
+/// `{"ok":false,"error":"..."}`). Multivariate replies also
+/// echo `"columns":[...],"target":"..."`; the echo is parsed
+/// into the result (absent echo = empty columns, which the
+/// Train page treats as an older engine). Malformed replies,
 /// non-finite numbers and a payload that is not really GGUF
 /// become an error result, never a crash. Pure, unit-testable.
 RustForecastTrainResult parseRustForecastTrainReply(String jsonText) {
@@ -1241,6 +1417,8 @@ RustForecastTrainResult parseRustForecastTrainReply(String jsonText) {
   final naiveValMae = decoded['naive_val_mae'];
   final forecastRaw = decoded['forecast'];
   final ggufB64 = _ggufB64Of(decoded);
+  final columnsRaw = decoded['columns'];
+  final targetRaw = decoded['target'];
   if (valMae is! num ||
       !valMae.isFinite ||
       naiveValMae is! num ||
@@ -1248,7 +1426,12 @@ RustForecastTrainResult parseRustForecastTrainReply(String jsonText) {
       forecastRaw is! List ||
       forecastRaw.isEmpty ||
       forecastRaw.any((v) => v is! num || !v.isFinite) ||
-      ggufB64 == null) {
+      ggufB64 == null ||
+      (columnsRaw != null &&
+          (columnsRaw is! List ||
+              columnsRaw.any((c) => c is! String || c.trim().isEmpty))) ||
+      (targetRaw != null &&
+          (targetRaw is! String || targetRaw.trim().isEmpty))) {
     return malformed;
   }
   final Uint8List ggufBytes;
@@ -1267,6 +1450,10 @@ RustForecastTrainResult parseRustForecastTrainReply(String jsonText) {
     naiveValMae: naiveValMae.toDouble(),
     forecast: [for (final v in forecastRaw) (v as num).toDouble()],
     ggufBytes: ggufBytes,
+    columns: columnsRaw is List
+        ? [for (final c in columnsRaw) (c as String).trim()]
+        : const [],
+    target: targetRaw is String ? targetRaw.trim() : null,
   );
 }
 
@@ -1303,12 +1490,16 @@ class RustForecastPredictResult {
     required this.forecast,
     required this.window,
     required this.horizon,
+    this.columns = const [],
+    this.target,
   }) : error = null;
 
   const RustForecastPredictResult.failure(String message)
     : forecast = const [],
       window = 0,
       horizon = 0,
+      columns = const [],
+      target = null,
       error = message;
 
   /// Forecast values after the recent values, in order.
@@ -1320,21 +1511,39 @@ class RustForecastPredictResult {
   /// How many next values were forecast ([forecast] length).
   final int horizon;
 
+  /// Columns/target echoed by a multivariate reply, when the
+  /// engine sends them; empty/null otherwise.
+  final List<String> columns;
+  final String? target;
+
   final String? error;
 
   bool get ok => error == null;
 }
 
-/// Encode one `mmte_predict_forecast_json` request:
+/// Encode one `mmte_predict_forecast_json` request.
+///
+/// Univariate (legacy shape, unchanged):
 /// `{"gguf_b64":"...","values":[...]}` — the model crosses
 /// base64-encoded in the single JSON argument (the audio
 /// predict convention) and [values] are the recent values,
-/// oldest first. Pure function so the shape is unit-testable.
+/// oldest first.
+///
+/// Multivariate ([rows] non-empty): `{"gguf_b64":"...",
+/// "rows":[[12.0,30.0],...]}` — one row per time step,
+/// values in the model's `columns` order, oldest row first,
+/// and no `values` key, so an older engine build errors
+/// instead of silently predicting from one column.
+/// Pure function so the shape is unit-testable.
 String encodeForecastPredictRequest({
   required Uint8List ggufBytes,
-  required List<double> values,
+  List<double> values = const [],
+  List<List<double>> rows = const [],
 }) {
-  return jsonEncode({'gguf_b64': base64Encode(ggufBytes), 'values': values});
+  return jsonEncode({
+    'gguf_b64': base64Encode(ggufBytes),
+    if (rows.isNotEmpty) 'rows': rows else 'values': values,
+  });
 }
 
 /// Parse the JSON reply from `mmte_predict_forecast_json`
@@ -1362,6 +1571,8 @@ RustForecastPredictResult parseRustForecastPredictReply(String jsonText) {
   final forecastRaw = decoded['forecast'];
   final window = decoded['window'];
   final horizon = decoded['horizon'];
+  final columnsRaw = decoded['columns'];
+  final targetRaw = decoded['target'];
   if (forecastRaw is! List ||
       forecastRaw.isEmpty ||
       forecastRaw.any((v) => v is! num || !v.isFinite) ||
@@ -1371,13 +1582,22 @@ RustForecastPredictResult parseRustForecastPredictReply(String jsonText) {
       horizon is! num ||
       horizon <= 0 ||
       horizon % 1 != 0 ||
-      forecastRaw.length != horizon.toInt()) {
+      forecastRaw.length != horizon.toInt() ||
+      (columnsRaw != null &&
+          (columnsRaw is! List ||
+              columnsRaw.any((c) => c is! String || c.trim().isEmpty))) ||
+      (targetRaw != null &&
+          (targetRaw is! String || targetRaw.trim().isEmpty))) {
     return malformed;
   }
   return RustForecastPredictResult(
     forecast: [for (final v in forecastRaw) (v as num).toDouble()],
     window: window.toInt(),
     horizon: horizon.toInt(),
+    columns: columnsRaw is List
+        ? [for (final c in columnsRaw) (c as String).trim()]
+        : const [],
+    target: targetRaw is String ? targetRaw.trim() : null,
   );
 }
 
@@ -1413,6 +1633,243 @@ abstract interface class ForecastEngine {
   );
 }
 
+/// Forecast engine that also predicts from multi-column rows
+/// (models whose [RustModelInfo.columns] has more than one
+/// entry). A separate interface so existing [ForecastEngine]
+/// implementations keep working unchanged: the Bot page checks
+/// for this interface and explains honestly when a
+/// multi-column model meets an engine without row support —
+/// it never falls back to predicting from one column.
+abstract interface class MultivariateForecastEngine implements ForecastEngine {
+  /// Predict the next target values from [rows] (one row per
+  /// time step, values in the model's `columns` order, oldest
+  /// first; at least the model's window of rows) with the
+  /// forecast GGUF in [modelBytes].
+  RustForecastPredictResult predictForecastRows(
+    Uint8List modelBytes,
+    List<List<double>> rows,
+  );
+}
+
+/// One tried hyper-parameter set from `mmte_tune_json`.
+class RustTuneTrial {
+  const RustTuneTrial({
+    required this.lr,
+    required this.hidden,
+    required this.epochs,
+    required this.valMetric,
+  });
+
+  final double lr;
+
+  /// Hidden layer sizes (one entry for the usual single
+  /// hidden layer the search tries).
+  final List<int> hidden;
+  final int epochs;
+
+  /// Validation metric for this trial (accuracy for
+  /// classification, RMSE/loss for regression — the engine
+  /// decides; the UI labels it generically).
+  final double valMetric;
+}
+
+/// Result of one CSV hyper-parameter search (`mmte_tune_json`):
+/// on success [best] is the winning trial, [valMetric] its
+/// validation metric, [trials] every trial tried, and
+/// [ggufBytes] the best model as GGUF. [modelJson] is the same
+/// model in the app/CLI JSON format when the engine sends it —
+/// that is what "Use in Bot" and the library companion run;
+/// without it the GGUF can still be saved, and the UI says so.
+/// On failure [error] says why (including no Rust engine /
+/// older build without `mmte_tune_json`).
+class RustTuneResult {
+  const RustTuneResult({
+    required this.best,
+    required this.valMetric,
+    required this.trials,
+    required this.ggufBytes,
+    this.modelJson,
+  }) : error = null;
+
+  const RustTuneResult.failure(String message)
+    : best = null,
+      valMetric = 0,
+      trials = const [],
+      ggufBytes = null,
+      modelJson = null,
+      error = message;
+
+  /// Winning hyper-parameters, or null on failure.
+  final RustTuneTrial? best;
+
+  /// Validation metric of [best].
+  final double valMetric;
+
+  /// Every trial the search ran, in the order tried.
+  final List<RustTuneTrial> trials;
+
+  /// Best model as GGUF bytes, or null on failure.
+  final Uint8List? ggufBytes;
+
+  /// Best model JSON (app/CLI format), when sent.
+  final String? modelJson;
+
+  final String? error;
+
+  bool get ok => error == null && ggufBytes != null && best != null;
+}
+
+/// Encode one `mmte_tune_json` request:
+/// `{"csv":"x1,x2,label\n...","label":"label",
+/// "search":"random","trials":12,"seed":42}` — the pasted CSV
+/// crosses verbatim and [label] names its label/target column.
+/// Pure function so the request shape is unit-testable.
+String encodeTuneRequest({
+  required String csv,
+  required String label,
+  String search = 'random',
+  int trials = 12,
+  int seed = 42,
+}) {
+  return jsonEncode({
+    'csv': csv,
+    'label': label,
+    'search': search,
+    'trials': trials,
+    'seed': seed,
+  });
+}
+
+/// Parse the JSON reply from `mmte_tune_json`
+/// (`{"ok":true,"best":{"lr":...,"hidden":16,"epochs":...},
+/// "val_metric":...,"trials":[{"lr":...,"hidden":16,
+/// "epochs":...,"val_metric":...},...],
+/// "model_gguf_base64":"...","model_json":"..."}` or
+/// `{"ok":false,"error":"..."}`). `hidden` may be one integer
+/// or a list of layer sizes; the GGUF payload may also use
+/// the `gguf_b64`/`gguf_base64` spellings. Malformed replies,
+/// non-finite numbers and a payload that is not really GGUF
+/// become an error result, never a crash. Pure, unit-testable.
+RustTuneResult parseRustTuneReply(String jsonText) {
+  const malformed = RustTuneResult.failure('malformed reply from Rust engine');
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (decoded['ok'] != true) {
+    return RustTuneResult.failure(
+      error is String ? error : 'tune search failed in Rust engine',
+    );
+  }
+  List<int>? hiddenOf(Object? value) {
+    if (value is num && value.isFinite && value % 1 == 0 && value > 0) {
+      return [value.toInt()];
+    }
+    if (value is List &&
+        value.isNotEmpty &&
+        value.every((v) => v is num && v.isFinite && v % 1 == 0 && v > 0)) {
+      return [for (final v in value) (v as num).toInt()];
+    }
+    return null;
+  }
+
+  RustTuneTrial? trialOf(Object? value, {double? valMetricFallback}) {
+    if (value is! Map<String, dynamic>) return null;
+    final lr = value['lr'];
+    final hidden = hiddenOf(value['hidden']);
+    final epochs = value['epochs'];
+    final valMetric =
+        value['val_metric'] ?? value['validation_metric'] ?? valMetricFallback;
+    if (lr is! num ||
+        !lr.isFinite ||
+        lr <= 0 ||
+        hidden == null ||
+        epochs is! num ||
+        epochs % 1 != 0 ||
+        epochs <= 0 ||
+        valMetric is! num ||
+        !valMetric.isFinite) {
+      return null;
+    }
+    return RustTuneTrial(
+      lr: lr.toDouble(),
+      hidden: hidden,
+      epochs: epochs.toInt(),
+      valMetric: valMetric.toDouble(),
+    );
+  }
+
+  final valMetricRaw = decoded['val_metric'] ?? decoded['validation_metric'];
+  if (valMetricRaw is! num || !valMetricRaw.isFinite) return malformed;
+  final valMetric = valMetricRaw.toDouble();
+  // The best entry may omit its own val_metric (it is the
+  // top-level one); trials must each carry theirs.
+  final best = trialOf(decoded['best'], valMetricFallback: valMetric);
+  final trialsRaw = decoded['trials'];
+  if (best == null || trialsRaw is! List || trialsRaw.isEmpty) {
+    return malformed;
+  }
+  final trials = <RustTuneTrial>[];
+  for (final entry in trialsRaw) {
+    final trial = trialOf(entry);
+    if (trial == null) return malformed;
+    trials.add(trial);
+  }
+  final ggufRaw =
+      decoded['model_gguf_base64'] ??
+      decoded['gguf_b64'] ??
+      decoded['gguf_base64'];
+  if (ggufRaw is! String) return malformed;
+  final Uint8List ggufBytes;
+  try {
+    ggufBytes = base64Decode(ggufRaw);
+  } on FormatException {
+    return malformed;
+  }
+  if (!isGgufBytes(ggufBytes)) {
+    return const RustTuneResult.failure(
+      'Rust engine returned a model that is not GGUF',
+    );
+  }
+  final modelJson = decoded['model_json'];
+  if (modelJson != null && modelJson is! String) return malformed;
+  return RustTuneResult(
+    best: best,
+    valMetric: valMetric,
+    trials: trials,
+    ggufBytes: ggufBytes,
+    modelJson: modelJson is String && modelJson.trim().isNotEmpty
+        ? modelJson
+        : null,
+  );
+}
+
+/// Runs one tune search request and returns its result.
+/// Injectable so widget tests can fake the search without a
+/// native library; the default ([tuneInIsolate]) runs the
+/// real Rust search in a background isolate.
+typedef TuneRunner = Future<RustTuneResult> Function(String inputJson);
+
+/// Default [TuneRunner]: load the Rust engine *inside* a
+/// background isolate and search there. No native library /
+/// older build without `mmte_tune_json` = a failure result
+/// the UI explains — there is no fake Dart tune search.
+Future<RustTuneResult> tuneInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canTune) {
+      return const RustTuneResult.failure(
+        'tune search is unavailable in this Rust engine build',
+      );
+    }
+    return engine.tune(inputJson);
+  });
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -1446,7 +1903,8 @@ class RustEngine
         TextTrainEngine,
         ImageEngine,
         AudioEngine,
-        ForecastEngine {
+        ForecastEngine,
+        MultivariateForecastEngine {
   RustEngine._(
     this._predict,
     this._free,
@@ -1462,6 +1920,7 @@ class RustEngine
     this._predictAudio,
     this._trainForecast,
     this._predictForecast,
+    this._tune,
   ]);
 
   final _PredictNative _predict;
@@ -1515,6 +1974,12 @@ class RustEngine
   /// page then explains forecast prediction needs a newer
   /// build).
   final _PredictForecastNative? _predictForecast;
+
+  /// CSV tune entry point; null when the loaded library
+  /// predates `mmte_tune_json` (the Train page then explains
+  /// tune needs a newer build; normal CSV training still
+  /// works in Dart).
+  final _TuneNative? _tune;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -1688,6 +2153,14 @@ class RustEngine
           } catch (_) {
             predictForecastFn = null;
           }
+          _TuneNative? tuneFn;
+          try {
+            tuneFn = lib.lookupFunction<_TuneNative, _TuneNative>(
+              'mmte_tune_json',
+            );
+          } catch (_) {
+            tuneFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -1703,6 +2176,7 @@ class RustEngine
             predictAudioFn,
             trainForecastFn,
             predictForecastFn,
+            tuneFn,
           );
           return _cached;
         } catch (_) {
@@ -2143,5 +2617,73 @@ class RustEngine
       );
     }
     return parseRustForecastPredictReply(reply);
+  }
+
+  /// Predict the next target values from multi-column [rows]
+  /// via Rust (`mmte_predict_forecast_json` with `rows`, no
+  /// `values`): an older engine build without row support
+  /// errors on the missing `values` instead of silently
+  /// predicting from one column, and that error is shown.
+  @override
+  RustForecastPredictResult predictForecastRows(
+    Uint8List modelBytes,
+    List<List<double>> rows,
+  ) {
+    final predictFn = _predictForecast;
+    if (predictFn == null) {
+      return const RustForecastPredictResult.failure(
+        'forecast prediction is unavailable in this Rust engine build',
+      );
+    }
+    if (modelBytes.isEmpty) {
+      return const RustForecastPredictResult.failure(
+        'forecast model file is empty',
+      );
+    }
+    if (rows.isEmpty ||
+        rows.any(
+          (row) =>
+              row.isEmpty ||
+              row.length != rows.first.length ||
+              row.any((v) => !v.isFinite),
+        )) {
+      return const RustForecastPredictResult.failure(
+        'recent rows must be equal-length rows of finite numbers',
+      );
+    }
+    final reply = _callJson(
+      predictFn,
+      encodeForecastPredictRequest(ggufBytes: modelBytes, rows: rows),
+    );
+    if (reply == null) {
+      return const RustForecastPredictResult.failure(
+        'Rust engine forecast prediction call failed',
+      );
+    }
+    return parseRustForecastPredictReply(reply);
+  }
+
+  /// True when this library build can run the CSV tune search.
+  bool get canTune => _tune != null;
+
+  /// Search hyper-parameters for the CSV in the request via
+  /// Rust (`mmte_tune_json`). Synchronous native call that
+  /// trains several models — call it from a background isolate
+  /// ([tuneInIsolate]), never on the UI isolate. Any failure
+  /// is an error result with a message the UI can show.
+  RustTuneResult tune(String inputJson) {
+    final tuneFn = _tune;
+    if (tuneFn == null) {
+      return const RustTuneResult.failure(
+        'tune search is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(tuneFn, inputJson);
+    if (reply == null) {
+      return const RustTuneResult.failure(
+        'Rust engine tune search call failed',
+      );
+    }
+    return parseRustTuneReply(reply);
   }
 }

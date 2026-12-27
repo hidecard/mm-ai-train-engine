@@ -27,7 +27,10 @@
 //!   (window MLP / GRU, naive-baseline metrics).
 //! - [`tune`] — grid/random hyperparameter search for tabular MLPs.
 //! - [`cv`] — k-fold cross-validation (stratified classification).
-//! - [`ensemble`] — bagged MLP ensembles in one GGUF bundle.
+//! - [`ensemble`] — bagged MLP ensembles in one GGUF bundle
+//!   (serve/telegram/bot/export + quantized bundles).
+//! - [`explain`] — permutation feature importance for tabular models.
+//! - [`text_augment`] — word dropout/swap text augmentation.
 //! - [`audio_augment`] — noise/gain/stretch/pitch/shift audio augmentation.
 //! - [`augment`] — image data augmentation (flip/shift/rotate/crop/…).
 //! - [`cnn`] — small CNN (conv3x3 -> relu -> maxpool, twice, + linear head)
@@ -99,6 +102,7 @@ pub mod data;
 pub mod diag;
 pub mod ensemble;
 pub mod error;
+pub mod explain;
 pub mod ffi;
 pub mod flac;
 pub mod forecast;
@@ -121,6 +125,7 @@ pub mod serve;
 pub mod sqlite;
 pub mod tape;
 pub mod telegram;
+pub mod text_augment;
 pub mod tokenizer;
 pub mod train;
 pub mod tune;

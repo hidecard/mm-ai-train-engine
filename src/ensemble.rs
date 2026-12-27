@@ -38,7 +38,8 @@
 //!   `final_accuracy` (f64);
 //! - tensors: member `i`'s parameters prefixed `member{i}.`, e.g.
 //!   `member0.layer0.weight`, `member1.layer1.bias`, stored as plain
-//!   F32 so a save/load round-trip is bit-exact.
+//!   F32 by default so a save/load round-trip is bit-exact (Q8_0 /
+//!   Q4_0 re-export is opt-in and lossy).
 //!
 //! Loading validates the whole bundle: architecture, member count
 //! (1..=[`MAX_MEMBERS`]), every metadata field's type, the exact tensor
@@ -51,6 +52,14 @@
 //! [`is_ensemble_gguf`] is the cheap dispatch helper for predict: it
 //! scans only the GGUF metadata header for
 //! `general.architecture = "mmte-ensemble"` without parsing tensors.
+//!
+//! Serving paths (web bot, Telegram bot, app FFI) should build a
+//! [`PreparedEnsemble`] once via [`EnsembleModel::prepare`]: it
+//! validates the bundle and builds every member MLP up front, so a
+//! request only runs inference. [`ensemble_gguf_bytes_quantized`] /
+//! [`requantize_ensemble_gguf_bytes`] re-export a bundle with Q8_0 /
+//! Q4_0 member tensors (lossy; see those functions for the honest
+//! eligibility rule).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -58,7 +67,9 @@ use std::path::Path;
 use crate::checkpoint::{create_parent_dirs, ModelFile};
 use crate::data::Dataset;
 use crate::error::{shape_err, Error, Result};
-use crate::gguf::{parse_gguf_bytes, write_gguf_bytes, GgufFile, MetaValue};
+use crate::gguf::{
+    parse_gguf_bytes, write_gguf_bytes_quantized, GgufFile, MetaValue, Quantization,
+};
 use crate::nn::{Activation, Mlp, Param};
 use crate::rng::Rng;
 use crate::tune::{train_with_params, TrialParams, MAX_BATCH_SIZE, MAX_EPOCHS, MAX_HIDDEN, MAX_LR};
@@ -344,68 +355,228 @@ impl EnsembleModel {
         Ok(best)
     }
 
+    /// Validate once and build every member MLP, for serving paths
+    /// that predict many rows (web/Telegram bots, app FFI). The
+    /// prepared form predicts identically to this model.
+    pub fn prepare(self) -> Result<PreparedEnsemble> {
+        PreparedEnsemble::new(self)
+    }
+
     fn predict_rows(&self, rows: &[Vec<f32>], proba_only: bool) -> Result<Vec<Vec<f32>>> {
         self.validate()?;
-        let first = &self.members[0];
-        if proba_only && !first.classification {
-            return shape_err(
-                "ensemble: predict_proba is for classification ensembles; \
-                 this is a regression ensemble (use predict)",
-            );
-        }
+        let mlps: Vec<Mlp> = self
+            .members
+            .iter()
+            .map(|member| member.to_mlp())
+            .collect::<Result<Vec<_>>>()?;
+        predict_rows_with(&self.members, &mlps, rows, proba_only)
+    }
+}
+
+/// An [`EnsembleModel`] validated once with member MLPs built once —
+/// the serving form. Names are resolved at construction (empty
+/// feature/class/output name lists get the same defaults training
+/// uses: `feature_i`, `"0"`, `"1"`, …, `output` / `output_i`), so
+/// bot UIs never render an unnamed feature or class.
+#[derive(Debug, Clone)]
+pub struct PreparedEnsemble {
+    model: EnsembleModel,
+    mlps: Vec<Mlp>,
+    feature_names: Vec<String>,
+    class_names: Vec<String>,
+    output_names: Vec<String>,
+}
+
+impl PreparedEnsemble {
+    /// Validate `model` and build its member MLPs.
+    pub fn new(model: EnsembleModel) -> Result<Self> {
+        model.validate()?;
+        let mlps: Vec<Mlp> = model
+            .members
+            .iter()
+            .map(|member| member.to_mlp())
+            .collect::<Result<Vec<_>>>()?;
+        let first = &model.members[0];
         let input_dim = first.sizes[0];
         let output_dim = *first.sizes.last().expect("validated sizes");
-        for (r, row) in rows.iter().enumerate() {
-            if row.len() != input_dim {
+        let feature_names = if first.feature_names.is_empty() {
+            (0..input_dim).map(|i| format!("feature_{i}")).collect()
+        } else {
+            first.feature_names.clone()
+        };
+        let class_names = if first.classification && first.class_names.is_empty() {
+            (0..output_dim).map(|i| i.to_string()).collect()
+        } else {
+            first.class_names.clone()
+        };
+        let output_names = if !first.classification && first.output_names.is_empty() {
+            if output_dim == 1 {
+                vec!["output".to_string()]
+            } else {
+                (0..output_dim).map(|i| format!("output_{i}")).collect()
+            }
+        } else {
+            first.output_names.clone()
+        };
+        Ok(Self {
+            model,
+            mlps,
+            feature_names,
+            class_names,
+            output_names,
+        })
+    }
+
+    /// The validated ensemble (members, metrics, standardization).
+    pub fn model(&self) -> &EnsembleModel {
+        &self.model
+    }
+
+    pub fn len(&self) -> usize {
+        self.model.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.model.is_empty()
+    }
+
+    /// True for classification, false for regression.
+    pub fn classification(&self) -> bool {
+        self.model.members[0].classification
+    }
+
+    pub fn input_dim(&self) -> usize {
+        self.model.members[0].sizes[0]
+    }
+
+    pub fn output_dim(&self) -> usize {
+        *self.model.members[0].sizes.last().expect("validated sizes")
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.model.param_count()
+    }
+
+    /// Resolved feature names (never empty; see type docs).
+    pub fn feature_names(&self) -> &[String] {
+        &self.feature_names
+    }
+
+    /// Resolved class names; empty for regression.
+    pub fn class_names(&self) -> &[String] {
+        &self.class_names
+    }
+
+    /// Resolved output names; empty for classification.
+    pub fn output_names(&self) -> &[String] {
+        &self.output_names
+    }
+
+    /// Label name from the bundle (may be empty).
+    pub fn label_name(&self) -> &str {
+        &self.model.members[0].label_name
+    }
+
+    /// Mean softmax class probabilities for one raw row.
+    /// Classification ensembles only.
+    pub fn predict_proba(&self, row: &[f32]) -> Result<Vec<f32>> {
+        let mut rows = predict_rows_with(&self.model.members, &self.mlps, &[row.to_vec()], true)?;
+        Ok(rows.pop().expect("one row in, one row out"))
+    }
+
+    /// Averaged prediction for one raw row: mean class probabilities
+    /// for classification, mean un-standardized outputs for regression.
+    pub fn predict(&self, row: &[f32]) -> Result<Vec<f32>> {
+        let mut rows = predict_rows_with(&self.model.members, &self.mlps, &[row.to_vec()], false)?;
+        Ok(rows.pop().expect("one row in, one row out"))
+    }
+
+    /// [`Self::predict`] for many raw rows.
+    pub fn predict_batch(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        predict_rows_with(&self.model.members, &self.mlps, rows, false)
+    }
+
+    /// Predicted class index (argmax of the mean probabilities;
+    /// earliest class wins a tie). Classification ensembles only.
+    pub fn predict_class(&self, row: &[f32]) -> Result<usize> {
+        let probs = self.predict_proba(row)?;
+        let mut best = 0usize;
+        for (class, &prob) in probs.iter().enumerate().skip(1) {
+            if prob > probs[best] {
+                best = class;
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// Shared averaging core. Callers must have validated `members`
+/// (count, agreement, finite weights/stats) and built `mlps` from
+/// them in order; row shape/finiteness is checked here.
+fn predict_rows_with(
+    members: &[ModelFile],
+    mlps: &[Mlp],
+    rows: &[Vec<f32>],
+    proba_only: bool,
+) -> Result<Vec<Vec<f32>>> {
+    let first = &members[0];
+    if proba_only && !first.classification {
+        return shape_err(
+            "ensemble: predict_proba is for classification ensembles; \
+                 this is a regression ensemble (use predict)",
+        );
+    }
+    let input_dim = first.sizes[0];
+    let output_dim = *first.sizes.last().expect("validated sizes");
+    for (r, row) in rows.iter().enumerate() {
+        if row.len() != input_dim {
+            return shape_err(format!(
+                "ensemble: row {r} has {} values, expected {input_dim} features {:?}",
+                row.len(),
+                first.feature_names
+            ));
+        }
+        if row.iter().any(|v| !v.is_finite()) {
+            return shape_err(format!("ensemble: row {r} contains non-finite values"));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Accumulate in f64 so the mean of up to 16 members does not
+    // lose precision to f32 rounding at each step.
+    let mut sums = vec![vec![0.0f64; output_dim]; rows.len()];
+    for (i, (member, mlp)) in members.iter().zip(mlps).enumerate() {
+        let standardized: Vec<f32> = rows
+            .iter()
+            .map(|row| member.standardize(row))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let outputs = mlp.predict(&standardized, rows.len())?;
+        for (r, chunk) in outputs.chunks(output_dim).enumerate() {
+            if chunk.iter().any(|v| !v.is_finite()) {
                 return shape_err(format!(
-                    "ensemble: row {r} has {} values, expected {input_dim} features {:?}",
-                    row.len(),
-                    first.feature_names
+                    "ensemble: member {i} produced non-finite output for row {r} \
+                         (input magnitude too large for the stored weights?)"
                 ));
             }
-            if row.iter().any(|v| !v.is_finite()) {
-                return shape_err(format!("ensemble: row {r} contains non-finite values"));
+            let values = if member.classification {
+                softmax(chunk)
+            } else {
+                member.display_outputs(chunk)
+            };
+            for (sum, value) in sums[r].iter_mut().zip(values) {
+                *sum += value as f64;
             }
         }
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Accumulate in f64 so the mean of up to 16 members does not
-        // lose precision to f32 rounding at each step.
-        let mut sums = vec![vec![0.0f64; output_dim]; rows.len()];
-        for (i, member) in self.members.iter().enumerate() {
-            let mlp = member.to_mlp()?;
-            let standardized: Vec<f32> = rows
-                .iter()
-                .map(|row| member.standardize(row))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            let outputs = mlp.predict(&standardized, rows.len())?;
-            for (r, chunk) in outputs.chunks(output_dim).enumerate() {
-                if chunk.iter().any(|v| !v.is_finite()) {
-                    return shape_err(format!(
-                        "ensemble: member {i} produced non-finite output for row {r} \
-                         (input magnitude too large for the stored weights?)"
-                    ));
-                }
-                let values = if member.classification {
-                    softmax(chunk)
-                } else {
-                    member.display_outputs(chunk)
-                };
-                for (sum, value) in sums[r].iter_mut().zip(values) {
-                    *sum += value as f64;
-                }
-            }
-        }
-        let count = self.members.len() as f64;
-        Ok(sums
-            .into_iter()
-            .map(|row| row.into_iter().map(|v| (v / count) as f32).collect())
-            .collect())
     }
+    let count = members.len() as f64;
+    Ok(sums
+        .into_iter()
+        .map(|row| row.into_iter().map(|v| (v / count) as f32).collect())
+        .collect())
 }
 
 /// Validate one member model file on its own (cross-member agreement
@@ -750,10 +921,59 @@ fn bundle_err<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Checkpoint(format!("ensemble gguf: {}", msg.into())))
 }
 
+/// Result of [`ensemble_gguf_export`]: the bundle bytes plus honest
+/// counts of what quantization actually did, so a caller can report
+/// "Q8_0, 6 of 12 tensors quantized" — or warn that no tensor was
+/// eligible and the bundle stayed F32 — instead of claiming a
+/// quantized export that did not happen.
+#[derive(Debug, Clone)]
+pub struct EnsembleGgufExport {
+    pub bytes: Vec<u8>,
+    /// Quantization requested for this export.
+    pub quantization: Quantization,
+    pub members: usize,
+    /// Total member parameter tensors in the bundle.
+    pub total_tensors: usize,
+    /// Tensors actually stored quantized (0 for F32, and 0 when no
+    /// tensor was eligible — see [`ensemble_gguf_bytes_quantized`]).
+    pub quantized_tensors: usize,
+    pub params: usize,
+}
+
 /// Serialize an ensemble as one GGUF bundle (layout in module docs).
 /// Plain F32 tensors and f32/f64 metadata, so loading the bytes back
 /// reconstructs every member exactly.
 pub fn ensemble_gguf_bytes(model: &EnsembleModel) -> Result<Vec<u8>> {
+    ensemble_gguf_bytes_quantized(model, Quantization::F32)
+}
+
+/// Serialize an ensemble GGUF bundle with member tensors quantized
+/// as `quant` ([`Quantization::Q8_0`] / [`Quantization::Q4_0`];
+/// F32 is [`ensemble_gguf_bytes`]).
+///
+/// Honest eligibility, same rule as every other GGUF writer in this
+/// engine: only tensors whose element count is a multiple of 32
+/// (and at least 32) can be stored as Q8_0/Q4_0 blocks; biases and
+/// small weights stay F32. If no tensor is eligible the result is a
+/// plain F32 bundle with no `mmte.quantization` metadata — use
+/// [`ensemble_gguf_export`] when the caller must know. Quantization
+/// is lossy: loading dequantizes transparently, so predictions move
+/// slightly (Q4_0 more than Q8_0); metadata/standardization stay
+/// exact. The bundle still loads through
+/// [`load_ensemble_gguf_bytes`] and predicts as an ensemble.
+pub fn ensemble_gguf_bytes_quantized(
+    model: &EnsembleModel,
+    quant: Quantization,
+) -> Result<Vec<u8>> {
+    Ok(ensemble_gguf_export(model, quant)?.bytes)
+}
+
+/// [`ensemble_gguf_bytes_quantized`] plus the export report
+/// (member/tensor/quantized counts) for CLI/app reporting.
+pub fn ensemble_gguf_export(
+    model: &EnsembleModel,
+    quant: Quantization,
+) -> Result<EnsembleGgufExport> {
     model.validate()?;
     let first = &model.members[0];
     let mut metadata: Vec<(String, MetaValue)> = vec![
@@ -849,15 +1069,69 @@ pub fn ensemble_gguf_bytes(model: &EnsembleModel) -> Result<Vec<u8>> {
             )?);
         }
     }
-    write_gguf_bytes(&metadata, &tensors)
+    // Same eligibility rule as gguf::write_gguf_bytes_quantized
+    // (whole 32-value blocks); counted here so the report can never
+    // claim quantization that the writer did not perform.
+    let quantized_tensors = if quant == Quantization::F32 {
+        0
+    } else {
+        tensors
+            .iter()
+            .filter(|t| t.data.len() >= 32 && t.data.len() % 32 == 0)
+            .count()
+    };
+    let total_tensors = tensors.len();
+    let bytes = write_gguf_bytes_quantized(&metadata, &tensors, quant)?;
+    Ok(EnsembleGgufExport {
+        bytes,
+        quantization: quant,
+        members: model.members.len(),
+        total_tensors,
+        quantized_tensors,
+        params: model.param_count(),
+    })
+}
+
+/// Re-export an existing ensemble GGUF bundle at a (possibly)
+/// different quantization: load + validate the bundle, then write
+/// it back with [`ensemble_gguf_export`]. This is the export path
+/// for a bundle file the caller already holds (e.g. CLI
+/// `export --quantize q8_0` on an ensemble `.gguf`). Non-ensemble
+/// or invalid bytes are a clear error, never a silent pass-through.
+/// Note re-quantizing an already-quantized bundle quantizes the
+/// dequantized values, so F32 -> Q8_0 -> Q4_0 loses a little more
+/// than F32 -> Q4_0 directly.
+pub fn requantize_ensemble_gguf_bytes(
+    bytes: &[u8],
+    quant: Quantization,
+) -> Result<EnsembleGgufExport> {
+    if !is_ensemble_gguf(bytes) {
+        return bundle_err(
+            "not an mmte-ensemble GGUF bundle; re-quantize needs an ensemble .gguf              (train --ensemble output)",
+        );
+    }
+    let model = load_ensemble_gguf_bytes(bytes)?;
+    ensemble_gguf_export(&model, quant)
 }
 
 /// Save an ensemble as one GGUF bundle at `path` (parent dirs created).
 pub fn save_ensemble_gguf(path: impl AsRef<Path>, model: &EnsembleModel) -> Result<()> {
-    let bytes = ensemble_gguf_bytes(model)?;
+    save_ensemble_gguf_quantized(path, model, Quantization::F32).map(|_| ())
+}
+
+/// Save an ensemble GGUF bundle at `path` with member tensors
+/// quantized as `quant` (see [`ensemble_gguf_bytes_quantized`] for
+/// the eligibility/lossiness rules). Returns the export report so
+/// the caller can state what was actually quantized.
+pub fn save_ensemble_gguf_quantized(
+    path: impl AsRef<Path>,
+    model: &EnsembleModel,
+    quant: Quantization,
+) -> Result<EnsembleGgufExport> {
+    let export = ensemble_gguf_export(model, quant)?;
     create_parent_dirs(path.as_ref())?;
-    std::fs::write(path, bytes)?;
-    Ok(())
+    std::fs::write(path, &export.bytes)?;
+    Ok(export)
 }
 
 /// Load an ensemble GGUF bundle from `path`.

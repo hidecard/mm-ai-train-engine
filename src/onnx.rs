@@ -29,6 +29,14 @@
 //! requires `output_dim >= 2`; a single-output binary model would need a
 //! sigmoid head, which this exporter deliberately does not guess at.
 //!
+//! Ensembles: ONNX export of an [`crate::ensemble::EnsembleModel`]
+//! is **first member only** ([`export_ensemble_onnx_first_member`]).
+//! There is no averaged-ensemble ONNX graph in this engine, and the
+//! export never pretends otherwise: the returned
+//! [`EnsembleOnnxExport::warning`], the model `doc_string`, and
+//! `mmte.ensemble_*` metadata all state how many members were
+//! omitted. Use the GGUF bundle for real ensemble prediction.
+//!
 //! Honest limits: MLP only (no GPT/CNN), float32 only, opset 13 only,
 //! static feature/output dims with a dynamic batch dim. All three
 //! [`Activation`] variants map to a same-named ONNX op
@@ -58,6 +66,7 @@
 //! assert_eq!(ops, ["Gemm", "Relu", "Gemm", "Softmax"]);
 //! ```
 
+use crate::ensemble::EnsembleModel;
 use crate::error::{shape_err, Error, Result};
 use crate::nn::{Activation, Mlp};
 
@@ -95,6 +104,109 @@ const ATTR_TYPE_INT: i64 = 2;
 /// the public param fields were mutated after construction — on
 /// non-finite weights, and on `softmax` with a single output.
 pub fn export_mlp_onnx(model: &Mlp, softmax: bool) -> Result<Vec<u8>> {
+    export_mlp_onnx_with(model, softmax, None, &[])
+}
+
+/// A first-member-only ONNX export of an ensemble (see
+/// [`export_ensemble_onnx_first_member`]).
+#[derive(Debug, Clone)]
+pub struct EnsembleOnnxExport {
+    pub bytes: Vec<u8>,
+    /// Always 0: the member actually exported.
+    pub exported_member: usize,
+    /// Members in the source ensemble.
+    pub total_members: usize,
+    /// Members NOT in the ONNX graph (`total_members - 1`).
+    pub omitted_members: usize,
+    /// Human-readable honesty warning for CLI/app display. The same
+    /// text is embedded in the ONNX `doc_string` and in the
+    /// `mmte.ensemble_warning` metadata entry.
+    pub warning: String,
+}
+
+/// Export an ensemble to ONNX as **member 0 only** — explicitly not
+/// an averaged ensemble graph (this engine does not emit one; the
+/// GGUF bundle is the ensemble artifact).
+///
+/// The warning is returned in [`EnsembleOnnxExport::warning`] and
+/// embedded in the file (`doc_string` +
+/// `mmte.ensemble_members` / `mmte.ensemble_exported_member` /
+/// `mmte.ensemble_omitted_members` / `mmte.ensemble_warning`
+/// metadata, plus member 0's `mmte.standardization.mean` / `.std`
+/// as comma-separated floats), so it survives the file being copied
+/// away from the export log. A single-member ensemble omits nothing
+/// and the warning says so.
+///
+/// Input/output semantics match [`export_mlp_onnx`] for member 0
+/// alone: the graph takes already-standardized features (member 0's
+/// mean/std, in metadata) and outputs member 0's raw logits /
+/// regression values — regression outputs are not un-standardized
+/// and classification probabilities are not ensemble-averaged.
+/// `softmax = true` appends the Softmax head and is classification
+/// only; asking for it on a regression ensemble is an error rather
+/// than a silently wrong graph.
+pub fn export_ensemble_onnx_first_member(
+    model: &EnsembleModel,
+    softmax: bool,
+) -> Result<EnsembleOnnxExport> {
+    model.validate()?;
+    let first = &model.members[0];
+    if softmax && !first.classification {
+        return shape_err(
+            "onnx export: softmax head is for classification ensembles;              this is a regression ensemble (export raw outputs instead)",
+        );
+    }
+    let total_members = model.members.len();
+    let omitted_members = total_members - 1;
+    let warning = if omitted_members == 0 {
+        "ONNX export contains the ensemble's only member (member 0 of 1); \
+         nothing was omitted. Input must be standardized with member 0's \
+         mean/std (mmte.standardization.* metadata)."
+            .to_string()
+    } else {
+        format!(
+            "WARNING: ONNX export contains ONLY member 0 of {total_members} ensemble \
+             members ({omitted_members} omitted). It is NOT the averaged ensemble \
+             prediction and will differ from the GGUF bundle. Input must be \
+             standardized with member 0's mean/std (mmte.standardization.* metadata)."
+        )
+    };
+    let join_f32 = |values: &[f32]| {
+        values
+            .iter()
+            .map(|v| format!("{v:?}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let extra_metadata: Vec<(String, String)> = vec![
+        ("mmte.ensemble".into(), "true".into()),
+        ("mmte.ensemble_members".into(), total_members.to_string()),
+        ("mmte.ensemble_exported_member".into(), "0".into()),
+        (
+            "mmte.ensemble_omitted_members".into(),
+            omitted_members.to_string(),
+        ),
+        ("mmte.ensemble_warning".into(), warning.clone()),
+        ("mmte.standardization.mean".into(), join_f32(&first.mean)),
+        ("mmte.standardization.std".into(), join_f32(&first.std)),
+    ];
+    let mlp = first.to_mlp()?;
+    let bytes = export_mlp_onnx_with(&mlp, softmax, Some(&warning), &extra_metadata)?;
+    Ok(EnsembleOnnxExport {
+        bytes,
+        exported_member: 0,
+        total_members,
+        omitted_members,
+        warning,
+    })
+}
+
+fn export_mlp_onnx_with(
+    model: &Mlp,
+    softmax: bool,
+    doc_override: Option<&str>,
+    extra_metadata: &[(String, String)],
+) -> Result<Vec<u8>> {
     let layers = model.layers();
     if layers.is_empty() {
         return shape_err("onnx export: model has no layers");
@@ -270,10 +382,10 @@ pub fn export_mlp_onnx(model: &Mlp, softmax: bool) -> Result<Vec<u8>> {
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join("x");
-    let doc = if softmax {
-        "Mm AI Train Engine MLP export. Output is softmax class probabilities."
-    } else {
-        "Mm AI Train Engine MLP export. Output is raw logits / regression values."
+    let doc = match doc_override {
+        Some(doc) => doc,
+        None if softmax => "Mm AI Train Engine MLP export. Output is softmax class probabilities.",
+        None => "Mm AI Train Engine MLP export. Output is raw logits / regression values.",
     };
 
     // ModelProto: ir_version=1, producer_name=2, producer_version=3,
@@ -291,6 +403,9 @@ pub fn export_mlp_onnx(model: &Mlp, softmax: bool) -> Result<Vec<u8>> {
         ("mmte.softmax", softmax.to_string()),
     ] {
         model_proto.bytes_field(14, &string_string_entry(&key, &value));
+    }
+    for (key, value) in extra_metadata {
+        model_proto.bytes_field(14, &string_string_entry(key, value));
     }
     Ok(model_proto.buf)
 }

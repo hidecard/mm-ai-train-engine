@@ -15,6 +15,11 @@
 //! - MLP model — comma/space separated feature values in feature order
 //!   get a prediction reply; anything else gets guidance naming the
 //!   expected features.
+//! - ensemble bundle (`mmte-ensemble`, via [`TelegramBot::new_ensemble`]
+//!   / [`run_bot_ensemble`]) — same feature-values flow, but the reply
+//!   is the members' averaged prediction and says so (member count).
+//!   `AnyModelFile` has no ensemble variant, so callers dispatch on
+//!   [`crate::ensemble::is_ensemble_gguf`] before `load_any_model`.
 //! - image (CNN) model — guidance only (photos are not classified here;
 //!   use `predict-image`).
 //!
@@ -26,6 +31,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::checkpoint::AnyModelFile;
+use crate::ensemble::EnsembleModel;
 use crate::error::{Error, Result};
 use crate::formats::{self, Json};
 use crate::serve::{
@@ -284,6 +290,14 @@ impl TelegramBot {
         })
     }
 
+    /// A bot bound to an ensemble bundle: feature values get the
+    /// members' averaged prediction (validated/built once here).
+    pub fn new_ensemble(model: EnsembleModel) -> Result<Self> {
+        Ok(TelegramBot {
+            runtime: ModelRuntime::new_ensemble(model)?,
+        })
+    }
+
     /// Reply for one Bot API update JSON object, or `None` when there
     /// is nothing to answer (no chat id, non-text message, ...).
     pub fn handle_update_json(&self, update_json: &str) -> Option<(i64, String)> {
@@ -352,7 +366,7 @@ impl TelegramBot {
                     Err((_, message)) => format!("အမှား / Error: {message}"),
                 }
             }
-            "mlp" => self.mlp_reply(text),
+            "mlp" | "ensemble" => self.mlp_reply(text),
             _ => "ဒါက ပုံ (image CNN) model ဖြစ်လို့ Telegram ကနေ ပုံ မခွဲခြားနိုင်ပါ။ \
                   `mm-ai-train predict-image` နဲ့ စမ်းပါ။\n\
                   This is an image (CNN) model; photos cannot be classified here. \
@@ -367,8 +381,15 @@ impl TelegramBot {
                        မေးခွန်းမေးပါ၊ train ထားတဲ့ model က ဖြေပေးပါမယ်။\n\
                        Hello! Ask a question and the trained model will answer."
                 .to_string(),
-            "mlp" => {
+            "mlp" | "ensemble" => {
                 let features = self.runtime.feature_names().unwrap_or(&[]);
+                let ensemble_note = match self.runtime.ensemble_members() {
+                    Some(members) => format!(
+                        "\nEnsemble model ({members} members): အဖြေက member အားလုံးရဲ့ \
+                         ပျမ်းမျှပါ / predictions average all {members} members."
+                    ),
+                    None => String::new(),
+                };
                 let outputs = self
                     .runtime
                     .class_names()
@@ -386,7 +407,7 @@ impl TelegramBot {
                     features.len(),
                     features.join(", "),
                     outputs.join(", "),
-                )
+                ) + &ensemble_note
             }
             _ => "မင်္ဂလာပါ! Mm AI Train Engine bot ပါ။\n\
                   ဒါက ပုံ (image CNN) model ဖြစ်လို့ Telegram ကနေ မခွဲခြားနိုင်ပါ။ \
@@ -434,6 +455,10 @@ impl TelegramBot {
                 )
             }
         };
+        let ensemble_note = match self.runtime.ensemble_members() {
+            Some(members) => format!(" (ensemble of {members} members, averaged)"),
+            None => String::new(),
+        };
         match self.runtime.predict(&values) {
             Ok(Prediction::Classification {
                 class_name,
@@ -445,7 +470,9 @@ impl TelegramBot {
                     .map(|(name, p)| format!("{name}={p:.4}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("အဖြေ / prediction: {class_name} (probabilities: {prob_str})")
+                format!(
+                    "အဖြေ / prediction: {class_name} (probabilities: {prob_str}){ensemble_note}"
+                )
             }
             Ok(Prediction::Regression { outputs }) => {
                 let pred_str = outputs
@@ -453,7 +480,7 @@ impl TelegramBot {
                     .map(|(name, v)| format!("{name}={v:.4}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("အဖြေ / prediction: {pred_str}")
+                format!("အဖြေ / prediction: {pred_str}{ensemble_note}")
             }
             Err((_, message)) => format!("အမှား / Error: {message}"),
         }
@@ -574,6 +601,25 @@ pub fn handle_update_json(model: &AnyModelFile, update_json: &str) -> Option<(i6
     }
 }
 
+/// [`handle_update_json`] for an ensemble bundle (builds the member
+/// MLPs each call; use [`TelegramBot::new_ensemble`] in a loop).
+pub fn handle_update_json_ensemble(
+    model: &EnsembleModel,
+    update_json: &str,
+) -> Option<(i64, String)> {
+    let value = formats::parse_json_document(update_json).ok()?;
+    match TelegramBot::new_ensemble(model.clone()) {
+        Ok(bot) => bot.handle_update(&value),
+        Err(e) => {
+            let chat_id = extract_chat_id(&value)?;
+            Some((
+                chat_id,
+                format!("အမှား / Error: ensemble model could not be loaded: {e}"),
+            ))
+        }
+    }
+}
+
 fn extract_chat_id(update: &Json) -> Option<i64> {
     let Json::Obj(entries) = update else {
         return None;
@@ -603,13 +649,34 @@ pub fn poll_once<T: TelegramTransport>(
     TelegramBot::new(model.clone())?.poll_once(transport, offset)
 }
 
+/// One poll cycle against an ensemble bundle with any transport
+/// (builds the member MLPs each call; use
+/// [`TelegramBot::new_ensemble`] in a loop).
+pub fn poll_once_ensemble<T: TelegramTransport>(
+    model: &EnsembleModel,
+    transport: &T,
+    offset: &mut i64,
+) -> Result<usize> {
+    TelegramBot::new_ensemble(model.clone())?.poll_once(transport, offset)
+}
+
 /// Run the Telegram bot for `model` until Ctrl-C. `api_base` may be
 /// empty for [`DEFAULT_API_BASE`] or point at a local Bot API server.
 /// Requires the system `curl` binary for HTTPS.
 pub fn run_bot(model: AnyModelFile, token: &str, api_base: &str) -> Result<()> {
+    run_bot_with(TelegramBot::new(model)?, token, api_base)
+}
+
+/// Run the Telegram bot for an ensemble bundle until Ctrl-C (same
+/// token/`api_base`/curl rules as [`run_bot`]); feature values get
+/// the members' averaged prediction.
+pub fn run_bot_ensemble(model: EnsembleModel, token: &str, api_base: &str) -> Result<()> {
+    run_bot_with(TelegramBot::new_ensemble(model)?, token, api_base)
+}
+
+fn run_bot_with(bot: TelegramBot, token: &str, api_base: &str) -> Result<()> {
     let transport = CurlTransport::new(token, api_base)?;
     transport.check_curl()?;
-    let bot = TelegramBot::new(model)?;
     println!("Mm AI Train Engine Telegram bot");
     println!(
         "မင်္ဂလာပါ! Bot စတင်ပါပြီ — Telegram မှာ /start ပို့ပါ။ (api base: {}, Ctrl-C to stop)",

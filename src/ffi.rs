@@ -4,7 +4,8 @@
 //! - [`mmte_version`] and [`mmte_last_error`] return pointers owned by
 //!   this library. Do NOT free them. The `mmte_last_error` pointer is
 //!   valid until the next `mmte_*` call on the same thread.
-//! - [`mmte_predict_json`], [`mmte_chat_json`],
+//! - [`mmte_predict_json`], [`mmte_predict_ensemble_json`],
+//!   [`mmte_predict_ensemble_base64_json`], [`mmte_chat_json`],
 //!   [`mmte_model_info_json`], [`mmte_train_text_json`],
 //!   [`mmte_train_image_json`], [`mmte_predict_image_json`],
 //!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`],
@@ -87,7 +88,8 @@ pub extern "C" fn mmte_last_error() -> *const c_char {
     })
 }
 
-/// Free a string returned by [`mmte_predict_json`], [`mmte_chat_json`],
+/// Free a string returned by [`mmte_predict_json`],
+/// [`mmte_predict_ensemble_json`], [`mmte_chat_json`],
 /// [`mmte_model_info_json`], [`mmte_train_text_json`],
 /// [`mmte_train_image_json`] or [`mmte_predict_image_json`]. Null is a
 /// no-op. Freeing any other
@@ -325,10 +327,18 @@ fn any_model_from_gguf_bytes(bytes: &[u8]) -> Result<(AnyModelFile, String), Str
         Some("mmte-forecast") => AnyModelFile::Forecast(
             crate::gguf::forecast_from_gguf(&file).map_err(|e| e.to_string())?,
         ),
+        Some("mmte-ensemble") => {
+            return Err(
+                "gguf: this is an ensemble bundle (mmte-ensemble); predict it with \
+                 mmte_predict_ensemble_json / mmte_predict_ensemble_base64_json \
+                 (mmte_model_info_json describes it)"
+                    .into(),
+            )
+        }
         Some(other) => {
             return Err(format!(
                 "gguf: architecture {other:?} is not an Mm AI Train Engine model \
-                 (expected mmte-mlp/mmte-gpt/mmte-cnn/mmte-audio/mmte-forecast/llama); other GGUF runners' models \
+                 (expected mmte-mlp/mmte-ensemble/mmte-gpt/mmte-cnn/mmte-audio/mmte-forecast/llama); other GGUF runners' models \
                  cannot be loaded by this engine"
             ))
         }
@@ -338,6 +348,20 @@ fn any_model_from_gguf_bytes(bytes: &[u8]) -> Result<(AnyModelFile, String), Str
 }
 
 fn model_info_inner(bytes: &[u8]) -> Result<String, String> {
+    // Ensemble bundles have no AnyModelFile variant; describe them
+    // through the same runtime info body the web server serves
+    // (kind "ensemble", features/classes/outputs, member count) so
+    // the app Bot page can build its feature form before predicting
+    // with mmte_predict_ensemble_json.
+    if crate::ensemble::is_ensemble_gguf(bytes) {
+        let ensemble =
+            crate::ensemble::load_ensemble_gguf_bytes(bytes).map_err(|e| e.to_string())?;
+        let runtime = ModelRuntime::new_ensemble(ensemble).map_err(|e| e.to_string())?;
+        let info = runtime.info_json();
+        let body = info.strip_suffix('}').unwrap_or(&info);
+        // info_json already carries architecture mmte-ensemble.
+        return Ok(format!("{body},\"is_text\":false}}"));
+    }
     let (model, arch) = any_model_from_gguf_bytes(bytes)?;
     // Building the runtime validates the model end to end (tokenizer
     // + GPT for text, MLP shapes for tabular), so a model that
@@ -2961,6 +2985,94 @@ pub extern "C" fn mmte_cv_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_cv_json", cv_inner)
 }
 
+fn explain_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_TUNE_INPUT_BYTES {
+        return Err(format!(
+            "explain request is {} bytes, over the {MAX_TUNE_INPUT_BYTES}-byte limit",
+            input_json.len()
+        ));
+    }
+    let value =
+        parse_json_document(input_json).map_err(|e| format!("explain request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("explain request: expected a JSON object".into()),
+    };
+    let model_json = match object_field(entries, "model_json") {
+        Some(Json::Str(text)) if !text.trim().is_empty() => text.clone(),
+        _ => return Err("explain request: \"model_json\" must be the model JSON text".into()),
+    };
+    let model = parse_model_json(&model_json).map_err(|e| e.to_string())?;
+    let csv = match object_field(entries, "csv") {
+        Some(Json::Str(text)) if !text.trim().is_empty() => text.clone(),
+        _ => return Err("explain request: \"csv\" must be the pasted CSV text".into()),
+    };
+    if csv.len() > MAX_TUNE_CSV_BYTES {
+        return Err(format!(
+            "explain request: csv is {} bytes, over the {MAX_TUNE_CSV_BYTES}-byte limit; paste fewer rows or use the CLI (mm-ai-train explain)",
+            csv.len()
+        ));
+    }
+    let label = match object_field(entries, "label") {
+        Some(Json::Str(text)) if !text.trim().is_empty() => text.trim().to_string(),
+        _ if !model.label_name.is_empty() => model.label_name.clone(),
+        _ => return Err("explain request: \"label\" must name the label column".into()),
+    };
+    let repeats = train_int_field(entries, "repeats", 10, 1, crate::explain::MAX_REPEATS)?;
+    let seed = match object_field(entries, "seed") {
+        None | Some(Json::Null) => 42u64,
+        Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => return Err("explain request: \"seed\" must be a non-negative integer".into()),
+    };
+    let feature_refs: Vec<&str> = model.feature_names.iter().map(|f| f.as_str()).collect();
+    let dataset = if model.classification {
+        let (raw, csv_classes) =
+            crate::formats::classification_from_csv_str_labeled(&csv, &feature_refs, &label)
+                .map_err(|e| e.to_string())?;
+        let mut labels = Vec::with_capacity(raw.len());
+        for &id in raw.labels() {
+            let name = &csv_classes[id];
+            let mapped = model
+                .class_names
+                .iter()
+                .position(|c| c == name)
+                .ok_or_else(|| {
+                    format!(
+                        "explain request: class {name:?} is not a model class ({})",
+                        model.class_names.join(", ")
+                    )
+                })?;
+            labels.push(mapped);
+        }
+        crate::data::Dataset::classification(raw.inputs().to_vec(), labels)
+            .map_err(|e| e.to_string())?
+    } else {
+        crate::formats::regression_from_csv_str(&csv, &feature_refs, &[label.as_str()])
+            .map_err(|e| e.to_string())?
+    };
+    let config = crate::explain::ExplainConfig::default()
+        .with_repeats(repeats)
+        .with_seed(seed);
+    let result = crate::explain::permutation_importance_model_file(&model, &dataset, &config)
+        .map_err(|e| e.to_string())?;
+    // ExplainResult::to_json has no "ok" field; splice it in so the
+    // app checks one shape for every tabular entry point.
+    let body = result.to_json();
+    Ok(format!("{{\"ok\":true,{}", &body[1..]))
+}
+
+/// Permutation feature importance for a trained tabular model (app
+/// Train page "Explain features"; FFI twin of CLI `explain`). Input:
+/// `{"model_json":"...","csv":"...","label":"label","repeats":10,
+/// "seed":42}`. Returns `{"ok":true,"metric","baseline","rows",
+/// "features":[{name,importance,std,share,...}]}` or
+/// `{"ok":false,"error":"..."}`. Caller frees with
+/// [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_explain_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_explain_json", explain_inner)
+}
+
 fn train_ensemble_inner(input_json: &str) -> Result<String, String> {
     let value =
         parse_json_document(input_json).map_err(|e| format!("ensemble request json: {e}"))?;
@@ -3105,10 +3217,13 @@ fn train_ensemble_inner(input_json: &str) -> Result<String, String> {
     crate::ensemble::load_ensemble_gguf_bytes(&gguf).map_err(|e| e.to_string())?;
     // No model_json: a single-model JSON cannot represent the averaged
     // ensemble, and sending one member would make Bot predictions
-    // silently differ from the GGUF bundle. The app says so honestly;
-    // CLI `predict` runs the bundle itself.
+    // silently differ from the GGUF bundle. The app Bot predicts the
+    // bundle itself via mmte_predict_ensemble_base64_json (passing
+    // model_gguf_base64 straight through) or
+    // mmte_predict_ensemble_json on the saved bytes.
     Ok(format!(
-        "{{\"ok\":true,\"members\":{},\"metric\":\"{}\",\"val_metric\":{:?},\
+        "{{\"ok\":true,\"kind\":\"ensemble\",\"architecture\":\"mmte-ensemble\",\
+         \"members\":{},\"metric\":\"{}\",\"val_metric\":{:?},\
          \"model_gguf_base64\":\"{}\"}}",
         members,
         if req.regression { "rmse" } else { "accuracy" },
@@ -3130,6 +3245,267 @@ fn train_ensemble_inner(input_json: &str) -> Result<String, String> {
 #[no_mangle]
 pub extern "C" fn mmte_train_ensemble_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_train_ensemble_json", train_ensemble_inner)
+}
+
+// ------------------------------------------------------- ensemble predict
+
+/// Largest whole input JSON accepted by
+/// [`mmte_predict_ensemble_base64_json`]: the base64 bundle dominates
+/// (same ceiling as the audio/forecast predict requests).
+const MAX_ENSEMBLE_PREDICT_INPUT_BYTES: usize = 48 * 1024 * 1024;
+/// Largest decoded ensemble bundle accepted by the base64 entry
+/// point (what fits under the input ceiling above). Bigger bundles
+/// predict through [`mmte_predict_ensemble_json`] on raw bytes, the
+/// CLI, or `serve` — never silently truncated.
+const MAX_ENSEMBLE_MODEL_BYTES: usize = 36 * 1024 * 1024;
+/// Most feature values accepted by the ensemble predict entry
+/// points (the bundle's own input width is the real check; this
+/// only bounds parsing work).
+const MAX_ENSEMBLE_FEATURES: usize = 100_000;
+/// Largest `features_json` string accepted by
+/// [`mmte_predict_ensemble_json`].
+const MAX_ENSEMBLE_FEATURES_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+fn predict_ensemble_inner(bytes: &[u8], features: &[f32]) -> Result<String, String> {
+    if features.len() > MAX_ENSEMBLE_FEATURES {
+        return Err(format!(
+            "ensemble predict: {} features, over the {MAX_ENSEMBLE_FEATURES}-feature limit",
+            features.len()
+        ));
+    }
+    if !crate::ensemble::is_ensemble_gguf(bytes) {
+        // Name what was actually passed, so the app can route a
+        // single MLP to mmte_predict_json instead of guessing.
+        if crate::gguf::is_gguf(bytes) {
+            if let Ok(file) = parse_gguf_bytes(bytes) {
+                if let Some(arch) = architecture(&file) {
+                    return Err(format!(
+                        "ensemble predict: expected an mmte-ensemble GGUF bundle, \
+                         got architecture {arch:?}; single MLP models predict with \
+                         mmte_predict_json, text models chat with mmte_chat_json"
+                    ));
+                }
+            }
+        }
+        return Err(
+            "ensemble predict: model is not an mmte-ensemble GGUF bundle \
+             (train --ensemble / mmte_train_ensemble_json output)"
+                .into(),
+        );
+    }
+    let ensemble = crate::ensemble::load_ensemble_gguf_bytes(bytes).map_err(|e| e.to_string())?;
+    let prepared = ensemble.prepare().map_err(|e| e.to_string())?;
+    // Averaged prediction: mean class probabilities (classification)
+    // / mean un-standardized outputs (regression), each member
+    // applying its own standardization. Width/finiteness errors
+    // name the expected features.
+    let outputs = prepared.predict(features).map_err(|e| e.to_string())?;
+    if outputs.iter().any(|v| !v.is_finite()) {
+        return Err("prediction produced a non-finite value".into());
+    }
+    let members = prepared.len();
+    if prepared.classification() {
+        let mut best = 0usize;
+        for (i, &prob) in outputs.iter().enumerate().skip(1) {
+            if prob > outputs[best] {
+                best = i;
+            }
+        }
+        let classes: Vec<String> = prepared
+            .class_names()
+            .iter()
+            .map(|c| json_escape(c))
+            .collect();
+        let probs: Vec<String> = outputs.iter().map(|p| format!("{p:?}")).collect();
+        // No "logits": averaged probabilities have no single logit
+        // vector, and inventing one would misrepresent the ensemble.
+        Ok(format!(
+            "{{\"ok\":true,\"kind\":\"ensemble\",\"architecture\":\"mmte-ensemble\",\
+             \"members\":{members},\"task\":\"classification\",\"classes\":[{}],\
+             \"probabilities\":[{}],\"predicted\":{},\"predicted_index\":{best}}}",
+            classes.join(","),
+            probs.join(","),
+            json_escape(&prepared.class_names()[best]),
+        ))
+    } else {
+        let names: Vec<String> = prepared
+            .output_names()
+            .iter()
+            .map(|n| json_escape(n))
+            .collect();
+        let values: Vec<String> = outputs.iter().map(|v| format!("{v:?}")).collect();
+        Ok(format!(
+            "{{\"ok\":true,\"kind\":\"ensemble\",\"architecture\":\"mmte-ensemble\",\
+             \"members\":{members},\"task\":\"regression\",\"output_names\":[{}],\
+             \"outputs\":[{}]}}",
+            names.join(","),
+            values.join(","),
+        ))
+    }
+}
+
+fn predict_ensemble_base64_inner(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_ENSEMBLE_PREDICT_INPUT_BYTES {
+        return Err(format!(
+            "ensemble predict request is {} bytes, over the \
+             {MAX_ENSEMBLE_PREDICT_INPUT_BYTES}-byte limit; predict bigger bundles \
+             with mmte_predict_ensemble_json on raw bytes, or use the CLI / serve",
+            input_json.len()
+        ));
+    }
+    let value = parse_json_document(input_json)
+        .map_err(|e| format!("ensemble predict request json: {e}"))?;
+    let entries = match &value {
+        Json::Obj(entries) => entries,
+        _ => return Err("ensemble predict request: expected a JSON object".into()),
+    };
+    // Primary name matches mmte_train_ensemble_json's reply field, so
+    // the app can pass it straight through; gguf_base64 / gguf_b64
+    // match the audio/forecast predict convention.
+    let mut model_b64: Option<&str> = None;
+    for field in ["model_gguf_base64", "gguf_base64", "gguf_b64"] {
+        match object_field(entries, field) {
+            Some(Json::Str(text)) => {
+                model_b64 = Some(text);
+                break;
+            }
+            Some(_) => {
+                return Err(format!(
+                    "ensemble predict request: \"{field}\" must be a base64 string"
+                ))
+            }
+            None => {}
+        }
+    }
+    let model_b64 = model_b64.ok_or(
+        "ensemble predict request: \"model_gguf_base64\" is required \
+         (the mmte-ensemble GGUF bundle, base64)",
+    )?;
+    let features = match object_field(entries, "features") {
+        Some(Json::Arr(items)) => {
+            if items.len() > MAX_ENSEMBLE_FEATURES {
+                return Err(format!(
+                    "ensemble predict request: {} features, over the \
+                     {MAX_ENSEMBLE_FEATURES}-feature limit",
+                    items.len()
+                ));
+            }
+            let mut features = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Json::Num(n) if n.is_finite() => features.push(*n as f32),
+                    _ => {
+                        return Err("ensemble predict request: \"features\" must be an array \
+                             of finite numbers"
+                            .into())
+                    }
+                }
+            }
+            features
+        }
+        Some(_) => {
+            return Err("ensemble predict request: \"features\" must be an array of numbers".into())
+        }
+        None => return Err("ensemble predict request: \"features\" is required".into()),
+    };
+    let bytes = base64_decode(model_b64, "model", MAX_ENSEMBLE_MODEL_BYTES)?;
+    predict_ensemble_inner(&bytes, &features)
+}
+
+/// Predict one feature row with an ensemble GGUF bundle held in
+/// memory — the app Bot page's ensemble prediction (the bundle
+/// [`mmte_train_ensemble_json`] returns / `train --ensemble` writes).
+///
+/// - `model_bytes` / `model_len`: the whole `mmte-ensemble` `.gguf`
+///   file's bytes, borrowed for the call duration (same convention
+///   as [`mmte_chat_json`] / [`mmte_model_info_json`], which also
+///   describes the bundle: kind/features/classes/members).
+/// - `features_json`: `[1.0, 2.0]` or `{"features": [1.0, 2.0]}` —
+///   raw feature values in bundle feature order.
+///
+/// Returns a caller-owned JSON string (free with
+/// [`mmte_free_string`]): classification `{"ok":true,
+/// "kind":"ensemble","architecture":"mmte-ensemble","members":n,
+/// "task":"classification","classes":[...],"probabilities":[...],
+/// "predicted":"...","predicted_index":i}` (mean member
+/// probabilities; no `logits` — an average has none), regression
+/// `{...,"task":"regression","output_names":[...],"outputs":[...]}`
+/// (mean member outputs), or `{"error":"..."}` on any bad input:
+/// null/empty/oversized buffers, non-ensemble or invalid bundle,
+/// wrong feature count, non-finite features. The bundle is
+/// re-parsed on every call (stateless FFI, app owns the bytes).
+/// Never returns null for bad input; null only if allocating the
+/// result string itself fails.
+#[no_mangle]
+pub extern "C" fn mmte_predict_ensemble_json(
+    model_bytes: *const u8,
+    model_len: usize,
+    features_json: *const c_char,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if features_json.is_null() {
+            return error_json("mmte_predict_ensemble_json: features_json is null");
+        }
+        // SAFETY: as in mmte_predict_json, non-null pointers must be
+        // valid for the call duration (documented contract).
+        let bytes = match unsafe {
+            borrow_model_bytes(model_bytes, model_len, "mmte_predict_ensemble_json")
+        } {
+            Ok(bytes) => bytes,
+            Err(message) => return error_json(&message),
+        };
+        let features_text = match unsafe { CStr::from_ptr(features_json) }.to_str() {
+            Ok(text) => text,
+            Err(_) => {
+                return error_json("mmte_predict_ensemble_json: features_json is not valid UTF-8")
+            }
+        };
+        if features_text.len() > MAX_ENSEMBLE_FEATURES_JSON_BYTES {
+            return error_json(&format!(
+                "mmte_predict_ensemble_json: features_json is {} bytes, over the \
+                 {MAX_ENSEMBLE_FEATURES_JSON_BYTES}-byte limit",
+                features_text.len()
+            ));
+        }
+        let features = match parse_features(features_text) {
+            Ok(features) => features,
+            Err(message) => return error_json(&message),
+        };
+        match predict_ensemble_inner(bytes, &features) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => error_json("mmte_predict_ensemble_json: internal panic caught"),
+    };
+    into_c_string(json)
+}
+
+/// Predict one feature row with an ensemble bundle passed
+/// base64-encoded inside a single JSON argument — the twin of
+/// [`mmte_predict_ensemble_json`] for callers holding the
+/// `model_gguf_base64` string [`mmte_train_ensemble_json`] returns
+/// (pass it straight through, no decode/re-encode in the app).
+///
+/// Input: `{"model_gguf_base64":"...","features":[1.0,2.0]}`
+/// (`gguf_base64` / `gguf_b64` accepted as aliases). Success reply
+/// is identical to [`mmte_predict_ensemble_json`]; errors are
+/// `{"ok":false,"error":"..."}` (the single-JSON-argument
+/// convention). Input over 48 MiB / decoded bundle over 36 MiB is a
+/// clear error pointing at the raw-bytes entry point. Caller frees
+/// with [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_predict_ensemble_base64_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(
+        input_json,
+        "mmte_predict_ensemble_base64_json",
+        predict_ensemble_base64_inner,
+    )
 }
 
 /// Shared null/panic-safe entry for single-JSON-argument functions.

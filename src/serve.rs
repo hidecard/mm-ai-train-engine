@@ -14,12 +14,19 @@
 //!   replies `{"reply": "..."}` using the same Q&A prompt + generation
 //!   defaults as the CLI `chat` command. Optional `max_tokens`,
 //!   `temperature` and `top_k` fields override the defaults (clamped).
-//! - `POST /api/predict` `{"features": [..]}` — MLP models only;
-//!   classification replies with `prediction`, `class_index`,
+//! - `POST /api/predict` `{"features": [..]}` — MLP and ensemble
+//!   models; classification replies with `prediction`, `class_index`,
 //!   `probabilities` (name -> probability) and `probability_list`;
 //!   regression replies with `outputs` (name -> value), `values`, and
 //!   `prediction` when there is a single output. Same standardization,
 //!   softmax and un-standardization as the CLI `predict`/`bot` commands.
+//!   An ensemble bundle (`mmte-ensemble`, via [`serve_ensemble`] /
+//!   [`spawn_ensemble_server`]) averages its members — mean class
+//!   probabilities / mean regression outputs — and its info/predict
+//!   replies additionally carry `kind: "ensemble"` and the member
+//!   count, so a client can tell averaged answers from single-model
+//!   ones. `AnyModelFile` has no ensemble variant, so callers dispatch
+//!   on [`crate::ensemble::is_ensemble_gguf`] before `load_any_model`.
 //!
 //! Image (CNN) models serve `/` and `/api/info`; chat/predict return a
 //! clear `400` pointing at `predict-image`. Wrong-kind requests and
@@ -41,6 +48,7 @@ use crate::checkpoint::{
     AnyModelFile, AudioModelFile, ForecastModelFile, ImageModelFile, LlamaModelFile, ModelFile,
     TextModelFile,
 };
+use crate::ensemble::{EnsembleModel, PreparedEnsemble};
 use crate::error::Result;
 use crate::formats::{self, Json};
 use crate::gpt::Gpt;
@@ -86,7 +94,18 @@ impl Default for ServeConfig {
 /// Serve `model` on `config.host:config.port`, blocking until the
 /// listener fails (stop with Ctrl-C). Prints the URL once listening.
 pub fn serve(model: AnyModelFile, config: ServeConfig) -> Result<()> {
-    let runtime = Arc::new(ModelRuntime::new(model)?);
+    serve_runtime(Arc::new(ModelRuntime::new(model)?), config)
+}
+
+/// Serve an ensemble GGUF bundle (loaded with
+/// [`crate::ensemble::load_ensemble_gguf`]), blocking like [`serve`].
+/// `/api/predict` answers with the members' averaged prediction;
+/// `/api/info` reports `kind: "ensemble"` with the member count.
+pub fn serve_ensemble(model: EnsembleModel, config: ServeConfig) -> Result<()> {
+    serve_runtime(Arc::new(ModelRuntime::new_ensemble(model)?), config)
+}
+
+fn serve_runtime(runtime: Arc<ModelRuntime>, config: ServeConfig) -> Result<()> {
     let listener = TcpListener::bind((config.host.as_str(), config.port))?;
     let addr = listener.local_addr()?;
     println!("Mm AI Train Engine web chat");
@@ -139,7 +158,16 @@ impl Drop for ServerHandle {
 /// Bind and serve in a background thread. Port 0 picks an ephemeral
 /// port; read it back with [`ServerHandle::addr`].
 pub fn spawn_server(model: AnyModelFile, host: &str, port: u16) -> Result<ServerHandle> {
-    let runtime = Arc::new(ModelRuntime::new(model)?);
+    spawn_runtime(Arc::new(ModelRuntime::new(model)?), host, port)
+}
+
+/// Bind and serve an ensemble bundle in a background thread, like
+/// [`spawn_server`] (port 0 = ephemeral; see [`serve_ensemble`]).
+pub fn spawn_ensemble_server(model: EnsembleModel, host: &str, port: u16) -> Result<ServerHandle> {
+    spawn_runtime(Arc::new(ModelRuntime::new_ensemble(model)?), host, port)
+}
+
+fn spawn_runtime(runtime: Arc<ModelRuntime>, host: &str, port: u16) -> Result<ServerHandle> {
     let listener = TcpListener::bind((host, port))?;
     let addr = listener.local_addr()?;
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -217,6 +245,9 @@ pub(crate) enum ModelRuntime {
     Mlp {
         file: ModelFile,
         mlp: Mlp,
+    },
+    Ensemble {
+        prepared: PreparedEnsemble,
     },
     Text {
         engine: TextEngine,
@@ -308,9 +339,26 @@ impl ModelRuntime {
         })
     }
 
+    /// Runtime for an ensemble bundle: validate + build every member
+    /// MLP once (see [`PreparedEnsemble`]).
+    pub(crate) fn new_ensemble(model: EnsembleModel) -> Result<Self> {
+        Ok(ModelRuntime::Ensemble {
+            prepared: model.prepare()?,
+        })
+    }
+
+    /// Member count for an ensemble runtime, `None` otherwise.
+    pub(crate) fn ensemble_members(&self) -> Option<usize> {
+        match self {
+            ModelRuntime::Ensemble { prepared } => Some(prepared.len()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             ModelRuntime::Mlp { .. } => "mlp",
+            ModelRuntime::Ensemble { .. } => "ensemble",
             ModelRuntime::Text { .. } => "text",
             ModelRuntime::Image { .. } => "image",
             ModelRuntime::Audio { .. } => "audio",
@@ -321,6 +369,7 @@ impl ModelRuntime {
     pub(crate) fn feature_names(&self) -> Option<&[String]> {
         match self {
             ModelRuntime::Mlp { file, .. } => Some(&file.feature_names),
+            ModelRuntime::Ensemble { prepared } => Some(prepared.feature_names()),
             _ => None,
         }
     }
@@ -328,6 +377,9 @@ impl ModelRuntime {
     pub(crate) fn class_names(&self) -> Option<&[String]> {
         match self {
             ModelRuntime::Mlp { file, .. } if file.classification => Some(&file.class_names),
+            ModelRuntime::Ensemble { prepared } if prepared.classification() => {
+                Some(prepared.class_names())
+            }
             ModelRuntime::Image { file } => Some(&file.class_names),
             ModelRuntime::Audio { file } => Some(file.classifier.classes()),
             _ => None,
@@ -337,6 +389,9 @@ impl ModelRuntime {
     pub(crate) fn output_names(&self) -> Option<&[String]> {
         match self {
             ModelRuntime::Mlp { file, .. } if !file.classification => Some(&file.output_names),
+            ModelRuntime::Ensemble { prepared } if !prepared.classification() => {
+                Some(prepared.output_names())
+            }
             _ => None,
         }
     }
@@ -374,6 +429,65 @@ impl ModelRuntime {
                     file.param_count(),
                     json_f64(file.final_loss),
                     file.final_accuracy.map_or("null".into(), json_f64),
+                )
+            }
+            ModelRuntime::Ensemble { prepared } => {
+                let task = if prepared.classification() {
+                    "classification"
+                } else {
+                    "regression"
+                };
+                let name = if prepared.label_name().is_empty() {
+                    "ensemble model".to_string()
+                } else {
+                    prepared.label_name().to_string()
+                };
+                let members = &prepared.model().members;
+                let member_sizes: Vec<String> = members
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "[{}]",
+                            m.sizes
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    })
+                    .collect();
+                let member_activations: Vec<String> = members
+                    .iter()
+                    .map(|m| m.activation.name().to_string())
+                    .collect();
+                let member_losses: Vec<String> =
+                    members.iter().map(|m| json_f64(m.final_loss)).collect();
+                let member_accuracies: Vec<String> = members
+                    .iter()
+                    .map(|m| m.final_accuracy.map_or("null".into(), json_f64))
+                    .collect();
+                format!(
+                    "{{\"kind\":\"ensemble\",\"name\":{},\"architecture\":\"mmte-ensemble\",\
+                     \"task\":\"{task}\",\"features\":{},\"classes\":{},\"outputs\":{},\
+                     \"label\":{},\"members\":{},\"ensemble_members\":{},\
+                     \"input_dim\":{},\"output_dim\":{},\
+                     \"member_sizes\":[{}],\"member_activations\":{},\
+                     \"params\":{},\"member_final_losses\":[{}],\
+                     \"member_final_accuracies\":[{}]}}",
+                    json_string(&name),
+                    json_string_list(prepared.feature_names()),
+                    json_string_list(prepared.class_names()),
+                    json_string_list(prepared.output_names()),
+                    json_string(prepared.label_name()),
+                    prepared.len(),
+                    prepared.len(),
+                    prepared.input_dim(),
+                    prepared.output_dim(),
+                    member_sizes.join(","),
+                    json_string_list(&member_activations),
+                    prepared.param_count(),
+                    member_losses.join(","),
+                    member_accuracies.join(","),
                 )
             }
             ModelRuntime::Text { engine, .. } => match engine {
@@ -489,6 +603,16 @@ impl ModelRuntime {
                         .into(),
                 ))
             }
+            ModelRuntime::Ensemble { prepared } => {
+                return Err((
+                    400,
+                    format!(
+                        "this is a tabular ensemble model ({} members, averaged); \
+                         use POST /api/predict with {{\"features\":[...]}} instead of chat",
+                        prepared.len()
+                    ),
+                ))
+            }
             ModelRuntime::Image { .. } => {
                 return Err((
                     400,
@@ -543,6 +667,41 @@ impl ModelRuntime {
     /// `predict`/`bot`: standardize, forward, un-standardize regression
     /// outputs, softmax classification logits.
     pub(crate) fn predict(&self, features: &[f32]) -> std::result::Result<Prediction, ReplyError> {
+        if let ModelRuntime::Ensemble { prepared } = self {
+            if features.iter().any(|v| !v.is_finite()) {
+                return Err((400, "\"features\" must contain only finite numbers".into()));
+            }
+            // Averaged member prediction: mean class probabilities
+            // (classification) / mean un-standardized outputs
+            // (regression). Width errors name the expected features.
+            let outputs = prepared
+                .predict(features)
+                .map_err(|e| (400, e.to_string()))?;
+            if outputs.iter().any(|v| !v.is_finite()) {
+                return Err((500, "prediction produced a non-finite value".into()));
+            }
+            return Ok(if prepared.classification() {
+                // Earliest class wins a tie, matching
+                // EnsembleModel::predict_class.
+                let mut class_index = 0usize;
+                for (i, &prob) in outputs.iter().enumerate().skip(1) {
+                    if prob > outputs[class_index] {
+                        class_index = i;
+                    }
+                }
+                let names = padded_names(prepared.class_names(), outputs.len(), "class");
+                Prediction::Classification {
+                    class_name: names[class_index].clone(),
+                    class_index,
+                    probabilities: names.into_iter().zip(outputs).collect(),
+                }
+            } else {
+                let names = padded_names(prepared.output_names(), outputs.len(), "output");
+                Prediction::Regression {
+                    outputs: names.into_iter().zip(outputs).collect(),
+                }
+            });
+        }
         let (file, mlp) = match self {
             ModelRuntime::Mlp { file, mlp } => (file, mlp),
             ModelRuntime::Text { .. } => {
@@ -576,6 +735,10 @@ impl ModelRuntime {
                      supported, use `mm-ai-train predict-forecast`"
                         .into(),
                 ))
+            }
+            // Handled by the early return above.
+            ModelRuntime::Ensemble { .. } => {
+                return Err((500, "internal: ensemble predict dispatch".into()))
             }
         };
         if features.iter().any(|v| !v.is_finite()) {
@@ -811,6 +974,12 @@ fn predict_route(runtime: &ModelRuntime, body: &[u8]) -> std::result::Result<Str
         Some(_) => return Err((400, "\"features\" must be an array of numbers".into())),
         None => return Err((400, "missing \"features\" field".into())),
     };
+    // Ensemble replies say so (additive fields; single-model MLP
+    // replies stay byte-identical to older builds).
+    let ensemble_extra = match runtime.ensemble_members() {
+        Some(members) => format!(",\"kind\":\"ensemble\",\"ensemble_members\":{members}"),
+        None => String::new(),
+    };
     match runtime.predict(&features)? {
         Prediction::Classification {
             class_index,
@@ -824,7 +993,7 @@ fn predict_route(runtime: &ModelRuntime, body: &[u8]) -> std::result::Result<Str
             let list: Vec<String> = probabilities.iter().map(|(_, p)| json_f32(*p)).collect();
             Ok(format!(
                 "{{\"prediction\":{},\"class_index\":{class_index},\
-                 \"probabilities\":{{{}}},\"probability_list\":[{}]}}",
+                 \"probabilities\":{{{}}},\"probability_list\":[{}]{ensemble_extra}}}",
                 json_string(&class_name),
                 map.join(","),
                 list.join(","),
@@ -842,7 +1011,7 @@ fn predict_route(runtime: &ModelRuntime, body: &[u8]) -> std::result::Result<Str
                 String::new()
             };
             Ok(format!(
-                "{{\"outputs\":{{{}}},\"values\":[{}]{single}}}",
+                "{{\"outputs\":{{{}}},\"values\":[{}]{single}{ensemble_extra}}}",
                 map.join(","),
                 list.join(","),
             ))
@@ -1168,7 +1337,9 @@ async function init(){
     const info=await res.json();
     if(!res.ok)throw new Error(info.error||("HTTP "+res.status));
     let detail="အမျိုးအစား / Kind: "+info.kind+" · "+(info.name||"");
-    if(info.kind==="mlp"){
+    if(info.kind==="mlp"||info.kind==="ensemble"){
+      if(info.kind==="ensemble")detail+="\nEnsemble members: "+info.members+
+        " (averaged prediction)";
       detail+="\nFeatures: "+(info.features||[]).join(", ");
       if(info.classes&&info.classes.length)detail+="\nClasses: "+info.classes.join(", ");
       if(info.outputs&&info.outputs.length)detail+="\nOutputs: "+info.outputs.join(", ");
@@ -1183,7 +1354,7 @@ async function init(){
     infoEl.textContent=detail;
     infoEl.style.whiteSpace="pre-wrap";
     if(info.kind==="text")setupText();
-    else if(info.kind==="mlp")setupMlp(info);
+    else if(info.kind==="mlp"||info.kind==="ensemble")setupMlp(info);
     else bubble("ဒီ model အတွက် web chat မရှိပါ / No web chat for this model kind.","bot");
   }catch(err){
     infoEl.textContent="အချက်အလက် မဖတ်နိုင်ပါ / Could not load model info.";

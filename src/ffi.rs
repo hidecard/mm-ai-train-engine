@@ -11,7 +11,8 @@
 //!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`],
 //!   [`mmte_train_forecast_json`],
 //!   [`mmte_predict_forecast_json`], [`mmte_tune_json`],
-//!   [`mmte_cv_json`] and [`mmte_train_ensemble_json`] return
+//!   [`mmte_cv_json`], [`mmte_train_ensemble_json`],
+//!   [`mmte_explain_json`] and [`mmte_explain_ensemble_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -2985,10 +2986,95 @@ pub extern "C" fn mmte_cv_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_cv_json", cv_inner)
 }
 
+/// Largest whole input JSON accepted by [`mmte_explain_json`] /
+/// [`mmte_explain_ensemble_json`]: an ensemble explain request
+/// carries the base64 GGUF bundle, so this matches the ensemble
+/// predict ceiling; the `csv` field (256 KB) and a `model_json`
+/// field (2 MB, the old whole-request cap) are capped separately,
+/// and the decoded bundle at `MAX_ENSEMBLE_MODEL_BYTES`.
+const MAX_EXPLAIN_INPUT_BYTES: usize = 48 * 1024 * 1024;
+/// Largest `model_json` text accepted by the explain entry points
+/// (the pre-ensemble whole-request cap, kept for single models).
+const MAX_EXPLAIN_MODEL_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// The model one explain request names: a single tabular model
+/// (`model_json`) or an ensemble GGUF bundle
+/// (`model_gguf_base64`, scored on its averaged predictions).
+enum ExplainModel {
+    Single(crate::checkpoint::ModelFile),
+    Ensemble(crate::ensemble::EnsembleModel),
+}
+
+impl ExplainModel {
+    fn classification(&self) -> bool {
+        match self {
+            ExplainModel::Single(model) => model.classification,
+            // load_ensemble_gguf_bytes validated the members, so a
+            // first member always exists.
+            ExplainModel::Ensemble(model) => model.classification().unwrap_or(true),
+        }
+    }
+    fn feature_names(&self) -> &[String] {
+        match self {
+            ExplainModel::Single(model) => &model.feature_names,
+            ExplainModel::Ensemble(model) => &model.members[0].feature_names,
+        }
+    }
+    fn class_names(&self) -> &[String] {
+        match self {
+            ExplainModel::Single(model) => &model.class_names,
+            ExplainModel::Ensemble(model) => &model.members[0].class_names,
+        }
+    }
+    fn label_name(&self) -> &str {
+        match self {
+            ExplainModel::Single(model) => &model.label_name,
+            ExplainModel::Ensemble(model) => &model.members[0].label_name,
+        }
+    }
+}
+
+/// Labelled dataset for one explain run: CSV columns picked by the
+/// model's feature names, classification labels remapped onto the
+/// model's class order (an unknown class is a clear error).
+fn explain_dataset(
+    model: &ExplainModel,
+    csv: &str,
+    label: &str,
+) -> Result<crate::data::Dataset, String> {
+    let feature_refs: Vec<&str> = model.feature_names().iter().map(|f| f.as_str()).collect();
+    if model.classification() {
+        let (raw, csv_classes) =
+            crate::formats::classification_from_csv_str_labeled(csv, &feature_refs, label)
+                .map_err(|e| e.to_string())?;
+        let mut labels = Vec::with_capacity(raw.len());
+        for &id in raw.labels() {
+            let name = &csv_classes[id];
+            let mapped = model
+                .class_names()
+                .iter()
+                .position(|c| c == name)
+                .ok_or_else(|| {
+                    format!(
+                        "explain request: class {name:?} is not a model class ({})",
+                        model.class_names().join(", ")
+                    )
+                })?;
+            labels.push(mapped);
+        }
+        crate::data::Dataset::classification(raw.inputs().to_vec(), labels)
+            .map_err(|e| e.to_string())
+    } else {
+        crate::formats::regression_from_csv_str(csv, &feature_refs, &[label])
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn explain_inner(input_json: &str) -> Result<String, String> {
-    if input_json.len() > MAX_TUNE_INPUT_BYTES {
+    if input_json.len() > MAX_EXPLAIN_INPUT_BYTES {
         return Err(format!(
-            "explain request is {} bytes, over the {MAX_TUNE_INPUT_BYTES}-byte limit",
+            "explain request is {} bytes, over the {MAX_EXPLAIN_INPUT_BYTES}-byte limit; \
+             explain bigger bundles with the CLI (mm-ai-train explain)",
             input_json.len()
         ));
     }
@@ -2998,11 +3084,81 @@ fn explain_inner(input_json: &str) -> Result<String, String> {
         Json::Obj(entries) => entries,
         _ => return Err("explain request: expected a JSON object".into()),
     };
+    // Exactly one model source: "model_json" (single tabular model,
+    // the original v1.8 shape) or "model_gguf_base64" (an
+    // mmte-ensemble GGUF bundle, averaged-probability explain;
+    // gguf_base64 / gguf_b64 aliases match ensemble predict).
     let model_json = match object_field(entries, "model_json") {
-        Some(Json::Str(text)) if !text.trim().is_empty() => text.clone(),
-        _ => return Err("explain request: \"model_json\" must be the model JSON text".into()),
+        Some(Json::Str(text)) if !text.trim().is_empty() => Some(text.clone()),
+        Some(Json::Null) | None => None,
+        Some(_) => {
+            return Err("explain request: \"model_json\" must be the model JSON text".into())
+        }
     };
-    let model = parse_model_json(&model_json).map_err(|e| e.to_string())?;
+    let mut model_b64: Option<&str> = None;
+    for field in ["model_gguf_base64", "gguf_base64", "gguf_b64"] {
+        match object_field(entries, field) {
+            Some(Json::Str(text)) if !text.trim().is_empty() => {
+                model_b64 = Some(text);
+                break;
+            }
+            Some(Json::Null) | None => {}
+            Some(_) => {
+                return Err(format!(
+                    "explain request: \"{field}\" must be a base64 string"
+                ))
+            }
+        }
+    }
+    let model = match (model_json, model_b64) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "explain request: pass exactly one of \"model_json\" (single model) \
+                 or \"model_gguf_base64\" (ensemble GGUF bundle), not both"
+                    .into(),
+            )
+        }
+        (Some(text), None) => {
+            if text.len() > MAX_EXPLAIN_MODEL_JSON_BYTES {
+                return Err(format!(
+                    "explain request: model_json is {} bytes, over the \
+                     {MAX_EXPLAIN_MODEL_JSON_BYTES}-byte limit",
+                    text.len()
+                ));
+            }
+            ExplainModel::Single(parse_model_json(&text).map_err(|e| e.to_string())?)
+        }
+        (None, Some(b64)) => {
+            let bytes = base64_decode(b64, "model", MAX_ENSEMBLE_MODEL_BYTES)?;
+            if !crate::ensemble::is_ensemble_gguf(&bytes) {
+                // Name what was actually passed, like ensemble predict.
+                if crate::gguf::is_gguf(&bytes) {
+                    if let Ok(file) = parse_gguf_bytes(&bytes) {
+                        if let Some(arch) = architecture(&file) {
+                            return Err(format!(
+                                "explain request: expected an mmte-ensemble GGUF bundle, \
+                                 got architecture {arch:?}; single MLP models explain \
+                                 with \"model_json\""
+                            ));
+                        }
+                    }
+                }
+                return Err(
+                    "explain request: model is not an mmte-ensemble GGUF bundle \
+                     (train --ensemble / mmte_train_ensemble_json output)"
+                        .into(),
+                );
+            }
+            ExplainModel::Ensemble(
+                crate::ensemble::load_ensemble_gguf_bytes(&bytes).map_err(|e| e.to_string())?,
+            )
+        }
+        (None, None) => {
+            return Err("explain request: \"model_json\" (single model) or \
+                 \"model_gguf_base64\" (ensemble GGUF bundle) is required"
+                .into())
+        }
+    };
     let csv = match object_field(entries, "csv") {
         Some(Json::Str(text)) if !text.trim().is_empty() => text.clone(),
         _ => return Err("explain request: \"csv\" must be the pasted CSV text".into()),
@@ -3015,7 +3171,7 @@ fn explain_inner(input_json: &str) -> Result<String, String> {
     }
     let label = match object_field(entries, "label") {
         Some(Json::Str(text)) if !text.trim().is_empty() => text.trim().to_string(),
-        _ if !model.label_name.is_empty() => model.label_name.clone(),
+        _ if !model.label_name().is_empty() => model.label_name().to_string(),
         _ => return Err("explain request: \"label\" must name the label column".into()),
     };
     let repeats = train_int_field(entries, "repeats", 10, 1, crate::explain::MAX_REPEATS)?;
@@ -3024,53 +3180,60 @@ fn explain_inner(input_json: &str) -> Result<String, String> {
         Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
         Some(_) => return Err("explain request: \"seed\" must be a non-negative integer".into()),
     };
-    let feature_refs: Vec<&str> = model.feature_names.iter().map(|f| f.as_str()).collect();
-    let dataset = if model.classification {
-        let (raw, csv_classes) =
-            crate::formats::classification_from_csv_str_labeled(&csv, &feature_refs, &label)
-                .map_err(|e| e.to_string())?;
-        let mut labels = Vec::with_capacity(raw.len());
-        for &id in raw.labels() {
-            let name = &csv_classes[id];
-            let mapped = model
-                .class_names
-                .iter()
-                .position(|c| c == name)
-                .ok_or_else(|| {
-                    format!(
-                        "explain request: class {name:?} is not a model class ({})",
-                        model.class_names.join(", ")
-                    )
-                })?;
-            labels.push(mapped);
-        }
-        crate::data::Dataset::classification(raw.inputs().to_vec(), labels)
-            .map_err(|e| e.to_string())?
-    } else {
-        crate::formats::regression_from_csv_str(&csv, &feature_refs, &[label.as_str()])
-            .map_err(|e| e.to_string())?
-    };
+    let dataset = explain_dataset(&model, &csv, &label)?;
     let config = crate::explain::ExplainConfig::default()
         .with_repeats(repeats)
         .with_seed(seed);
-    let result = crate::explain::permutation_importance_model_file(&model, &dataset, &config)
-        .map_err(|e| e.to_string())?;
-    // ExplainResult::to_json has no "ok" field; splice it in so the
-    // app checks one shape for every tabular entry point.
+    let (result, kind_fields) = match &model {
+        ExplainModel::Single(model) => (
+            crate::explain::permutation_importance_model_file(model, &dataset, &config)
+                .map_err(|e| e.to_string())?,
+            "\"kind\":\"mlp\",".to_string(),
+        ),
+        ExplainModel::Ensemble(model) => (
+            // Averaged predictions: mean class probabilities /
+            // mean outputs, exactly what Bot ensemble predict runs.
+            crate::explain::permutation_importance_ensemble(model, &dataset, &config)
+                .map_err(|e| e.to_string())?,
+            format!(
+                "\"kind\":\"ensemble\",\"architecture\":\"mmte-ensemble\",\"members\":{},",
+                model.len()
+            ),
+        ),
+    };
+    // ExplainResult::to_json has no "ok" field; splice it (plus the
+    // model kind / member count) in so the app checks one shape for
+    // every tabular entry point.
     let body = result.to_json();
-    Ok(format!("{{\"ok\":true,{}", &body[1..]))
+    Ok(format!("{{\"ok\":true,{kind_fields}{}", &body[1..]))
 }
 
 /// Permutation feature importance for a trained tabular model (app
 /// Train page "Explain features"; FFI twin of CLI `explain`). Input:
 /// `{"model_json":"...","csv":"...","label":"label","repeats":10,
-/// "seed":42}`. Returns `{"ok":true,"metric","baseline","rows",
+/// "seed":42}` for a single model, or the same with
+/// `"model_gguf_base64":"..."` (an `mmte-ensemble` GGUF bundle)
+/// instead of `model_json` to explain the ensemble's averaged
+/// predictions. Returns `{"ok":true,"kind":"mlp"|"ensemble",
+/// "members":n (ensemble only),"metric","baseline","rows",
 /// "features":[{name,importance,std,share,...}]}` or
 /// `{"ok":false,"error":"..."}`. Caller frees with
 /// [`mmte_free_string`]. Null-safe and panic-safe.
 #[no_mangle]
 pub extern "C" fn mmte_explain_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_explain_json", explain_inner)
+}
+
+/// Ensemble twin of [`mmte_explain_json`]: identical request/reply
+/// (the ensemble form carries `model_gguf_base64`), present as its
+/// own symbol so the app can tell an engine build that explains
+/// ensembles from an older one that only explains single models —
+/// the Train page then explains honestly instead of failing.
+/// Caller frees with [`mmte_free_string`]. Null-safe and
+/// panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_explain_ensemble_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_explain_ensemble_json", explain_inner)
 }
 
 fn train_ensemble_inner(input_json: &str) -> Result<String, String> {

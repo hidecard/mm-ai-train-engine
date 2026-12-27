@@ -30,6 +30,8 @@
 //! - [`ensemble`] — bagged MLP ensembles in one GGUF bundle
 //!   (serve/telegram/bot/export + quantized bundles).
 //! - [`explain`] — permutation feature importance for tabular models.
+//! - [`evaluate`] — held-out metrics (confusion matrix, ROC AUC, drift PSI).
+//! - [`prune`] — magnitude pruning with sparsity report + masked fine-tune.
 //! - [`text_augment`] — word dropout/swap text augmentation.
 //! - [`audio_augment`] — noise/gain/stretch/pitch/shift audio augmentation.
 //! - [`augment`] — image data augmentation (flip/shift/rotate/crop/…).
@@ -102,6 +104,7 @@ pub mod data;
 pub mod diag;
 pub mod ensemble;
 pub mod error;
+pub mod evaluate;
 pub mod explain;
 pub mod ffi;
 pub mod flac;
@@ -119,6 +122,7 @@ pub mod onnx;
 pub mod optim;
 pub mod pdf;
 pub mod png;
+pub mod prune;
 pub mod rng;
 pub mod schedule;
 pub mod serve;

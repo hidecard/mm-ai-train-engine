@@ -28,10 +28,13 @@ use mm_ai_train_engine::cv::{cross_validate, CvConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::diag::{bench, doctor};
 use mm_ai_train_engine::ensemble::{
-    is_ensemble_gguf, load_ensemble_gguf, save_ensemble_gguf, train_ensemble, EnsembleConfig,
-    EnsembleTemplate,
+    is_ensemble_gguf, load_ensemble_gguf, requantize_ensemble_gguf_bytes, save_ensemble_gguf,
+    train_ensemble, EnsembleConfig, EnsembleTemplate,
 };
 use mm_ai_train_engine::error::Result;
+use mm_ai_train_engine::explain::{
+    permutation_importance_ensemble, permutation_importance_model_file, ExplainConfig,
+};
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gguf::Quantization;
 use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
@@ -43,9 +46,10 @@ use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::pdf;
 use mm_ai_train_engine::rng::Rng;
 use mm_ai_train_engine::schedule::{EarlyStopping, LrSchedule};
-use mm_ai_train_engine::serve::{serve, ServeConfig};
+use mm_ai_train_engine::serve::{serve, serve_ensemble, ServeConfig};
 use mm_ai_train_engine::sqlite::{Database, Value};
-use mm_ai_train_engine::telegram::run_bot;
+use mm_ai_train_engine::telegram::{run_bot, run_bot_ensemble};
+use mm_ai_train_engine::text_augment::{augment_documents, TextAugmentConfig};
 use mm_ai_train_engine::tokenizer::{Tokenizer, EOS_ID};
 use mm_ai_train_engine::train::{accuracy, train_epoch_regression};
 use mm_ai_train_engine::train::{
@@ -64,6 +68,7 @@ COMMANDS:
     train         Train a model from CSV/JSONL/SQLite  (model train လုပ်ရန်)
     tune          Hyperparameter search (grid/random)  (အကောင်းဆုံး setting ရှာရန်)
     cv            K-fold cross-validation metrics      (CV score တိုင်းရန်)
+    explain       Permutation feature importance       (feature အရေးပါမှု ကြည့်ရန်)
     tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
     extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
     train-text    Train a tiny GPT/llama text model    (text model train လုပ်ရန်)
@@ -260,6 +265,32 @@ EXAMPLE:
     mm-ai-train cv --data examples/sample.csv --label label --folds 5
 ";
 
+const EXPLAIN_HELP: &str = "\
+mm-ai-train explain — permutation feature importance
+Feature တစ်ခုချင်း shuffle လုပ်ပြီး model score ဘယ်လောက် ကျသွားလဲ တိုင်းပေးပါတယ်။
+
+USAGE:
+    mm-ai-train explain --model <model.gguf|model.bin|model.json> --data <file.csv> [options]
+
+OPTIONS:
+    --model <path>   Trained tabular MLP or ensemble GGUF bundle [required]
+    --data <path>    CSV with feature + label/target columns [required]
+                     (prefer held-out data the model did not train on)
+    --label <col>    Label/target column [default: the model's label]
+    --repeats <n>    Shuffles per feature, 1..=100 [default: 10]
+    --seed <n>       Random seed [default: 42]
+    --json           Print machine-readable JSON instead of a table
+
+Importance = baseline score minus shuffled score (accuracy lost, or
+RMSE gained for regression); share = fraction of total positive
+importance. Correlated features mask each other, and importance is
+model reliance, not causality.
+
+EXAMPLE:
+    mm-ai-train explain --model model.gguf --data heldout.csv
+    mm-ai-train explain --model ensemble.gguf --data heldout.csv --json
+";
+
 const PREDICT_HELP: &str = "\
 mm-ai-train predict — predict with a trained model
 Train ပြီးသား model နဲ့ အဖြေခန့်မှန်းပေးပါတယ်။
@@ -355,7 +386,10 @@ classification probabilities, default is raw logits/regression).
 Input is the raw feature vector in training order — feature
 normalization/names are NOT in the graph, so apply the same
 normalization as training (see inspect) before feeding it.
-GPT/CNN models cannot export to ONNX yet.
+GPT/CNN models cannot export to ONNX yet. An ensemble GGUF bundle
+exports to .gguf (honouring --quantize for the whole bundle) or to
+ONNX as FIRST MEMBER ONLY, with a printed + embedded warning naming
+the omitted members — that ONNX file is not the ensemble.
 
 GGUF note: .gguf is the real GGUF v3 container. mmte-mlp/mmte-gpt/
 mmte-cnn architectures are custom, so llama.cpp/other GGUF runners
@@ -384,6 +418,7 @@ at the first prompt. Type quit / exit (or EOF) to leave. No network, no API.
 
 EXAMPLE:
     mm-ai-train bot --model my-model.json
+    mm-ai-train bot --model ensemble.gguf   (averaged ensemble prediction)
 ";
 
 const TRAIN_TEXT_HELP: &str = "\
@@ -435,6 +470,13 @@ OPTIONS:
     --step-size <steps> Step-decay interval [default: total steps / 3]
     --gamma <f>       Step-decay factor [default: 0.5]
     --clip <f>        Gradient clipping max norm, 0 = off [default: 1.0]
+    --augment         Add augmented copies of each training document
+                      (word dropout/swap; Q&A: question only, answer
+                      verbatim; numeric tokens protected)
+    --aug-copies <n>  Extra copies per document [default: 1, max 16;
+                      implies --augment]
+    --aug-dropout <f> Word dropout rate 0..=1 [default: 0.05]
+    --aug-swap <f>    Adjacent word swap rate 0..=1 [default: 0.02]
     --tied-embeddings [true|false]
                       Share token embedding and output head (fewer
                       parameters; llama GGUF omits output.weight)
@@ -965,6 +1007,10 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{CV_HELP}");
             Ok(())
         }
+        "explain" if wants_help => {
+            print!("{EXPLAIN_HELP}");
+            Ok(())
+        }
         "train-text" if wants_help => {
             print!("{TRAIN_TEXT_HELP}");
             Ok(())
@@ -1052,6 +1098,7 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "train" => cmd_train(rest).map_err(|e| e.to_string()),
         "tune" => cmd_tune(rest).map_err(|e| e.to_string()),
         "cv" => cmd_cv(rest).map_err(|e| e.to_string()),
+        "explain" => cmd_explain(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
@@ -1648,6 +1695,130 @@ fn cmd_cv(args: &[String]) -> Result<()> {
             result.primary_std * 100.0
         );
     }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- explain
+
+fn cmd_explain(args: &[String]) -> Result<()> {
+    let (json, args) = extract_bool_flag(args, "json").map_err(to_engine_error)?;
+    let options = parse_options(&args, &["model", "data", "label", "repeats", "seed"])
+        .map_err(to_engine_error)?;
+    let model_path = required(&options, "model")
+        .map_err(to_engine_error)?
+        .to_string();
+    let data_path = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    if !data_path.to_lowercase().ends_with(".csv") {
+        return Err(to_engine_error(format!(
+            "explain reads CSV data; {data_path:?} is not a .csv file"
+        )));
+    }
+    let config = ExplainConfig::default()
+        .with_repeats(parse_or(&options, "repeats", 10).map_err(to_engine_error)?)
+        .with_seed(parse_or(&options, "seed", 42).map_err(to_engine_error)?);
+    let bytes = std::fs::read(&model_path)?;
+    // Resolve (classification, feature_names, default label, class/output names)
+    // then load the CSV in model feature order and remap class ids.
+    let (classification, feature_names, default_label, class_names) = if is_ensemble_gguf(&bytes) {
+        let e = load_ensemble_gguf(&model_path)?;
+        let head = e
+            .members
+            .first()
+            .ok_or_else(|| to_engine_error(format!("{model_path}: ensemble has no members")))?;
+        (
+            head.classification,
+            head.feature_names.clone(),
+            head.label_name.clone(),
+            head.class_names.clone(),
+        )
+    } else {
+        let m = load_mlp_model(&model_path)?;
+        (
+            m.classification,
+            m.feature_names.clone(),
+            if m.classification {
+                m.label_name.clone()
+            } else {
+                m.output_names.first().cloned().unwrap_or_default()
+            },
+            m.class_names.clone(),
+        )
+    };
+    let label = options
+        .get("label")
+        .cloned()
+        .unwrap_or_else(|| default_label.clone());
+    if label.is_empty() {
+        return Err(to_engine_error(
+            "explain needs --label (the model carries no label name)".into(),
+        ));
+    }
+    let mut load_options = options.clone();
+    load_options.insert("label".to_string(), label.clone());
+    load_options.insert("features".to_string(), feature_names.join(","));
+    if !classification {
+        load_options.insert("target".to_string(), label.clone());
+    }
+    let (dataset, _features, _label_name, csv_classes) =
+        load_csv(&data_path, &load_options, !classification)?;
+    let dataset = if classification {
+        // CSV class order may differ from the model's; remap by name.
+        let mut labels = Vec::with_capacity(dataset.len());
+        for &id in dataset.labels() {
+            let name = &csv_classes[id];
+            let mapped = class_names.iter().position(|c| c == name).ok_or_else(|| {
+                to_engine_error(format!(
+                    "class {name:?} in {data_path} is not a model class ({})",
+                    class_names.join(", ")
+                ))
+            })?;
+            labels.push(mapped);
+        }
+        Dataset::classification(dataset.inputs().to_vec(), labels)?
+    } else {
+        dataset
+    };
+    let result = if is_ensemble_gguf(&bytes) {
+        let ensemble = load_ensemble_gguf(&model_path)?;
+        permutation_importance_ensemble(&ensemble, &dataset, &config)?
+    } else {
+        let model = load_mlp_model(&model_path)?;
+        permutation_importance_model_file(&model, &dataset, &config)?
+    };
+    if json {
+        println!("{}", result.to_json());
+        return Ok(());
+    }
+    let metric = if result.is_classification() {
+        "accuracy"
+    } else {
+        "RMSE"
+    };
+    println!(
+        "model: {model_path}  data: {data_path} ({} rows, label {label})",
+        result.rows
+    );
+    println!(
+        "baseline {metric}: {:.4}  ({} shuffles/feature, seed {})",
+        result.baseline, result.repeats, result.seed
+    );
+    println!("feature importance (permutation; + = model relies on it):");
+    for f in &result.features {
+        let bar_len = (f.share * 30.0).round() as usize;
+        println!(
+            "  {:<24} importance {:+.4} +- {:.4}  share {:5.1}%  {}",
+            f.name,
+            f.importance,
+            f.std,
+            f.share * 100.0,
+            "#".repeat(bar_len)
+        );
+    }
+    println!(
+        "note: correlated features mask each other; importance is model reliance, not causality. Prefer held-out data."
+    );
     Ok(())
 }
 
@@ -3204,6 +3375,64 @@ fn cmd_export(args: &[String]) -> Result<()> {
             )))
         }
     };
+    let model_bytes = std::fs::read(model_path)?;
+    if is_ensemble_gguf(&model_bytes) {
+        let ensemble = load_ensemble_gguf(model_path)?;
+        if want_onnx {
+            if quant != Quantization::F32 {
+                return Err(to_engine_error(
+                    "--quantize applies to GGUF output, not ONNX".into(),
+                ));
+            }
+            let exported =
+                mm_ai_train_engine::onnx::export_ensemble_onnx_first_member(&ensemble, softmax)?;
+            if let Some(parent) = Path::new(out_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(out_path, &exported.bytes)?;
+            println!(
+                "exported {model_path} -> {out_path} (ONNX, {} bytes)",
+                exported.bytes.len()
+            );
+            println!("warning: {}", exported.warning);
+            return Ok(());
+        }
+        if !out_path.to_lowercase().ends_with(".gguf") {
+            return Err(to_engine_error(
+                "ensemble models are GGUF bundles; export to .gguf (or .onnx first-member-only)"
+                    .into(),
+            ));
+        }
+        let exported = requantize_ensemble_gguf_bytes(&model_bytes, quant)?;
+        if let Some(parent) = Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out_path, &exported.bytes)?;
+        println!(
+            "exported {model_path} -> {out_path} (mmte-ensemble GGUF, {} members, {} parameters, quantization {})",
+            exported.members,
+            exported.params,
+            exported.quantization.name()
+        );
+        if quant != Quantization::F32 && exported.quantized_tensors == 0 {
+            println!(
+                "warning: no tensor was eligible for {} quantization (tensors need >=32 elements, multiple of 32); bundle stayed F32",
+                quant.name()
+            );
+        } else if quant != Quantization::F32 {
+            println!(
+                "quantized {}/{} tensors to {} (lossy; small tensors stay F32)",
+                exported.quantized_tensors,
+                exported.total_tensors,
+                quant.name()
+            );
+        }
+        return Ok(());
+    }
     match load_any_model(model_path)? {
         AnyModelFile::Mlp(model) if want_onnx => {
             if quant != Quantization::F32 {
@@ -3354,6 +3583,10 @@ fn export_llama_gguf(
 fn cmd_bot(args: &[String]) -> Result<()> {
     let options = parse_options(args, &["model"]).map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let model_bytes = std::fs::read(model_path)?;
+    if is_ensemble_gguf(&model_bytes) {
+        return cmd_bot_ensemble(model_path);
+    }
     let model_file = load_mlp_model(model_path)?;
     let model = model_file.to_mlp()?;
 
@@ -3463,6 +3696,118 @@ fn cmd_bot(args: &[String]) -> Result<()> {
     }
 }
 
+/// Interactive bot for an ensemble GGUF bundle: same feature prompts
+/// as the MLP bot, prediction is the averaged ensemble output.
+fn cmd_bot_ensemble(model_path: &str) -> Result<()> {
+    let ensemble = load_ensemble_gguf(model_path)?.prepare()?;
+    let feature_names: Vec<String> = ensemble.feature_names().to_vec();
+    println!(
+        "Mm AI Train Engine bot (ensemble of {} members, averaged)",
+        ensemble.len()
+    );
+    println!("မင်္ဂလာပါ! Ensemble model ကို bot အနေနဲ့ စမ်းနိုင်ပါပြီ။");
+    println!("model: {model_path}");
+    if ensemble.classification() {
+        println!(
+            "task: classification, classes: {}",
+            ensemble.class_names().join(", ")
+        );
+    } else {
+        println!(
+            "task: regression, output: {}",
+            ensemble.output_names().join(", ")
+        );
+    }
+    println!("features: {}", feature_names.join(", "));
+    println!(
+        "Type each feature value when asked, or all values comma-separated. Type quit to exit."
+    );
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    'session: loop {
+        let mut row: Vec<f32> = Vec::with_capacity(feature_names.len());
+        let mut feature_idx = 0;
+        while feature_idx < feature_names.len() {
+            print!("{}: ", feature_names[feature_idx]);
+            std::io::stdout().flush().ok();
+            let Some(line) = lines.next() else {
+                println!("\nbye!");
+                return Ok(());
+            };
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("quit") || trimmed.eq_ignore_ascii_case("exit") {
+                println!("bye!");
+                return Ok(());
+            }
+            if feature_idx == 0 && trimmed.contains(',') {
+                let parsed: std::result::Result<Vec<f32>, _> = trimmed
+                    .split(',')
+                    .map(|v| v.trim().parse::<f32>())
+                    .collect();
+                match parsed {
+                    Ok(values) if values.len() == feature_names.len() => {
+                        row = values;
+                        break;
+                    }
+                    Ok(values) => {
+                        println!(
+                            "expected {} values ({}) but got {}; try again",
+                            feature_names.len(),
+                            feature_names.join(", "),
+                            values.len()
+                        );
+                        continue 'session;
+                    }
+                    Err(_) => {
+                        println!("could not parse numbers from {trimmed:?}; try again");
+                        continue 'session;
+                    }
+                }
+            }
+            match trimmed.parse::<f32>() {
+                Ok(value) if value.is_finite() => {
+                    row.push(value);
+                    feature_idx += 1;
+                }
+                _ => println!(
+                    "please enter a number for {} (got {trimmed:?})",
+                    feature_names[feature_idx]
+                ),
+            }
+        }
+        if ensemble.classification() {
+            let probs = ensemble.predict_proba(&row)?;
+            let best = argmax(&probs);
+            let prob_str = ensemble
+                .class_names()
+                .iter()
+                .zip(&probs)
+                .map(|(name, p)| format!("{name}={p:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "prediction: {} (probabilities: {prob_str}) (ensemble of {} members, averaged)",
+                ensemble.class_names()[best],
+                ensemble.len()
+            );
+        } else {
+            let outputs = ensemble.predict(&row)?;
+            let pred_str = ensemble
+                .output_names()
+                .iter()
+                .zip(&outputs)
+                .map(|(name, v)| format!("{name}={v:.4}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "prediction: {pred_str} (ensemble of {} members, averaged)",
+                ensemble.len()
+            );
+        }
+    }
+}
+
 // -------------------------------------------------------------------- demo
 
 fn cmd_serve(args: &[String]) -> Result<()> {
@@ -3483,6 +3828,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if host == "0.0.0.0" || host == "::" {
         eprintln!("warning: binding {host} exposes the model on your network with no auth/TLS");
     }
+    let model_bytes = std::fs::read(model_path)?;
+    if is_ensemble_gguf(&model_bytes) {
+        return serve_ensemble(
+            load_ensemble_gguf(model_path)?,
+            ServeConfig::new(host, port),
+        );
+    }
     serve(load_any_model(model_path)?, ServeConfig::new(host, port))
 }
 
@@ -3501,6 +3853,10 @@ fn cmd_telegram(args: &[String]) -> Result<()> {
             )
         })?;
     let api_base = options.get("api-base").cloned().unwrap_or_default();
+    let model_bytes = std::fs::read(model_path)?;
+    if is_ensemble_gguf(&model_bytes) {
+        return run_bot_ensemble(load_ensemble_gguf(model_path)?, &token, &api_base);
+    }
     run_bot(load_any_model(model_path)?, &token, &api_base)
 }
 
@@ -3709,6 +4065,8 @@ fn check_resume_flag<T: PartialEq + std::fmt::Display>(
 }
 
 fn cmd_train_text(args: &[String]) -> Result<()> {
+    let (augment_flag, args_owned) = extract_bool_flag(args, "augment").map_err(to_engine_error)?;
+    let args = &args_owned[..];
     // `--tied-embeddings` may be given bare (meaning true) as well
     // as `--tied-embeddings true|false`, like other boolean flags.
     let args: Vec<String> = {
@@ -3755,6 +4113,9 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
             "rope-theta",
             "rms-eps",
             "tied-embeddings",
+            "aug-copies",
+            "aug-dropout",
+            "aug-swap",
             "resume",
             "checkpoint-out",
         ],
@@ -3933,6 +4294,39 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
         }
     };
 
+    let records: Vec<formats::TextDocument> = {
+        let aug_copies: Option<usize> = match options.get("aug-copies") {
+            Some(_) => Some(parse_or(&options, "aug-copies", 1).map_err(to_engine_error)?),
+            None => None,
+        };
+        if augment_flag || aug_copies.is_some() {
+            if resume_ckpt.is_some() {
+                return Err(to_engine_error(
+                    "--augment cannot combine with --resume (exact resume needs the same data)"
+                        .into(),
+                ));
+            }
+            let config = TextAugmentConfig {
+                copies: aug_copies.unwrap_or(1),
+                dropout_rate: parse_or(&options, "aug-dropout", 0.05).map_err(to_engine_error)?,
+                swap_rate: parse_or(&options, "aug-swap", 0.02).map_err(to_engine_error)?,
+                seed,
+                ..TextAugmentConfig::default()
+            };
+            let augmented = augment_documents(&records, &config)?;
+            println!(
+                "text augmentation: {} documents -> {} ({} extra copies each, dropout {}, swap {}; Q&A question only, answer verbatim)",
+                records.len(),
+                augmented.len(),
+                config.copies,
+                config.dropout_rate,
+                config.swap_rate
+            );
+            augmented
+        } else {
+            records
+        }
+    };
     let documents: Vec<String> = records.iter().map(|r| r.text()).collect();
     let corpus = documents.join("\n");
     let tokenizer = Tokenizer::train(&corpus, vocab)?;

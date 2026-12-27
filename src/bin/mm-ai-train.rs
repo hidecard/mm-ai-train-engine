@@ -32,6 +32,7 @@ use mm_ai_train_engine::ensemble::{
     train_ensemble, EnsembleConfig, EnsembleTemplate,
 };
 use mm_ai_train_engine::error::Result;
+use mm_ai_train_engine::evaluate::{evaluate_model_path, EvaluateConfig};
 use mm_ai_train_engine::explain::{
     permutation_importance_ensemble, permutation_importance_model_file, ExplainConfig,
 };
@@ -44,6 +45,7 @@ use mm_ai_train_engine::llama::{Llama, LlamaConfig};
 use mm_ai_train_engine::nn::{Activation, Mlp};
 use mm_ai_train_engine::optim::AdamW;
 use mm_ai_train_engine::pdf;
+use mm_ai_train_engine::prune::{prune_file, PruneConfig, PruneScope};
 use mm_ai_train_engine::rng::Rng;
 use mm_ai_train_engine::schedule::{EarlyStopping, LrSchedule};
 use mm_ai_train_engine::serve::{serve, serve_ensemble, ServeConfig};
@@ -69,6 +71,8 @@ COMMANDS:
     tune          Hyperparameter search (grid/random)  (အကောင်းဆုံး setting ရှာရန်)
     cv            K-fold cross-validation metrics      (CV score တိုင်းရန်)
     explain       Permutation feature importance       (feature အရေးပါမှု ကြည့်ရန်)
+    evaluate      Held-out metrics + drift (PSI)       (score တိုင်း၊ drift စစ်ရန်)
+    prune         Magnitude pruning + sparsity report  (weight ဖြတ်၊ sparsity ကြည့်ရန်)
     tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
     extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
     train-text    Train a tiny GPT/llama text model    (text model train လုပ်ရန်)
@@ -289,6 +293,64 @@ model reliance, not causality.
 EXAMPLE:
     mm-ai-train explain --model model.gguf --data heldout.csv
     mm-ai-train explain --model ensemble.gguf --data heldout.csv --json
+";
+
+const EVALUATE_HELP: &str = "\
+mm-ai-train evaluate — held-out metrics and data drift
+Model ကို held-out CSV နဲ့ တိုင်းပေးပါတယ် (accuracy / confusion / ROC AUC)။
+--reference ပေးရင် feature drift (PSI) ပါ စစ်ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train evaluate --model <model.gguf|model.bin|model.json> --data <file.csv> [options]
+
+OPTIONS:
+    --model <path>     Trained tabular MLP or ensemble GGUF bundle [required]
+    --data <path>      CSV with feature + label/target columns [required]
+                       (prefer held-out data the model did not train on)
+    --label <col>      Label/target column(s), comma-separated for
+                       multi-output regression [default: the model's]
+    --reference <path> Reference CSV (e.g. training data) for drift
+    --psi-bins <n>     PSI quantile bins, 2..=50 [default: 10]
+    --json             Print machine-readable JSON instead of a table
+
+Classification: accuracy, per-class precision/recall/F1, confusion
+matrix, log loss, ROC AUC (binary + one-vs-rest). Regression:
+MAE/RMSE/R2. PSI bands are a heuristic rule of thumb, not a
+statistical test; undefined metrics print n/a, never NaN.
+
+EXAMPLE:
+    mm-ai-train evaluate --model model.gguf --data heldout.csv
+    mm-ai-train evaluate --model ensemble.gguf --data new.csv --reference train.csv --json
+";
+
+const PRUNE_HELP: &str = "\
+mm-ai-train prune — magnitude pruning with a sparsity report
+Weight အသေးဆုံးတွေကို zero လုပ်ပြီး sparsity report ထုတ်ပေးပါတယ်။
+
+USAGE:
+    mm-ai-train prune --model <model.gguf|model.bin|model.json> --out <path> --sparsity 0.5 [options]
+
+OPTIONS:
+    --model <path>   Trained tabular MLP or ensemble GGUF bundle [required]
+    --out <path>     Pruned model to write, same format family [required]
+    --sparsity <f>   Fraction of eligible weights to zero, 0..=0.95 [required]
+    --scope <s>      global | per-layer [default: global]
+    --data <path>    CSV for before/after metric (and fine-tune)
+    --label <col>    Label/target column [default: the model's label]
+    --epochs <n>     Masked fine-tune recovery epochs (needs --data)
+    --lr <f>         Fine-tune learning rate [default: 0.01]
+    --batch <n>      Fine-tune batch size [default: 32]
+    --seed <n>       Random seed [default: 42]
+    --quantize <q>   f32 | q8_0 | q4_0 (GGUF in+out only) [default: f32]
+    --json           Print machine-readable JSON instead of a table
+
+Only 2-D weight matrices are pruned; biases are never pruned.
+Storage stays dense: sparsity alone does not shrink the file or
+speed up prediction — GGUF quantization is what shrinks it.
+
+EXAMPLE:
+    mm-ai-train prune --model model.gguf --out pruned.gguf --sparsity 0.5 --data heldout.csv
+    mm-ai-train prune --model ensemble.gguf --out pruned.gguf --sparsity 0.7 --data train.csv --epochs 20 --quantize q8_0
 ";
 
 const PREDICT_HELP: &str = "\
@@ -1011,6 +1073,14 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{EXPLAIN_HELP}");
             Ok(())
         }
+        "evaluate" if wants_help => {
+            print!("{EVALUATE_HELP}");
+            Ok(())
+        }
+        "prune" if wants_help => {
+            print!("{PRUNE_HELP}");
+            Ok(())
+        }
         "train-text" if wants_help => {
             print!("{TRAIN_TEXT_HELP}");
             Ok(())
@@ -1099,6 +1169,8 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "tune" => cmd_tune(rest).map_err(|e| e.to_string()),
         "cv" => cmd_cv(rest).map_err(|e| e.to_string()),
         "explain" => cmd_explain(rest).map_err(|e| e.to_string()),
+        "evaluate" => cmd_evaluate(rest).map_err(|e| e.to_string()),
+        "prune" => cmd_prune(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
@@ -1820,6 +1892,185 @@ fn cmd_explain(args: &[String]) -> Result<()> {
         "note: correlated features mask each other; importance is model reliance, not causality. Prefer held-out data."
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------- evaluate
+
+fn cmd_evaluate(args: &[String]) -> Result<()> {
+    let (json, args) = extract_bool_flag(args, "json").map_err(to_engine_error)?;
+    let options = parse_options(&args, &["model", "data", "label", "reference", "psi-bins"])
+        .map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let data_path = required(&options, "data").map_err(to_engine_error)?;
+    if !data_path.to_lowercase().ends_with(".csv") {
+        return Err(to_engine_error(format!(
+            "evaluate reads CSV data; {data_path:?} is not a .csv file"
+        )));
+    }
+    let csv = std::fs::read_to_string(data_path)?;
+    let mut config = EvaluateConfig::default()
+        .with_psi_bins(parse_or(&options, "psi-bins", 10).map_err(to_engine_error)?);
+    if let Some(label) = options.get("label") {
+        config = config.with_label(label.clone());
+    }
+    if let Some(reference) = options.get("reference") {
+        if !reference.to_lowercase().ends_with(".csv") {
+            return Err(to_engine_error(format!(
+                "evaluate --reference reads CSV data; {reference:?} is not a .csv file"
+            )));
+        }
+        config = config.with_reference_csv(std::fs::read_to_string(reference)?);
+    }
+    let report = evaluate_model_path(model_path, &csv, &config)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------- prune
+
+fn cmd_prune(args: &[String]) -> Result<()> {
+    let (json, args) = extract_bool_flag(args, "json").map_err(to_engine_error)?;
+    let options = parse_options(
+        &args,
+        &[
+            "model", "out", "sparsity", "scope", "data", "label", "epochs", "lr", "batch", "seed",
+            "quantize",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let model_path = required(&options, "model")
+        .map_err(to_engine_error)?
+        .to_string();
+    let out_path = required(&options, "out")
+        .map_err(to_engine_error)?
+        .to_string();
+    let sparsity: f64 = required(&options, "sparsity")
+        .map_err(to_engine_error)?
+        .parse()
+        .map_err(|_| to_engine_error("--sparsity must be a fraction like 0.5".into()))?;
+    let scope = match options.get("scope").map(|s| s.as_str()) {
+        None => PruneScope::Global,
+        Some(name) => PruneScope::from_name(name).ok_or_else(|| {
+            to_engine_error(format!("--scope must be global or per-layer, got {name:?}"))
+        })?,
+    };
+    let quantization = match options.get("quantize") {
+        None => Quantization::F32,
+        Some(name) => Quantization::from_name(name).ok_or_else(|| {
+            to_engine_error(format!(
+                "--quantize must be f32, q8_0 or q4_0, got {name:?}"
+            ))
+        })?,
+    };
+    let epochs: usize = parse_or(&options, "epochs", 0).map_err(to_engine_error)?;
+    let config = PruneConfig::default()
+        .with_sparsity(sparsity)
+        .with_scope(scope)
+        .with_fine_tune_epochs(epochs)
+        .with_lr(parse_or(&options, "lr", 0.01f32).map_err(to_engine_error)?)
+        .with_batch_size(parse_or(&options, "batch", 32).map_err(to_engine_error)?)
+        .with_seed(parse_or(&options, "seed", 42).map_err(to_engine_error)?)
+        .with_quantization(quantization);
+    let dataset = match options.get("data") {
+        None => {
+            if epochs > 0 {
+                return Err(to_engine_error(
+                    "prune --epochs fine-tuning needs --data <file.csv>".into(),
+                ));
+            }
+            None
+        }
+        Some(data_path) => {
+            if !data_path.to_lowercase().ends_with(".csv") {
+                return Err(to_engine_error(format!(
+                    "prune reads CSV data; {data_path:?} is not a .csv file"
+                )));
+            }
+            Some(load_tabular_dataset(
+                &model_path,
+                data_path,
+                options.get("label").map(|s| s.as_str()),
+                "prune",
+            )?)
+        }
+    };
+    let report = prune_file(&model_path, &out_path, dataset.as_ref(), &config)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text());
+        println!("wrote {out_path}");
+    }
+    Ok(())
+}
+
+/// Load a CSV in model feature order with class ids remapped by name
+/// (shared by `explain` and `prune`).
+fn load_tabular_dataset(
+    model_path: &str,
+    data_path: &str,
+    label: Option<&str>,
+    command: &str,
+) -> Result<Dataset> {
+    let bytes = std::fs::read(model_path)?;
+    let (classification, feature_names, default_label, class_names) = if is_ensemble_gguf(&bytes) {
+        let e = load_ensemble_gguf(model_path)?;
+        let head = e
+            .members
+            .first()
+            .ok_or_else(|| to_engine_error(format!("{model_path}: ensemble has no members")))?;
+        (
+            head.classification,
+            head.feature_names.clone(),
+            head.label_name.clone(),
+            head.class_names.clone(),
+        )
+    } else {
+        let m = load_mlp_model(model_path)?;
+        (
+            m.classification,
+            m.feature_names.clone(),
+            if m.classification {
+                m.label_name.clone()
+            } else {
+                m.output_names.first().cloned().unwrap_or_default()
+            },
+            m.class_names.clone(),
+        )
+    };
+    let label = label.map(|s| s.to_string()).unwrap_or(default_label);
+    if label.is_empty() {
+        return Err(to_engine_error(format!(
+            "{command} needs --label (the model carries no label name)"
+        )));
+    }
+    let mut load_options = HashMap::new();
+    load_options.insert("label".to_string(), label.clone());
+    load_options.insert("features".to_string(), feature_names.join(","));
+    if !classification {
+        load_options.insert("target".to_string(), label);
+    }
+    let (dataset, _features, _label_name, csv_classes) =
+        load_csv(data_path, &load_options, !classification)?;
+    if !classification {
+        return Ok(dataset);
+    }
+    let mut labels = Vec::with_capacity(dataset.len());
+    for &id in dataset.labels() {
+        let name = &csv_classes[id];
+        let mapped = class_names.iter().position(|c| c == name).ok_or_else(|| {
+            to_engine_error(format!(
+                "class {name:?} in {data_path} is not a model class ({})",
+                class_names.join(", ")
+            ))
+        })?;
+        labels.push(mapped);
+    }
+    Dataset::classification(dataset.inputs().to_vec(), labels)
 }
 
 // ------------------------------------------------------------------- train

@@ -14,7 +14,8 @@
 ///   <storage>/models/<id>.json|.gguf   model bytes
 ///   <storage>/models/<id>.companion.json  (MLP GGUF only: the
 ///       same model's JSON, so "Use in Bot" works — the Dart/Rust
-///       MLP predictor takes JSON, not GGUF)
+///       MLP predictor takes JSON, not GGUF; ensemble GGUF bundles
+///       never get one — no single JSON represents the average)
 ///   <storage>/models/index.json        library index
 ///   <storage>/settings.json            theme mode
 ///
@@ -34,11 +35,11 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.15.0+17`); a widget test asserts this string.
-const String appVersion = '1.15.0';
-const String appBuildNumber = '17';
+/// (`version: 1.16.0+18`); a widget test asserts this string.
+const String appVersion = '1.16.0';
+const String appBuildNumber = '18';
 
-enum SavedModelKind { mlp, text, image, audio, forecast }
+enum SavedModelKind { mlp, text, image, audio, forecast, ensemble }
 
 extension SavedModelKindLabel on SavedModelKind {
   String get label => switch (this) {
@@ -47,6 +48,7 @@ extension SavedModelKindLabel on SavedModelKind {
     SavedModelKind.image => 'Image',
     SavedModelKind.audio => 'Audio',
     SavedModelKind.forecast => 'Forecast',
+    SavedModelKind.ensemble => 'Ensemble',
   };
   String get storageName => name;
   static SavedModelKind fromStorage(String? value) => switch (value) {
@@ -54,6 +56,7 @@ extension SavedModelKindLabel on SavedModelKind {
     'image' => SavedModelKind.image,
     'audio' => SavedModelKind.audio,
     'forecast' => SavedModelKind.forecast,
+    'ensemble' => SavedModelKind.ensemble,
     _ => SavedModelKind.mlp,
   };
 }
@@ -100,6 +103,18 @@ class SavedModel {
     contentHash: contentHash,
   );
 
+  SavedModel withKind(SavedModelKind newKind) => SavedModel(
+    id: id,
+    name: name,
+    kind: newKind,
+    format: format,
+    sizeBytes: sizeBytes,
+    savedAt: savedAt,
+    fileName: fileName,
+    companionFileName: companionFileName,
+    contentHash: contentHash,
+  );
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
@@ -136,6 +151,108 @@ String contentHashOf(List<int> bytes) {
   }
   return hash.toRadixString(16).padLeft(16, '0');
 }
+
+/// `general.architecture` of a GGUF file's metadata header, or
+/// null when [bytes] are not GGUF / the header is malformed or
+/// truncated before that key. Pure Dart mirror of the Rust
+/// engine's `is_ensemble_gguf` header scan (same caps): it skips
+/// metadata values without materializing them, so library kind
+/// detection needs no native library. Our writers put
+/// `general.architecture` first, so a header prefix is enough.
+String? ggufArchitecture(Uint8List bytes) {
+  var pos = 0;
+  Uint8List? take(int n) {
+    if (n < 0 || pos + n > bytes.length) return null;
+    final slice = Uint8List.sublistView(bytes, pos, pos + n);
+    pos += n;
+    return slice;
+  }
+
+  int? u32() {
+    final b = take(4);
+    if (b == null) return null;
+    return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
+  }
+
+  // Lengths/counts: reject anything past the caps (and past what a
+  // Dart int shift could mangle) instead of trusting the header.
+  int? u64Capped(int cap) {
+    final b = take(8);
+    if (b == null) return null;
+    var value = 0;
+    for (var i = 7; i >= 0; i--) {
+      value = (value << 8) | b[i];
+      if (value > cap) return null;
+    }
+    return value;
+  }
+
+  String? string() {
+    final len = u64Capped(64 * 1024 * 1024);
+    if (len == null) return null;
+    final raw = take(len);
+    if (raw == null) return null;
+    return utf8.decode(raw, allowMalformed: true);
+  }
+
+  // Skip one metadata value; returns (ok, stringValue). Fixed-size
+  // scalar types: u8/i8/bool, u16/i16, u32/i32/f32, u64/i64/f64.
+  (bool, String?) value(int valueType, int depth) {
+    if (depth > 4) return (false, null);
+    final fixed = switch (valueType) {
+      0 || 1 || 7 => 1,
+      2 || 3 => 2,
+      4 || 5 || 6 => 4,
+      10 || 11 || 12 => 8,
+      _ => null,
+    };
+    if (fixed != null) return (take(fixed) != null, null);
+    switch (valueType) {
+      case 8:
+        final text = string();
+        return (text != null, text);
+      case 9:
+        final elemType = u32();
+        final count = u64Capped(16 * 1024 * 1024);
+        if (elemType == null || count == null) return (false, null);
+        for (var i = 0; i < count; i++) {
+          if (!value(elemType, depth + 1).$1) return (false, null);
+        }
+        return (true, null);
+      default:
+        return (false, null);
+    }
+  }
+
+  final magic = take(4);
+  if (magic == null ||
+      magic[0] != 0x47 || // G
+      magic[1] != 0x47 || // G
+      magic[2] != 0x55 || // U
+      magic[3] != 0x46) {
+    // F
+    return null;
+  }
+  final version = u32();
+  if (version != 2 && version != 3) return null;
+  if (u64Capped(100000000) == null) return null; // tensor count
+  final kvCount = u64Capped(100000);
+  if (kvCount == null) return null;
+  for (var i = 0; i < kvCount; i++) {
+    final key = string();
+    final valueType = u32();
+    if (key == null || valueType == null) return null;
+    final (ok, text) = value(valueType, 0);
+    if (!ok) return null;
+    if (key == 'general.architecture') return text;
+  }
+  return null;
+}
+
+/// True when [bytes] are an `mmte-ensemble` GGUF bundle (the
+/// `train --ensemble` / `mmte_train_ensemble_json` output).
+bool isEnsembleGgufBytes(Uint8List bytes) =>
+    ggufArchitecture(bytes) == 'mmte-ensemble';
 
 String formatBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
@@ -190,13 +307,46 @@ class ModelLibraryStore {
     final models = <SavedModel>[];
     for (final entry in decoded) {
       if (entry is! Map<String, dynamic>) continue;
-      final model = SavedModel.fromJson(entry);
-      if (File('${_modelsDir.path}/${model.fileName}').existsSync()) {
-        models.add(model);
+      var model = SavedModel.fromJson(entry);
+      final file = File('${_modelsDir.path}/${model.fileName}');
+      if (!file.existsSync()) continue;
+      // Backward compat: ensembles saved before the ensemble kind
+      // existed were stored as kind "mlp" (with a companion that
+      // must never pose as the bundle). Detect the bundle from its
+      // GGUF header and surface it as ensemble; the corrected kind
+      // is persisted on the next index write (rename/delete/add).
+      if (model.kind == SavedModelKind.mlp &&
+          model.format == 'gguf' &&
+          _fileIsEnsembleGguf(file)) {
+        model = model.withKind(SavedModelKind.ensemble);
       }
+      models.add(model);
     }
     models.sort((a, b) => b.savedAt.compareTo(a.savedAt));
     return models;
+  }
+
+  /// Header-prefix ensemble check for an on-disk GGUF: our writers
+  /// put `general.architecture` first, so 64 KiB settles it; a
+  /// foreign bundle with big metadata before that key gets one
+  /// larger (4 MiB) rescan before giving up.
+  bool _fileIsEnsembleGguf(File file) {
+    RandomAccessFile? raf;
+    try {
+      raf = file.openSync();
+      final length = raf.lengthSync();
+      final first = raf.readSync(length < 65536 ? length : 65536);
+      if (isEnsembleGgufBytes(first)) return true;
+      if (length <= 65536) return false;
+      raf.setPositionSync(0);
+      return isEnsembleGgufBytes(
+        raf.readSync(length < 4 * 1024 * 1024 ? length : 4 * 1024 * 1024),
+      );
+    } catch (_) {
+      return false; // unreadable header: keep the stored kind
+    } finally {
+      raf?.closeSync();
+    }
   }
 
   void _writeIndex(List<SavedModel> models) {
@@ -223,10 +373,16 @@ class ModelLibraryStore {
     DateTime? now,
   }) {
     _ensureDirs();
+    // An ensemble GGUF bundle is kind ensemble whatever the caller
+    // said (older callers passed mlp), and never keeps a companion
+    // JSON: one member must not pose as the averaged bundle.
+    final isEnsemble = format == 'gguf' && isEnsembleGgufBytes(bytes);
+    final effectiveKind = isEnsemble ? SavedModelKind.ensemble : kind;
+    final effectiveCompanion = isEnsemble ? null : companionJsonBytes;
     final hash = contentHashOf(bytes);
     final existing = list();
     for (final model in existing) {
-      if (model.kind == kind &&
+      if (model.kind == effectiveKind &&
           model.format == format &&
           model.contentHash == hash) {
         return model;
@@ -238,17 +394,17 @@ class ModelLibraryStore {
     final fileName = '$id.$format';
     _writeAtomic(File('${_modelsDir.path}/$fileName'), bytes);
     String? companionFileName;
-    if (companionJsonBytes != null) {
+    if (effectiveCompanion != null) {
       companionFileName = '$id.companion.json';
       _writeAtomic(
         File('${_modelsDir.path}/$companionFileName'),
-        companionJsonBytes,
+        effectiveCompanion,
       );
     }
     final model = SavedModel(
       id: id,
       name: name.trim().isEmpty ? 'Model' : name.trim(),
-      kind: kind,
+      kind: effectiveKind,
       format: format,
       sizeBytes: bytes.length,
       savedAt: savedAt,
@@ -267,6 +423,8 @@ class ModelLibraryStore {
   /// itself for JSON entries, the companion for MLP GGUF entries,
   /// null when neither exists (e.g. a text GGUF).
   Uint8List? readMlpJsonBytes(SavedModel model) {
+    // Ensembles predict from the GGUF bundle, never a companion.
+    if (model.kind == SavedModelKind.ensemble) return null;
     if (model.format == 'json') return readBytes(model);
     final companion = model.companionFileName;
     if (companion == null) return null;
@@ -413,6 +571,7 @@ typedef UseTextModel = void Function(Uint8List ggufBytes, String name);
 typedef UseImageModel = void Function(Uint8List ggufBytes, String name);
 typedef UseAudioModel = void Function(Uint8List ggufBytes, String name);
 typedef UseForecastModel = void Function(Uint8List ggufBytes, String name);
+typedef UseEnsembleModel = void Function(Uint8List ggufBytes, String name);
 
 /// Saved-models page, opened from the app bar (Train/Bot stay the
 /// only two bottom-nav pages). Lists real on-disk models only.
@@ -425,6 +584,7 @@ class LibraryPage extends StatefulWidget {
     this.onUseImageInBot,
     this.onUseAudioInBot,
     this.onUseForecastInBot,
+    this.onUseEnsembleInBot,
   });
 
   final LibraryStoreLoader loadStore;
@@ -433,6 +593,7 @@ class LibraryPage extends StatefulWidget {
   final UseImageModel? onUseImageInBot;
   final UseAudioModel? onUseAudioInBot;
   final UseForecastModel? onUseForecastInBot;
+  final UseEnsembleModel? onUseEnsembleInBot;
 
   @override
   State<LibraryPage> createState() => _LibraryPageState();
@@ -493,7 +654,21 @@ class _LibraryPageState extends State<LibraryPage> {
     final store = _store;
     if (store == null) return;
     try {
-      if (model.kind == SavedModelKind.forecast) {
+      if (model.kind == SavedModelKind.ensemble) {
+        final useEnsemble = widget.onUseEnsembleInBot;
+        if (useEnsemble == null) {
+          _showMessage(
+            'ဒီ ensemble model ကို Bot မှာ ဖွင့်မရသေးပါ။ '
+            'This ensemble model cannot be opened in the Bot here.',
+          );
+          return;
+        }
+        var name = model.name;
+        if (!name.toLowerCase().endsWith('.gguf')) name = '$name.gguf';
+        // The GGUF bundle itself: Bot ensemble prediction averages
+        // every member in the Rust engine.
+        useEnsemble(store.readBytes(model), name);
+      } else if (model.kind == SavedModelKind.forecast) {
         final useForecast = widget.onUseForecastInBot;
         if (useForecast == null) {
           _showMessage(
@@ -674,6 +849,7 @@ class _LibraryPageState extends State<LibraryPage> {
                       SavedModelKind.image => Icons.image,
                       SavedModelKind.audio => Icons.graphic_eq,
                       SavedModelKind.forecast => Icons.show_chart,
+                      SavedModelKind.ensemble => Icons.hub,
                       SavedModelKind.mlp => Icons.account_tree,
                     }),
                     title: Text(

@@ -40,6 +40,9 @@
 ///   char* mmte_predict_ensemble_base64_json(const char* input_json);
 ///     // caller frees
 ///   char* mmte_explain_json(const char* input_json); // caller frees
+///   char* mmte_explain_ensemble_json(const char* input_json);
+///     // caller frees; same request/reply as mmte_explain_json,
+///     // its presence marks ensemble-explain support
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
@@ -52,7 +55,7 @@
 /// training / image prediction / audio training / audio
 /// prediction / forecast training / forecast prediction / tune /
 /// cross-validation / ensemble training / ensemble prediction /
-/// explain
+/// explain / ensemble explain
 /// report
 /// unavailable so the UI can explain instead of failing
 /// silently. Text chat, text training, the image CNN, audio
@@ -2499,6 +2502,8 @@ class RustExplainResult {
     required this.features,
     this.higherIsBetter,
     this.repeats,
+    this.kind,
+    this.members,
   }) : error = null;
 
   const RustExplainResult.failure(String message)
@@ -2508,6 +2513,8 @@ class RustExplainResult {
       features = const [],
       higherIsBetter = null,
       repeats = null,
+      kind = null,
+      members = null,
       error = message;
 
   /// Metric name, e.g. `accuracy` / `rmse`.
@@ -2524,7 +2531,16 @@ class RustExplainResult {
 
   final bool? higherIsBetter;
   final int? repeats;
+
+  /// Model kind the engine explained: `mlp` (single model) or
+  /// `ensemble` (averaged bundle); null on older replies.
+  final String? kind;
+
+  /// Member count when [kind] is `ensemble`, else null.
+  final int? members;
   final String? error;
+
+  bool get isEnsemble => kind == 'ensemble';
 
   bool get ok => error == null;
 }
@@ -2543,6 +2559,29 @@ String encodeExplainRequest({
 }) {
   return jsonEncode({
     'model_json': modelJson,
+    'csv': csv,
+    'label': label,
+    'repeats': repeats,
+    'seed': seed,
+  });
+}
+
+/// Encode one ensemble explain request for
+/// `mmte_explain_ensemble_json` (also accepted by
+/// `mmte_explain_json`): `{"model_gguf_base64":"...","csv":"...",
+/// "label":"label","repeats":10,"seed":42}`. The bundle is scored
+/// on its averaged predictions — mean class probabilities /
+/// mean outputs, exactly what Bot ensemble predict runs. Pure
+/// function so the request shape is unit-testable.
+String encodeEnsembleExplainRequest({
+  required Uint8List ggufBytes,
+  required String csv,
+  required String label,
+  int repeats = 10,
+  int seed = 42,
+}) {
+  return jsonEncode({
+    'model_gguf_base64': base64Encode(ggufBytes),
     'csv': csv,
     'label': label,
     'repeats': repeats,
@@ -2621,6 +2660,14 @@ RustExplainResult parseRustExplainReply(String jsonText) {
   }
   final higherIsBetter = decoded['higher_is_better'];
   final repeats = decoded['repeats'];
+  final kind = decoded['kind'];
+  final members = decoded['members'];
+  if ((kind != null && kind != 'mlp' && kind != 'ensemble') ||
+      (members != null &&
+          (members is! num || members < 1 || members % 1 != 0)) ||
+      (kind == 'ensemble' && members == null)) {
+    return malformed;
+  }
   return RustExplainResult(
     metric: metric,
     baseline: baseline.toDouble(),
@@ -2628,6 +2675,8 @@ RustExplainResult parseRustExplainReply(String jsonText) {
     features: features,
     higherIsBetter: higherIsBetter is bool ? higherIsBetter : null,
     repeats: repeats is num && repeats > 0 ? repeats.toInt() : null,
+    kind: kind is String ? kind : null,
+    members: members is num ? members.toInt() : null,
   );
 }
 
@@ -2646,6 +2695,28 @@ typedef ExplainRunner = Future<RustExplainResult> Function(String inputJson);
 Future<RustExplainResult> explainInIsolate(String inputJson) {
   return Isolate.run(() {
     final engine = RustEngine.tryLoad();
+    // An ensemble request (model_gguf_base64, see
+    // [encodeEnsembleExplainRequest]) needs the ensemble-explain
+    // symbol; a single-model request needs the original one. An
+    // older library with only mmte_explain_json reports ensemble
+    // explain unavailable instead of failing inside the engine.
+    var ensemble = false;
+    try {
+      final decoded = jsonDecode(inputJson);
+      ensemble =
+          decoded is Map<String, dynamic> &&
+          decoded['model_gguf_base64'] is String;
+    } catch (_) {
+      ensemble = false; // malformed: the engine reports it
+    }
+    if (ensemble) {
+      if (engine == null || !engine.canExplainEnsemble) {
+        return const RustExplainResult.failure(
+          'ensemble explain is unavailable in this Rust engine build',
+        );
+      }
+      return engine.explainEnsemble(inputJson);
+    }
     if (engine == null || !engine.canExplain) {
       return const RustExplainResult.failure(
         'explain is unavailable in this Rust engine build',
@@ -2712,6 +2783,7 @@ class RustEngine
     this._predictEnsemble,
     this._predictEnsembleBase64,
     this._explain,
+    this._explainEnsemble,
   ]);
 
   final _PredictNative _predict;
@@ -2796,6 +2868,12 @@ class RustEngine
   /// predates `mmte_explain_json` (the Train page then
   /// explains explain needs a newer build).
   final _ExplainNative? _explain;
+
+  /// Ensemble explain entry point; null when the loaded library
+  /// predates `mmte_explain_ensemble_json` (single-model explain
+  /// may still work then; the Train page says ensemble explain
+  /// needs a newer build).
+  final _ExplainNative? _explainEnsemble;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -3019,6 +3097,15 @@ class RustEngine
           } catch (_) {
             explainFn = null;
           }
+          _ExplainNative? explainEnsembleFn;
+          try {
+            explainEnsembleFn = lib
+                .lookupFunction<_ExplainNative, _ExplainNative>(
+                  'mmte_explain_ensemble_json',
+                );
+          } catch (_) {
+            explainEnsembleFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -3040,6 +3127,7 @@ class RustEngine
             predictEnsembleFn,
             predictEnsembleBase64Fn,
             explainFn,
+            explainEnsembleFn,
           );
           return _cached;
         } catch (_) {
@@ -3694,6 +3782,31 @@ class RustEngine
     final reply = _callJson(explainFn, inputJson);
     if (reply == null) {
       return const RustExplainResult.failure('Rust engine explain call failed');
+    }
+    return parseRustExplainReply(reply);
+  }
+
+  /// True when this library build can explain ensemble bundles
+  /// (averaged-probability permutation importance).
+  bool get canExplainEnsemble => _explainEnsemble != null;
+
+  /// Permutation-importance explain of an ensemble GGUF bundle
+  /// via Rust (`mmte_explain_ensemble_json`, request from
+  /// [encodeEnsembleExplainRequest]). Synchronous native call —
+  /// call it from a background isolate ([explainInIsolate]),
+  /// never on the UI isolate.
+  RustExplainResult explainEnsemble(String inputJson) {
+    final explainFn = _explainEnsemble;
+    if (explainFn == null) {
+      return const RustExplainResult.failure(
+        'ensemble explain is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(explainFn, inputJson);
+    if (reply == null) {
+      return const RustExplainResult.failure(
+        'Rust engine ensemble explain call failed',
+      );
     }
     return parseRustExplainReply(reply);
   }

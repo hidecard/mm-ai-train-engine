@@ -2,9 +2,11 @@
 ///
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
 /// (see trainer.dart), with an optional Tune search, cross-validation
-/// ensemble training and permutation-importance explain
+/// ensemble training and permutation-importance explain (single
+/// model and averaged ensemble bundle)
 /// through the Rust engine (`mmte_tune_json`, `mmte_cv_json`,
-/// `mmte_train_ensemble_json`, `mmte_explain_json`); Text Q&A mode trains a tiny GPT through the
+/// `mmte_train_ensemble_json`, `mmte_explain_json`,
+/// `mmte_explain_ensemble_json`); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
 /// Image mode trains a tiny CNN on labelled image classes
 /// (`mmte_train_image_json`), Audio mode trains a classifier on
@@ -24,7 +26,8 @@
 /// predict the next values from recent values typed in
 /// (`mmte_predict_forecast_json`), or a GGUF ensemble bundle
 /// and predict from feature values typed in
-/// (`mmte_predict_ensemble_json`), when the native library is
+/// (`mmte_predict_ensemble_json`; a library-saved ensemble routes
+/// here too), when the native library is
 /// present; without it, those buttons
 /// explain and the MLP bot keeps working unchanged. Exported JSON is
 /// the same format the Rust CLI (`mm-ai-train`) loads.
@@ -430,6 +433,7 @@ class _HomePageState extends State<HomePage> {
           onUseImageInBot: _useImageInBot,
           onUseAudioInBot: _useAudioInBot,
           onUseForecastInBot: _useForecastInBot,
+          onUseEnsembleInBot: _useEnsembleInBot,
         ),
       ),
     );
@@ -1040,6 +1044,14 @@ class _TrainPageState extends State<TrainPage> {
 
   ExplainRunner get _explainRunner => widget.explainRunner ?? explainInIsolate;
 
+  /// Ensemble explain needs the newer ensemble-explain symbol (or
+  /// an injected runner, which handles both request shapes); an
+  /// older library that only explains single models says so.
+  bool get _ensembleExplainAvailable =>
+      widget.explainAvailable ??
+      (widget.explainRunner != null ||
+          (RustEngine.tryLoad()?.canExplainEnsemble ?? false));
+
   /// Any CSV-mode work in flight (Dart train / tune / CV /
   /// ensemble): the CSV controls lock while one runs.
   bool get _csvBusy =>
@@ -1537,15 +1549,13 @@ class _TrainPageState extends State<TrainPage> {
       return;
     }
     if (savedPath == null || !mounted) return; // cancelled: change nothing
-    final modelJson = _ensembleResult?.modelJson;
     final added = await _addToLibrary(
       name: _modelNameController.text,
-      kind: SavedModelKind.mlp,
+      kind: SavedModelKind.ensemble,
       format: 'gguf',
       bytes: bytes,
-      companionJsonBytes: modelJson == null
-          ? null
-          : Uint8List.fromList(utf8.encode(modelJson)),
+      // No companion JSON: the library routes the bundle itself
+      // to Bot ensemble prediction.
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1558,15 +1568,13 @@ class _TrainPageState extends State<TrainPage> {
   Future<void> _saveEnsembleToLibrary() async {
     final bytes = _ensembleResult?.ggufBytes;
     if (bytes == null) return;
-    final modelJson = _ensembleResult?.modelJson;
     final added = await _addToLibrary(
       name: _modelNameController.text,
-      kind: SavedModelKind.mlp,
+      kind: SavedModelKind.ensemble,
       format: 'gguf',
       bytes: bytes,
-      companionJsonBytes: modelJson == null
-          ? null
-          : Uint8List.fromList(utf8.encode(modelJson)),
+      // No companion JSON: the library routes the bundle itself
+      // to Bot ensemble prediction.
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1610,29 +1618,78 @@ class _TrainPageState extends State<TrainPage> {
   }
 
   /// Explain features (`mmte_explain_json`): permutation
-  /// importance of the just-trained model (Dart-trained CSV
-  /// model, or the tune winner's model JSON) on the current
+  /// importance of the just-trained single model (Dart-trained
+  /// CSV model, or the tune winner's model JSON) on the current
   /// CSV text + label, in a background isolate. No Dart
   /// fallback — without the Rust engine the button area
   /// already explained, and a failure here shows the
   /// engine's own error after a MY+EN prefix.
   Future<void> _runExplain() async {
-    final label = _labelColumn;
     final modelJson = _trainedModel?.toJsonString() ?? _tuneResult?.modelJson;
-    String? error;
-    if (_table == null || label == null || _csvController.text.trim().isEmpty) {
-      error =
-          'CSV data အရင် ထည့်ပါ။ '
-          'Paste CSV data (with a header row) first.';
-    } else if (modelJson == null) {
-      error =
-          'အရင် Train လုပ်ပါ။ '
-          'Train a CSV model first, then explain its features.';
-    }
-    if (error != null) {
-      setState(() => _explainError = error);
+    if (_csvReadyForExplain() && modelJson == null) {
+      setState(
+        () => _explainError =
+            'အရင် Train လုပ်ပါ။ '
+            'Train a CSV model first, then explain its features.',
+      );
       return;
     }
+    if (modelJson == null) return; // CSV error already shown
+    await _runExplainRequest(
+      encodeExplainRequest(
+        modelJson: modelJson,
+        csv: _csvController.text,
+        label: _labelColumn!,
+        repeats: 10,
+        seed: 42,
+      ),
+    );
+  }
+
+  /// Explain the trained ensemble (`mmte_explain_ensemble_json`):
+  /// permutation importance of the bundle's averaged predictions
+  /// (mean class probabilities / mean outputs) on the current CSV
+  /// text + label — never one member's importance posing as the
+  /// ensemble's.
+  Future<void> _runEnsembleExplain() async {
+    final bytes = _ensembleResult?.ggufBytes;
+    if (_csvReadyForExplain() && bytes == null) {
+      setState(
+        () => _explainError =
+            'အရင် Ensemble train လုပ်ပါ။ '
+            'Train an ensemble first, then explain its features.',
+      );
+      return;
+    }
+    if (bytes == null) return; // CSV error already shown
+    await _runExplainRequest(
+      encodeEnsembleExplainRequest(
+        ggufBytes: bytes,
+        csv: _csvController.text,
+        label: _labelColumn!,
+        repeats: 10,
+        seed: 42,
+      ),
+    );
+  }
+
+  /// Shared explain preconditions: CSV text + label column present.
+  /// Shows the MY+EN error and returns false when not.
+  bool _csvReadyForExplain() {
+    if (_table != null &&
+        _labelColumn != null &&
+        _csvController.text.trim().isNotEmpty) {
+      return true;
+    }
+    setState(
+      () => _explainError =
+          'CSV data အရင် ထည့်ပါ။ '
+          'Paste CSV data (with a header row) first.',
+    );
+    return false;
+  }
+
+  Future<void> _runExplainRequest(String requestJson) async {
     setState(() {
       _explainBusy = true;
       _explainResult = null;
@@ -1640,15 +1697,7 @@ class _TrainPageState extends State<TrainPage> {
     });
     RustExplainResult result;
     try {
-      result = await _explainRunner(
-        encodeExplainRequest(
-          modelJson: modelJson!,
-          csv: _csvController.text,
-          label: label!,
-          repeats: 10,
-          seed: 42,
-        ),
-      );
+      result = await _explainRunner(requestJson);
     } catch (e) {
       result = RustExplainResult.failure('$e');
     }
@@ -4192,6 +4241,13 @@ class _TrainPageState extends State<TrainPage> {
                         label: const Text('Use in Bot'),
                       ),
                       OutlinedButton.icon(
+                        onPressed: _csvBusy ? null : _runEnsembleExplain,
+                        icon: const Icon(Icons.bar_chart),
+                        label: Text(
+                          _explainBusy ? 'Explaining…' : 'Explain features',
+                        ),
+                      ),
+                      OutlinedButton.icon(
                         onPressed: _saveEnsembleGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
@@ -4208,8 +4264,9 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
-        if ((_trainedModel != null || _tuneResult != null) &&
-            !_explainAvailable) ...[
+        if (((_trainedModel != null || _tuneResult != null) &&
+                !_explainAvailable) ||
+            (_ensembleResult != null && !_ensembleExplainAvailable)) ...[
           const SizedBox(height: 12),
           _rustUnavailableCard(
             'Explain features ရန် Rust engine build လိုပါတယ်။ '
@@ -4217,7 +4274,8 @@ class _TrainPageState extends State<TrainPage> {
             'importance မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
             'Explain features needs the Rust engine build, '
             'which is not in this install yet. '
-            'Train and Bot still work.',
+            'Train and Bot still work.'
+            '${_ensembleResult != null && !_ensembleExplainAvailable ? ' Ensemble explain needs the newer ensemble-explain build.' : ''}',
           ),
         ],
         if (_explainBusy) ...[
@@ -4249,6 +4307,11 @@ class _TrainPageState extends State<TrainPage> {
                     'Feature importance (permutation)',
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
+                  if (_explainResult!.isEnsemble)
+                    Text(
+                      'Ensemble · ${_explainResult!.members} members '
+                      'averaged',
+                    ),
                   Text(
                     'Baseline ${_explainResult!.metric}: '
                     '${_explainResult!.baseline.toStringAsFixed(4)} · '

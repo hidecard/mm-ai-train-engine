@@ -479,7 +479,13 @@ void main() {
     await scrollTrainTo(tester, find.text('Use in Bot'));
     await tester.tap(find.text('Use in Bot'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('features: x1, x2'), findsOneWidget);
+    // v1.8: Use in Bot hands the GGUF bundle to Bot ensemble
+    // mode; this test injects no ensemble engine, so Bot
+    // explains honestly instead of running one member.
+    expect(
+      find.textContaining('Ensemble prediction with a GGUF bundle'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

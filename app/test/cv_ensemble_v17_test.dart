@@ -472,9 +472,11 @@ void main() {
     await tester.pumpAndSettle();
     final saved = store.list();
     expect(saved, hasLength(1));
-    expect(saved.single.kind, SavedModelKind.mlp);
+    // v1.9: ensembles save under their own kind with no
+    // companion member JSON posing as the bundle.
+    expect(saved.single.kind, SavedModelKind.ensemble);
     expect(saved.single.format, 'gguf');
-    expect(store.readMlpJsonBytes(saved.single), isNotNull);
+    expect(store.readMlpJsonBytes(saved.single), isNull);
 
     await scrollTrainTo(tester, find.text('Use in Bot'));
     await tester.tap(find.text('Use in Bot'));

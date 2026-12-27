@@ -240,6 +240,58 @@ pub const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "evaluate",
+        help: "Held-out metrics: confusion matrix, ROC AUC, drift",
+        positional: &[],
+        flags: &[
+            flag("model", "Trained MLP or ensemble GGUF", ValueKind::File),
+            flag("data", "CSV with feature + label columns", ValueKind::File),
+            flag("label", "Label/target column(s)", ValueKind::Free),
+            flag("reference", "Reference CSV for drift PSI", ValueKind::File),
+            flag("psi-bins", "PSI quantile bins (2..=50)", ValueKind::Free),
+            flag("json", "Print JSON instead of a table", ValueKind::None),
+        ],
+    },
+    CommandSpec {
+        name: "prune",
+        help: "Magnitude pruning with sparsity report",
+        positional: &[],
+        flags: &[
+            flag("model", "Trained MLP or ensemble GGUF", ValueKind::File),
+            flag(
+                "out",
+                "Pruned model file (same format family)",
+                ValueKind::File,
+            ),
+            flag(
+                "sparsity",
+                "Fraction of weights to zero (0..=0.95)",
+                ValueKind::Free,
+            ),
+            flag(
+                "scope",
+                "Ranking scope",
+                ValueKind::Choices(&["global", "per-layer"]),
+            ),
+            flag(
+                "data",
+                "CSV for metric + fine-tune recovery",
+                ValueKind::File,
+            ),
+            flag("label", "Label/target column", ValueKind::Free),
+            flag("epochs", "Fine-tune epochs (needs --data)", ValueKind::Free),
+            flag("lr", "Fine-tune learning rate", ValueKind::Free),
+            flag("batch", "Fine-tune batch size", ValueKind::Free),
+            flag("seed", "Random seed", ValueKind::Free),
+            flag(
+                "quantize",
+                "GGUF quantization",
+                ValueKind::Choices(&["f32", "q8_0", "q4_0"]),
+            ),
+            flag("json", "Print JSON instead of a table", ValueKind::None),
+        ],
+    },
+    CommandSpec {
         name: "tables",
         help: "List tables/columns in a SQLite file",
         positional: &[],

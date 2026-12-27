@@ -4,6 +4,31 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.8.0
+
+Ensemble everywhere + text augmentation + feature importance.
+Engine 1.8.0, app 1.15.0.
+
+- Ensemble everywhere: an `mmte-ensemble` GGUF bundle now works in
+  `bot`, `serve` (web predict + info), `telegram`, and the app Bot
+  (FFI `mmte_predict_ensemble_json` /
+  `mmte_predict_ensemble_base64_json`, averaged probabilities, no
+  invented logits). `export` re-quantizes the whole bundle
+  (`--quantize q8_0/q4_0`, honest eligible-tensor count) and exports
+  ONNX as FIRST MEMBER ONLY with a printed + embedded warning — that
+  ONNX file is not the ensemble.
+- Text augmentation: `train-text --augment [--aug-copies N]
+  [--aug-dropout F] [--aug-swap F]` adds deterministic word
+  dropout/swap copies; Q&A copies augment the question only (answer
+  verbatim, prompt masking unchanged), numeric tokens are protected,
+  Myanmar tokens are never split. Not combinable with `--resume`.
+- Explain: `mm-ai-train explain --model --data [--label] [--repeats]
+  [--json]` permutation feature importance for MLP and ensemble
+  models (baseline + per-feature drop ± std + share; correlated
+  features mask each other, reliance is not causality). App Train
+  page "Explain features" via FFI `mmte_explain_json`.
+- Docs EN+MY 17-ensemble-everywhere-explain.
+
 ## v1.7.0
 
 Audio augmentation + cross-validation + ensembles.

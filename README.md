@@ -35,7 +35,7 @@ Train small models on your own data, on your own machine:
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
   in the browser, own JS glue, nothing uploaded
 
-Engine **v1.7.0** · App **1.14.0** · MIT license
+Engine **v1.8.0** · App **1.15.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 

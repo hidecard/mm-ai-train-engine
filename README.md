@@ -21,6 +21,10 @@ Train small models on your own data, on your own machine:
   epochs with held-out validation, best retrained on all rows
 - **Cross-validation + ensembles** — `cv` k-fold mean ± std (stratified),
   `train --ensemble N` bagged members averaged in one GGUF bundle
+- **Evaluate + prune** — `evaluate` accuracy / per-class precision-recall-F1 /
+  confusion matrix / log loss / ROC AUC (regression MAE/RMSE/R²), data drift
+  vs a reference CSV; `prune` magnitude pruning (MLP + ensemble) with
+  optional fine-tune recovery
 - **Small CNN** from image folders — PNG / JPEG / PGM / PPM, folder-per-class,
   optional `--augment` training-split augmentation
 - **Audio classifier** from WAV/FLAC folders — own WAV + FLAC decoders, FFT/log-mel
@@ -35,7 +39,7 @@ Train small models on your own data, on your own machine:
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
   in the browser, own JS glue, nothing uploaded
 
-Engine **v1.8.0** · App **1.15.0** · MIT license
+Engine **v1.9.0** · App **1.16.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -56,6 +60,10 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   setting ရှာပြီး best model ကို data အကုန်နဲ့ ပြန် train ပေးပါတယ်။
 - **CV + Ensemble** — `cv` k-fold mean ± std၊ `train --ensemble N` bagged
   member တွေ ပျမ်းမျှတဲ့ GGUF bundle တစ်ဖိုင်။
+- **Evaluate + Prune** — `evaluate` accuracy / class တစ်ခုချင်း
+  precision-recall-F1 / confusion matrix / log loss / ROC AUC
+  (regression MAE/RMSE/R²)၊ reference CSV နဲ့ data drift စစ်ခြင်း၊
+  `prune` magnitude pruning (MLP + ensemble) + fine-tune recovery။
 - **Image** — `train-image` folder-per-class image (`.png`/`.jpg`/`.pgm`/`.ppm`)
   small CNN train, `--augment` နဲ့ training split ကိုပဲ ချဲ့လို့ရပြီး
   `predict-image` predict လို့ရပါတယ်။

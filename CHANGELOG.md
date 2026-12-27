@@ -4,6 +4,29 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v1.9.0 — 2026-12-27
+
+Evaluate + prune + ensemble library routing.
+Engine 1.9.0, app 1.16.0.
+
+- Library ensembles: an ensemble saved to the app model library
+  keeps its proper `ensemble` kind, routes from the library into
+  the Bot page in ensemble mode (bundle averaged, never a single
+  member substituted), and **Explain features** now works on
+  ensembles in the app, not just the single trained model.
+- Evaluate: `mm-ai-train evaluate --model --data [--label]
+  [--reference ref.csv] [--json]` full tabular metrics —
+  classification accuracy, per-class precision/recall/F1,
+  confusion matrix, log loss, ROC AUC (binary + one-vs-rest);
+  regression MAE/RMSE/R². `--reference` adds per-feature data
+  drift vs the reference CSV (mean/std shift + PSI heuristic).
+- Prune: `mm-ai-train prune --model --out --sparsity 0.5
+  [--data --label --epochs] [--json]` magnitude pruning for MLP
+  and ensemble bundles with an achieved-sparsity report and
+  optional masked fine-tune recovery. Storage stays dense, so
+  the file shrinks mainly when combined with Q8/Q4 quantization.
+- Docs EN+MY 18-evaluate-prune.
+
 ## v1.8.0
 
 Ensemble everywhere + text augmentation + feature importance.

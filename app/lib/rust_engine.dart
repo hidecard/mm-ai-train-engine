@@ -33,6 +33,13 @@
 ///   char* mmte_cv_json(const char* input_json); // caller frees
 ///   char* mmte_train_ensemble_json(const char* input_json);
 ///     // caller frees
+///   char* mmte_predict_ensemble_json(const unsigned char* bytes,
+///                                    size_t len,
+///                                    const char* features_json);
+///     // caller frees
+///   char* mmte_predict_ensemble_base64_json(const char* input_json);
+///     // caller frees
+///   char* mmte_explain_json(const char* input_json); // caller frees
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
@@ -44,13 +51,14 @@
 /// can point at JSON save, and text Q&A / text training / image
 /// training / image prediction / audio training / audio
 /// prediction / forecast training / forecast prediction / tune /
-/// cross-validation / ensemble training
+/// cross-validation / ensemble training / ensemble prediction /
+/// explain
 /// report
 /// unavailable so the UI can explain instead of failing
 /// silently. Text chat, text training, the image CNN, audio
 /// classification, forecast training/prediction, tune,
-/// cross-validation and ensemble training have no
-/// pure-Dart fallback — they only run in Rust —
+/// cross-validation, ensemble training/prediction and explain
+/// have no pure-Dart fallback — they only run in Rust —
 /// so the Bot page keeps its MLP flow and the Train page keeps
 /// its CSV flow, each showing a clear message when the Rust
 /// build is absent.
@@ -111,6 +119,21 @@ typedef _PredictForecastNative =
 typedef _TuneNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _CvNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _TrainEnsembleNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _PredictEnsembleNative =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      Size modelLen,
+      Pointer<Utf8> featuresJson,
+    );
+typedef _PredictEnsembleDart =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      int modelLen,
+      Pointer<Utf8> featuresJson,
+    );
+typedef _PredictEnsembleBase64Native =
+    Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _ExplainNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -191,9 +214,14 @@ class RustModelInfo {
     this.horizon,
     this.columns = const [],
     this.target,
+    this.features = const [],
+    this.outputs = const [],
+    this.members,
+    this.task,
   });
 
-  /// "text" | "mlp" | "image" | "audio" | "forecast".
+  /// "text" | "mlp" | "image" | "audio" | "forecast" |
+  /// "ensemble".
   final String kind;
 
   /// Model name from the file (e.g. "tiny GPT text model").
@@ -229,6 +257,20 @@ class RustModelInfo {
   /// null when the reply carries none.
   final String? target;
 
+  /// Feature names in input order (ensemble / MLP info), empty
+  /// when the reply carries none.
+  final List<String> features;
+
+  /// Regression output names (ensemble / MLP info), empty for
+  /// classification or when the reply carries none.
+  final List<String> outputs;
+
+  /// Member count for ensemble bundles, else null.
+  final int? members;
+
+  /// "classification" | "regression" when the reply carries it.
+  final String? task;
+
   /// True only for image (tiny CNN) models that can predict
   /// images.
   bool get isImage => kind == 'image';
@@ -246,6 +288,10 @@ class RustModelInfo {
   /// the Bot page then asks for one multi-column row per line
   /// instead of a flat list of recent values.
   bool get isMultivariateForecast => isForecast && columns.length > 1;
+
+  /// True only for ensemble GGUF bundles, which predict from
+  /// feature values on the Bot page.
+  bool get isEnsemble => kind == 'ensemble';
 }
 
 /// Parse the JSON reply from `mmte_model_info_json`. Returns null on
@@ -288,6 +334,30 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
   if (targetRaw != null && (targetRaw is! String || targetRaw.trim().isEmpty)) {
     return null;
   }
+  // Ensemble (and MLP) feature/output/member metadata: absent on
+  // older builds; present but malformed = reject rather than
+  // build a wrong feature form.
+  List<String>? stringList(Object? value) {
+    if (value == null) return const [];
+    if (value is! List || value.any((c) => c is! String || c.trim().isEmpty)) {
+      return null;
+    }
+    return [for (final c in value) (c as String).trim()];
+  }
+
+  final features = stringList(decoded['features']);
+  final outputs = stringList(decoded['outputs']);
+  final membersRaw = decoded['members'];
+  final taskRaw = decoded['task'];
+  if (features == null ||
+      outputs == null ||
+      (membersRaw != null &&
+          (membersRaw is! num || membersRaw < 1 || membersRaw % 1 != 0)) ||
+      // Other kinds carry their own task names (e.g.
+      // "image-classification"); only the shape is checked.
+      (taskRaw != null && (taskRaw is! String || taskRaw.trim().isEmpty))) {
+    return null;
+  }
   return RustModelInfo(
     kind: kind,
     name: name,
@@ -306,6 +376,10 @@ RustModelInfo? parseRustModelInfo(String jsonText) {
         ? [for (final c in columnsRaw) (c as String).trim()]
         : const [],
     target: targetRaw is String ? targetRaw.trim() : null,
+    features: features,
+    outputs: outputs,
+    members: membersRaw is num ? membersRaw.toInt() : null,
+    task: taskRaw is String ? taskRaw : null,
   );
 }
 
@@ -2205,6 +2279,382 @@ Future<RustEnsembleResult> trainEnsembleInIsolate(String inputJson) {
   });
 }
 
+/// Result of one ensemble prediction
+/// (`mmte_predict_ensemble_json` /
+/// `mmte_predict_ensemble_base64_json`): the averaged reply of
+/// every member. Classification carries [classes] /
+/// [probabilities] / [predicted]; regression carries
+/// [outputNames] / [outputs]. On failure [error] says why.
+class RustEnsemblePredictResult {
+  const RustEnsemblePredictResult({
+    required this.members,
+    required this.task,
+    this.classes = const [],
+    this.probabilities = const [],
+    this.predicted = '',
+    this.predictedIndex = -1,
+    this.outputNames = const [],
+    this.outputs = const [],
+  }) : error = null;
+
+  const RustEnsemblePredictResult.failure(String message)
+    : members = 0,
+      task = '',
+      classes = const [],
+      probabilities = const [],
+      predicted = '',
+      predictedIndex = -1,
+      outputNames = const [],
+      outputs = const [],
+      error = message;
+
+  /// Members averaged for this prediction.
+  final int members;
+
+  /// "classification" | "regression".
+  final String task;
+  final List<String> classes;
+  final List<double> probabilities;
+  final String predicted;
+  final int predictedIndex;
+  final List<String> outputNames;
+  final List<double> outputs;
+  final String? error;
+
+  bool get ok => error == null;
+  bool get isClassification => task == 'classification';
+}
+
+/// Encode one `mmte_predict_ensemble_base64_json` request:
+/// `{"model_gguf_base64":"...","features":[...]}` — the field
+/// name matches `mmte_train_ensemble_json`'s reply payload.
+/// Pure function so the shape is unit-testable.
+String encodeEnsemblePredictBase64Request({
+  required Uint8List ggufBytes,
+  required List<double> features,
+}) {
+  return jsonEncode({
+    'model_gguf_base64': base64Encode(ggufBytes),
+    'features': features,
+  });
+}
+
+/// Parse the JSON reply from the ensemble predict entry
+/// points. Success is `{"ok":true,"kind":"ensemble",
+/// "members":n,"task":"classification","classes":[...],
+/// "probabilities":[...],"predicted":"...",
+/// "predicted_index":i}` or the regression twin with
+/// `output_names`/`outputs`. Errors arrive as
+/// `{"ok":false,"error":"..."}` (base64 entry) or plain
+/// `{"error":"..."}` (raw-bytes entry). Malformed replies
+/// become an error result, never a crash. Pure, unit-testable.
+RustEnsemblePredictResult parseRustEnsemblePredictReply(String jsonText) {
+  const malformed = RustEnsemblePredictResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (error is String) return RustEnsemblePredictResult.failure(error);
+  if (decoded['ok'] != true) return malformed;
+  final kind = decoded['kind'];
+  final members = decoded['members'];
+  final task = decoded['task'];
+  if ((kind != null && kind != 'ensemble') ||
+      members is! num ||
+      members < 1 ||
+      members % 1 != 0 ||
+      (task != 'classification' && task != 'regression')) {
+    return malformed;
+  }
+  List<String>? names(Object? value) {
+    if (value is! List ||
+        value.isEmpty ||
+        value.any((c) => c is! String || c.trim().isEmpty)) {
+      return null;
+    }
+    return [for (final c in value) c as String];
+  }
+
+  List<double>? numbers(Object? value, int length) {
+    if (value is! List ||
+        value.length != length ||
+        value.any((v) => v is! num || !v.isFinite)) {
+      return null;
+    }
+    return [for (final v in value) (v as num).toDouble()];
+  }
+
+  if (task == 'classification') {
+    final classes = names(decoded['classes']);
+    if (classes == null) return malformed;
+    final probabilities = numbers(decoded['probabilities'], classes.length);
+    final predicted = decoded['predicted'];
+    final predictedIndex = decoded['predicted_index'];
+    if (probabilities == null ||
+        predicted is! String ||
+        predictedIndex is! num ||
+        predictedIndex % 1 != 0 ||
+        predictedIndex < 0 ||
+        predictedIndex >= classes.length ||
+        classes[predictedIndex.toInt()] != predicted) {
+      return malformed;
+    }
+    return RustEnsemblePredictResult(
+      members: members.toInt(),
+      task: task as String,
+      classes: classes,
+      probabilities: probabilities,
+      predicted: predicted,
+      predictedIndex: predictedIndex.toInt(),
+    );
+  }
+  final outputNames = names(decoded['output_names']);
+  if (outputNames == null) return malformed;
+  final outputs = numbers(decoded['outputs'], outputNames.length);
+  if (outputs == null) return malformed;
+  return RustEnsemblePredictResult(
+    members: members.toInt(),
+    task: task as String,
+    outputNames: outputNames,
+    outputs: outputs,
+  );
+}
+
+/// Ensemble prediction engine for the Bot page. [RustEngine]
+/// is the real implementation (native library); widget tests
+/// inject a fake so ensemble mode is testable without the
+/// library. There is no Dart ensemble fallback: averaging one
+/// member in Dart would not be the bundle's prediction.
+abstract interface class EnsembleEngine {
+  /// Chip label naming the engine that will predict.
+  String get label;
+
+  /// True when this engine build can actually predict with an
+  /// ensemble bundle (the native library carries
+  /// `mmte_predict_ensemble_json` or its base64 twin, plus
+  /// `mmte_model_info_json` to describe the bundle).
+  bool get canPredictEnsemble;
+
+  /// Validate/describe GGUF [modelBytes], or null when the
+  /// file is not a loadable model (or info is unavailable).
+  RustModelInfo? modelInfo(Uint8List modelBytes);
+
+  /// Why [modelInfo] rejected [modelBytes], for display.
+  String? modelInfoError(Uint8List modelBytes);
+
+  /// Predict one feature row (raw values in the bundle's
+  /// feature order) with the ensemble GGUF in [modelBytes].
+  /// The bytes are passed on every call (stateless FFI).
+  RustEnsemblePredictResult predictEnsemble(
+    Uint8List modelBytes,
+    List<double> features,
+  );
+}
+
+/// One feature's permutation importance from
+/// `mmte_explain_json`, already ranked by the engine.
+class RustExplainFeature {
+  const RustExplainFeature({
+    required this.name,
+    required this.importance,
+    required this.std,
+    required this.share,
+    this.index,
+  });
+
+  final String name;
+
+  /// Mean score drop when this column is shuffled (accuracy
+  /// drop for classification, RMSE rise for regression).
+  /// Small negatives are shuffle noise, not "harmful".
+  final double importance;
+
+  /// Population std of the drop across repeats.
+  final double std;
+
+  /// Positive importance as a fraction of total positive
+  /// importance (0..1; shares sum to 1 when any feature
+  /// matters, all 0 when none does).
+  final double share;
+
+  /// Original column index when the reply carries it.
+  final int? index;
+}
+
+/// Result of one explain run (`mmte_explain_json`):
+/// permutation feature importance of a trained tabular model
+/// on a labelled CSV. On failure [error] says why (including
+/// no Rust engine / older build without the symbol).
+class RustExplainResult {
+  const RustExplainResult({
+    required this.metric,
+    required this.baseline,
+    required this.rows,
+    required this.features,
+    this.higherIsBetter,
+    this.repeats,
+  }) : error = null;
+
+  const RustExplainResult.failure(String message)
+    : metric = '',
+      baseline = 0,
+      rows = 0,
+      features = const [],
+      higherIsBetter = null,
+      repeats = null,
+      error = message;
+
+  /// Metric name, e.g. `accuracy` / `rmse`.
+  final String metric;
+
+  /// Score on the unshuffled data.
+  final double baseline;
+
+  /// Dataset rows scored.
+  final int rows;
+
+  /// Features ranked by importance, most important first.
+  final List<RustExplainFeature> features;
+
+  final bool? higherIsBetter;
+  final int? repeats;
+  final String? error;
+
+  bool get ok => error == null;
+}
+
+/// Encode one `mmte_explain_json` request:
+/// `{"model_json":"...","csv":"x1,x2,label\n...",
+/// "label":"label","repeats":10,"seed":42}`. [modelJson] is
+/// the trained model's JSON text (the same format the app
+/// exports / `mmte_predict_json` takes). Pure, unit-testable.
+String encodeExplainRequest({
+  required String modelJson,
+  required String csv,
+  required String label,
+  int repeats = 10,
+  int seed = 42,
+}) {
+  return jsonEncode({
+    'model_json': modelJson,
+    'csv': csv,
+    'label': label,
+    'repeats': repeats,
+    'seed': seed,
+  });
+}
+
+/// Parse the JSON reply from `mmte_explain_json`: the explain
+/// `to_json` body `{"metric":"accuracy","baseline":0.9,
+/// "rows":120,"features":[{"name":"x1","importance":0.3,
+/// "std":0.02,"share":0.75}, ...]}` (extra fields such as
+/// `higher_is_better`/`repeats`/`index` are read when
+/// present), or `{"ok":false,"error":"..."}` /
+/// `{"error":"..."}`. Malformed replies become an error
+/// result, never a crash. Pure, unit-testable.
+RustExplainResult parseRustExplainReply(String jsonText) {
+  const malformed = RustExplainResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (error is String) return RustExplainResult.failure(error);
+  if (decoded['ok'] == false) return malformed;
+  final metric = decoded['metric'];
+  final baseline = decoded['baseline'];
+  final rows = decoded['rows'];
+  final featuresRaw = decoded['features'];
+  if (metric is! String ||
+      metric.trim().isEmpty ||
+      baseline is! num ||
+      !baseline.isFinite ||
+      rows is! num ||
+      rows < 1 ||
+      rows % 1 != 0 ||
+      featuresRaw is! List ||
+      featuresRaw.isEmpty) {
+    return malformed;
+  }
+  final features = <RustExplainFeature>[];
+  for (final entry in featuresRaw) {
+    if (entry is! Map<String, dynamic>) return malformed;
+    final name = entry['name'];
+    final importance = entry['importance'];
+    final std = entry['std'];
+    final share = entry['share'];
+    final index = entry['index'];
+    if (name is! String ||
+        name.trim().isEmpty ||
+        importance is! num ||
+        !importance.isFinite ||
+        std is! num ||
+        !std.isFinite ||
+        std < 0 ||
+        share is! num ||
+        !share.isFinite ||
+        share < 0 ||
+        share > 1 ||
+        (index != null && (index is! num || index < 0 || index % 1 != 0))) {
+      return malformed;
+    }
+    features.add(
+      RustExplainFeature(
+        name: name,
+        importance: importance.toDouble(),
+        std: std.toDouble(),
+        share: share.toDouble(),
+        index: index is num ? index.toInt() : null,
+      ),
+    );
+  }
+  final higherIsBetter = decoded['higher_is_better'];
+  final repeats = decoded['repeats'];
+  return RustExplainResult(
+    metric: metric,
+    baseline: baseline.toDouble(),
+    rows: rows.toInt(),
+    features: features,
+    higherIsBetter: higherIsBetter is bool ? higherIsBetter : null,
+    repeats: repeats is num && repeats > 0 ? repeats.toInt() : null,
+  );
+}
+
+/// Runs one explain request and returns its result.
+/// Injectable so widget tests can fake explain without a
+/// native library; the default ([explainInIsolate]) runs the
+/// real Rust explain in a background isolate.
+typedef ExplainRunner = Future<RustExplainResult> Function(String inputJson);
+
+/// Default [ExplainRunner]: load the Rust engine *inside* a
+/// background isolate and explain there (one baseline pass
+/// plus features × repeats permuted passes can take a while
+/// on a phone). No native library / older build without
+/// `mmte_explain_json` = a failure result the UI explains —
+/// there is no fake Dart importance fallback.
+Future<RustExplainResult> explainInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canExplain) {
+      return const RustExplainResult.failure(
+        'explain is unavailable in this Rust engine build',
+      );
+    }
+    return engine.explain(inputJson);
+  });
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -2239,7 +2689,8 @@ class RustEngine
         ImageEngine,
         AudioEngine,
         ForecastEngine,
-        MultivariateForecastEngine {
+        MultivariateForecastEngine,
+        EnsembleEngine {
   RustEngine._(
     this._predict,
     this._free,
@@ -2258,6 +2709,9 @@ class RustEngine
     this._tune,
     this._cv,
     this._trainEnsemble,
+    this._predictEnsemble,
+    this._predictEnsembleBase64,
+    this._explain,
   ]);
 
   final _PredictNative _predict;
@@ -2329,6 +2783,19 @@ class RustEngine
   /// page then explains ensemble training needs a newer
   /// build; normal CSV training still works in Dart).
   final _TrainEnsembleNative? _trainEnsemble;
+
+  /// Ensemble prediction entry points; either may be null
+  /// when the loaded library predates it (the Bot page then
+  /// explains ensemble prediction needs a newer build). The
+  /// raw-bytes entry is preferred; the base64 twin is the
+  /// fallback for builds carrying only that one.
+  final _PredictEnsembleDart? _predictEnsemble;
+  final _PredictEnsembleBase64Native? _predictEnsembleBase64;
+
+  /// Explain entry point; null when the loaded library
+  /// predates `mmte_explain_json` (the Train page then
+  /// explains explain needs a newer build).
+  final _ExplainNative? _explain;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -2525,6 +2992,33 @@ class RustEngine
           } catch (_) {
             trainEnsembleFn = null;
           }
+          _PredictEnsembleDart? predictEnsembleFn;
+          try {
+            predictEnsembleFn = lib
+                .lookupFunction<_PredictEnsembleNative, _PredictEnsembleDart>(
+                  'mmte_predict_ensemble_json',
+                );
+          } catch (_) {
+            predictEnsembleFn = null;
+          }
+          _PredictEnsembleBase64Native? predictEnsembleBase64Fn;
+          try {
+            predictEnsembleBase64Fn = lib
+                .lookupFunction<
+                  _PredictEnsembleBase64Native,
+                  _PredictEnsembleBase64Native
+                >('mmte_predict_ensemble_base64_json');
+          } catch (_) {
+            predictEnsembleBase64Fn = null;
+          }
+          _ExplainNative? explainFn;
+          try {
+            explainFn = lib.lookupFunction<_ExplainNative, _ExplainNative>(
+              'mmte_explain_json',
+            );
+          } catch (_) {
+            explainFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -2543,6 +3037,9 @@ class RustEngine
             tuneFn,
             cvFn,
             trainEnsembleFn,
+            predictEnsembleFn,
+            predictEnsembleBase64Fn,
+            explainFn,
           );
           return _cached;
         } catch (_) {
@@ -3101,5 +3598,103 @@ class RustEngine
       );
     }
     return parseRustEnsembleReply(reply);
+  }
+
+  /// True when this library build can predict with ensemble
+  /// bundles (either predict entry point + model info, so the
+  /// Bot page can describe the bundle before predicting).
+  @override
+  bool get canPredictEnsemble =>
+      (_predictEnsemble != null || _predictEnsembleBase64 != null) &&
+      _modelInfo != null;
+
+  /// Predict one feature row with the ensemble GGUF in
+  /// [modelBytes] via Rust: raw bytes through
+  /// `mmte_predict_ensemble_json` when present, else the
+  /// base64 twin. Synchronous native call (the bundle is
+  /// re-parsed and every member runs), so the UI shows a busy
+  /// state before calling. Any failure is an error result
+  /// with a message the UI can show — never a Dart average of
+  /// one member.
+  @override
+  RustEnsemblePredictResult predictEnsemble(
+    Uint8List modelBytes,
+    List<double> features,
+  ) {
+    if (modelBytes.isEmpty) {
+      return const RustEnsemblePredictResult.failure(
+        'ensemble model file is empty',
+      );
+    }
+    if (features.isEmpty || features.any((v) => !v.isFinite)) {
+      return const RustEnsemblePredictResult.failure(
+        'feature values must be finite numbers',
+      );
+    }
+    final predictFn = _predictEnsemble;
+    if (predictFn != null) {
+      Pointer<Utf8>? featuresPtr;
+      try {
+        featuresPtr = encodeFeatures(features).toNativeUtf8();
+        final reply = _callWithModelBytes(
+          modelBytes,
+          (bytes, len) => predictFn(bytes, len, featuresPtr!),
+        );
+        if (reply == null) {
+          return const RustEnsemblePredictResult.failure(
+            'Rust engine ensemble prediction call failed',
+          );
+        }
+        return parseRustEnsemblePredictReply(reply);
+      } catch (_) {
+        return const RustEnsemblePredictResult.failure(
+          'Rust engine ensemble prediction call failed',
+        );
+      } finally {
+        if (featuresPtr != null) calloc.free(featuresPtr);
+      }
+    }
+    final base64Fn = _predictEnsembleBase64;
+    if (base64Fn == null) {
+      return const RustEnsemblePredictResult.failure(
+        'ensemble prediction is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(
+      base64Fn,
+      encodeEnsemblePredictBase64Request(
+        ggufBytes: modelBytes,
+        features: features,
+      ),
+    );
+    if (reply == null) {
+      return const RustEnsemblePredictResult.failure(
+        'Rust engine ensemble prediction call failed',
+      );
+    }
+    return parseRustEnsemblePredictReply(reply);
+  }
+
+  /// True when this library build can explain tabular models.
+  bool get canExplain => _explain != null;
+
+  /// Permutation-importance explain via Rust
+  /// (`mmte_explain_json`). Synchronous native call that
+  /// scores the dataset 1 + features × repeats times — call
+  /// it from a background isolate ([explainInIsolate]), never
+  /// on the UI isolate. Any failure is an error result with
+  /// a message the UI can show.
+  RustExplainResult explain(String inputJson) {
+    final explainFn = _explain;
+    if (explainFn == null) {
+      return const RustExplainResult.failure(
+        'explain is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(explainFn, inputJson);
+    if (reply == null) {
+      return const RustExplainResult.failure('Rust engine explain call failed');
+    }
+    return parseRustExplainReply(reply);
   }
 }

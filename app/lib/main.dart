@@ -2,9 +2,9 @@
 ///
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
 /// (see trainer.dart), with an optional Tune search, cross-validation
-/// and ensemble training through the
-/// Rust engine (`mmte_tune_json`, `mmte_cv_json`,
-/// `mmte_train_ensemble_json`); Text Q&A mode trains a tiny GPT through the
+/// ensemble training and permutation-importance explain
+/// through the Rust engine (`mmte_tune_json`, `mmte_cv_json`,
+/// `mmte_train_ensemble_json`, `mmte_explain_json`); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
 /// Image mode trains a tiny CNN on labelled image classes
 /// (`mmte_train_image_json`), Audio mode trains a classifier on
@@ -22,7 +22,9 @@
 /// or a GGUF audio model and predict picked .wav files
 /// (`mmte_predict_audio_json`), or a GGUF forecast model and
 /// predict the next values from recent values typed in
-/// (`mmte_predict_forecast_json`), when the native library is
+/// (`mmte_predict_forecast_json`), or a GGUF ensemble bundle
+/// and predict from feature values typed in
+/// (`mmte_predict_ensemble_json`), when the native library is
 /// present; without it, those buttons
 /// explain and the MLP bot keeps working unchanged. Exported JSON is
 /// the same format the Rust CLI (`mm-ai-train`) loads.
@@ -176,6 +178,8 @@ class MmApp extends StatefulWidget {
     this.tuneRunner,
     this.cvRunner,
     this.ensembleRunner,
+    this.ensembleEngine,
+    this.explainRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -234,6 +238,14 @@ class MmApp extends StatefulWidget {
   /// build and normal CSV training keeps working.
   final CvRunner? cvRunner;
   final EnsembleRunner? ensembleRunner;
+
+  /// Injectable ensemble prediction engine / explain runner
+  /// for tests. Null means: use the Rust engine when its
+  /// native library loaded with ensemble-predict / explain
+  /// support, else the pages say so (MY+EN) — no fake Dart
+  /// ensemble average or importance numbers.
+  final EnsembleEngine? ensembleEngine;
+  final ExplainRunner? explainRunner;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -310,6 +322,8 @@ class _MmAppState extends State<MmApp> {
         tuneRunner: widget.tuneRunner,
         cvRunner: widget.cvRunner,
         ensembleRunner: widget.ensembleRunner,
+        ensembleEngine: widget.ensembleEngine,
+        explainRunner: widget.explainRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -340,6 +354,8 @@ class HomePage extends StatefulWidget {
     this.tuneRunner,
     this.cvRunner,
     this.ensembleRunner,
+    this.ensembleEngine,
+    this.explainRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -372,6 +388,8 @@ class HomePage extends StatefulWidget {
   final TuneRunner? tuneRunner;
   final CvRunner? cvRunner;
   final EnsembleRunner? ensembleRunner;
+  final EnsembleEngine? ensembleEngine;
+  final ExplainRunner? explainRunner;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -476,6 +494,12 @@ class _HomePageState extends State<HomePage> {
   String? _forecastModelName;
   int _forecastModelRevision = 0;
 
+  // Ensemble bundle trained on the Train page, handed to the
+  // Bot page for ensemble prediction. Same revision pattern.
+  Uint8List? _ensembleModelBytes;
+  String? _ensembleModelName;
+  int _ensembleModelRevision = 0;
+
   @override
   void initState() {
     super.initState();
@@ -539,6 +563,15 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _useEnsembleInBot(Uint8List ggufBytes, String name) {
+    setState(() {
+      _ensembleModelBytes = ggufBytes;
+      _ensembleModelName = name;
+      _ensembleModelRevision++;
+      _index = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final pages = [
@@ -548,6 +581,7 @@ class _HomePageState extends State<HomePage> {
         onUseImageInBot: _useImageInBot,
         onUseAudioInBot: _useAudioInBot,
         onUseForecastInBot: _useForecastInBot,
+        onUseEnsembleInBot: _useEnsembleInBot,
         pickTextFile: widget.pickTextFile,
         saveTextFile: widget.saveTextFile,
         saveBytesFile: widget.saveBytesFile,
@@ -561,6 +595,7 @@ class _HomePageState extends State<HomePage> {
         tuneRunner: widget.tuneRunner,
         cvRunner: widget.cvRunner,
         ensembleRunner: widget.ensembleRunner,
+        explainRunner: widget.explainRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
@@ -573,6 +608,7 @@ class _HomePageState extends State<HomePage> {
         imageEngine: widget.imageEngine,
         audioEngine: widget.audioEngine,
         forecastEngine: widget.forecastEngine,
+        ensembleEngine: widget.ensembleEngine,
         externalTextModelBytes: _textModelBytes,
         externalTextModelName: _textModelName,
         externalTextModelRevision: _textModelRevision,
@@ -585,6 +621,9 @@ class _HomePageState extends State<HomePage> {
         externalForecastModelBytes: _forecastModelBytes,
         externalForecastModelName: _forecastModelName,
         externalForecastModelRevision: _forecastModelRevision,
+        externalEnsembleModelBytes: _ensembleModelBytes,
+        externalEnsembleModelName: _ensembleModelName,
+        externalEnsembleModelRevision: _ensembleModelRevision,
         onImportModel: (model, name) => setState(() {
           _activeModel = model;
           _activeModelName = name;
@@ -686,6 +725,7 @@ class TrainPage extends StatefulWidget {
     this.onUseImageInBot,
     this.onUseAudioInBot,
     this.onUseForecastInBot,
+    this.onUseEnsembleInBot,
     this.pickTextFile = pickTextFileWithFilePicker,
     this.saveTextFile = saveTextFileWithFilePicker,
     this.saveBytesFile = saveBytesFileWithFilePicker,
@@ -706,6 +746,8 @@ class TrainPage extends StatefulWidget {
     this.cvAvailable,
     this.ensembleRunner,
     this.ensembleAvailable,
+    this.explainRunner,
+    this.explainAvailable,
     this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
@@ -725,6 +767,12 @@ class TrainPage extends StatefulWidget {
   /// Hand a trained forecast GGUF to the Bot page's forecast
   /// prediction mode. Null hides that button.
   final void Function(Uint8List ggufBytes, String name)? onUseForecastInBot;
+
+  /// Hand a trained ensemble GGUF bundle to the Bot page's
+  /// ensemble prediction mode. Null hides that hand-off (the
+  /// button then explains instead of faking a single-model
+  /// bot from the bundle).
+  final void Function(Uint8List ggufBytes, String name)? onUseEnsembleInBot;
   final TextFilePicker pickTextFile;
   final TextFileSaver saveTextFile;
   final BytesFileSaver saveBytesFile;
@@ -812,6 +860,15 @@ class TrainPage extends StatefulWidget {
   /// library loaded with `mmte_train_ensemble_json`.
   final bool? ensembleAvailable;
 
+  /// Explain runner; null = the Rust engine in a background
+  /// isolate ([explainInIsolate]). Injectable for tests.
+  final ExplainRunner? explainRunner;
+
+  /// Override for whether explain is available; null =
+  /// available when a runner is injected or the Rust library
+  /// loaded with `mmte_explain_json`.
+  final bool? explainAvailable;
+
   /// Model library storage: "Save to library" and file saves
   /// (JSON/GGUF) add the trained model here. Injectable for tests.
   final LibraryStoreLoader libraryStoreLoader;
@@ -862,6 +919,13 @@ class _TrainPageState extends State<TrainPage> {
   bool _ensembleTraining = false;
   RustEnsembleResult? _ensembleResult;
   String? _ensembleError;
+
+  // Explain state (Rust `mmte_explain_json`): permutation
+  // importance of the just-trained CSV model on the current
+  // CSV text. No Dart fallback.
+  bool _explainBusy = false;
+  RustExplainResult? _explainResult;
+  String? _explainError;
 
   // Text Q&A mode state.
   _TrainMode _mode = _TrainMode.csv;
@@ -969,10 +1033,21 @@ class _TrainPageState extends State<TrainPage> {
   EnsembleRunner get _ensembleRunner =>
       widget.ensembleRunner ?? trainEnsembleInIsolate;
 
+  bool get _explainAvailable =>
+      widget.explainAvailable ??
+      (widget.explainRunner != null ||
+          (RustEngine.tryLoad()?.canExplain ?? false));
+
+  ExplainRunner get _explainRunner => widget.explainRunner ?? explainInIsolate;
+
   /// Any CSV-mode work in flight (Dart train / tune / CV /
   /// ensemble): the CSV controls lock while one runs.
   bool get _csvBusy =>
-      _training || _tuneTraining || _cvTraining || _ensembleTraining;
+      _training ||
+      _tuneTraining ||
+      _cvTraining ||
+      _ensembleTraining ||
+      _explainBusy;
 
   @override
   void dispose() {
@@ -1074,6 +1149,8 @@ class _TrainPageState extends State<TrainPage> {
       _tuneError = null;
       _ensembleResult = null;
       _ensembleError = null;
+      _explainResult = null;
+      _explainError = null;
     });
     try {
       final trainer = Trainer.fromCsv(
@@ -1150,6 +1227,8 @@ class _TrainPageState extends State<TrainPage> {
       _trainError = null;
       _ensembleResult = null;
       _ensembleError = null;
+      _explainResult = null;
+      _explainError = null;
     });
     RustTuneResult result;
     try {
@@ -1400,6 +1479,8 @@ class _TrainPageState extends State<TrainPage> {
       _trainError = null;
       _tuneResult = null;
       _tuneError = null;
+      _explainResult = null;
+      _explainError = null;
       _history.clear();
     });
     RustEnsembleResult result;
@@ -1499,41 +1580,89 @@ class _TrainPageState extends State<TrainPage> {
     );
   }
 
-  /// Use the ensemble model in the Bot MLP flow, exactly like
-  /// a normal trained model. That flow runs the model JSON,
-  /// so it needs the reply's `model_json`; without it, say so
-  /// honestly instead of faking a bot model from the GGUF
-  /// (Save GGUF / library still work).
+  /// Use the trained ensemble in the Bot ensemble mode: the
+  /// GGUF bundle bytes go to the Bot page, which predicts
+  /// with every member averaged in the Rust engine — never a
+  /// single member's model JSON (that would silently differ
+  /// from the bundle). Without the hand-off callback (direct
+  /// TrainPage use), say so honestly; Save GGUF / library
+  /// still work.
   void _useEnsembleInBot() {
-    final modelJson = _ensembleResult?.modelJson;
-    if (modelJson == null) {
+    final bytes = _ensembleResult?.ggufBytes;
+    final handOff = widget.onUseEnsembleInBot;
+    if (bytes == null || handOff == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           duration: Duration(seconds: 6),
           content: Text(
-            'ဒီ engine reply မှာ model JSON မပါလို့ Bot မှာ သုံးမရသေးပါ — '
-            'GGUF အဖြစ် သိမ်းထားနိုင်ပါတယ်။ '
-            'This engine reply carried no model JSON, so the Bot '
-            'cannot run the ensemble model yet — Save GGUF still works.',
+            'Ensemble ကို Bot မှာ သုံးရန် GGUF bundle ကို Bot page '
+            'ဆီ ပို့ရပါမယ် — ဒီနေရာကနေ မရသေးပါ၊ GGUF အဖြစ် '
+            'သိမ်းထားနိုင်ပါတယ်။ '
+            'Using the ensemble in Bot needs the GGUF bundle '
+            'hand-off to the Bot page, which is not available '
+            'here — Save GGUF still works.',
           ),
         ),
       );
       return;
     }
+    handOff(bytes, _modelNameController.text);
+  }
+
+  /// Explain features (`mmte_explain_json`): permutation
+  /// importance of the just-trained model (Dart-trained CSV
+  /// model, or the tune winner's model JSON) on the current
+  /// CSV text + label, in a background isolate. No Dart
+  /// fallback — without the Rust engine the button area
+  /// already explained, and a failure here shows the
+  /// engine's own error after a MY+EN prefix.
+  Future<void> _runExplain() async {
+    final label = _labelColumn;
+    final modelJson = _trainedModel?.toJsonString() ?? _tuneResult?.modelJson;
+    String? error;
+    if (_table == null || label == null || _csvController.text.trim().isEmpty) {
+      error =
+          'CSV data အရင် ထည့်ပါ။ '
+          'Paste CSV data (with a header row) first.';
+    } else if (modelJson == null) {
+      error =
+          'အရင် Train လုပ်ပါ။ '
+          'Train a CSV model first, then explain its features.';
+    }
+    if (error != null) {
+      setState(() => _explainError = error);
+      return;
+    }
+    setState(() {
+      _explainBusy = true;
+      _explainResult = null;
+      _explainError = null;
+    });
+    RustExplainResult result;
     try {
-      widget.onUseInBot(
-        MmModel.fromJsonString(modelJson),
-        _modelNameController.text,
-      );
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Bot မှာ သုံးမရပါ။ Could not use the ensemble model in Bot: $e',
-          ),
+      result = await _explainRunner(
+        encodeExplainRequest(
+          modelJson: modelJson!,
+          csv: _csvController.text,
+          label: label!,
+          repeats: 10,
+          seed: 42,
         ),
       );
+    } catch (e) {
+      result = RustExplainResult.failure('$e');
     }
+    if (!mounted) return;
+    setState(() {
+      _explainBusy = false;
+      if (result.ok) {
+        _explainResult = result;
+      } else {
+        _explainError =
+            'Explain မရပါ။ Could not explain features: '
+            '${result.error ?? 'unknown error'}';
+      }
+    });
   }
 
   Future<void> _exportJson() async {
@@ -3946,6 +4075,13 @@ class _TrainPageState extends State<TrainPage> {
                         label: const Text('Use in Bot'),
                       ),
                       OutlinedButton.icon(
+                        onPressed: _csvBusy ? null : _runExplain,
+                        icon: const Icon(Icons.bar_chart),
+                        label: Text(
+                          _explainBusy ? 'Explaining…' : 'Explain features',
+                        ),
+                      ),
+                      OutlinedButton.icon(
                         onPressed: _saveTuneGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
@@ -4072,6 +4208,102 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
+        if ((_trainedModel != null || _tuneResult != null) &&
+            !_explainAvailable) ...[
+          const SizedBox(height: 12),
+          _rustUnavailableCard(
+            'Explain features ရန် Rust engine build လိုပါတယ်။ '
+            'ဒီ install မှာ Rust engine မပါသေးလို့ feature '
+            'importance မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+            'Explain features needs the Rust engine build, '
+            'which is not in this install yet. '
+            'Train and Bot still work.',
+          ),
+        ],
+        if (_explainBusy) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'Feature importance တိုင်းနေပါတယ်၊ စောင့်ပါ… '
+            'Measuring feature importance — please wait.',
+          ),
+        ],
+        if (_explainError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _explainError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (_explainResult != null) ...[
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Feature importance (permutation)',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  Text(
+                    'Baseline ${_explainResult!.metric}: '
+                    '${_explainResult!.baseline.toStringAsFixed(4)} · '
+                    '${_explainResult!.rows} rows'
+                    '${_explainResult!.repeats != null ? ' · ${_explainResult!.repeats} shuffles per feature' : ''}',
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Bar = share of total importance. Importance '
+                    'is how much the score drops when that column '
+                    'is shuffled — reliance on this data, not '
+                    'causation. Correlated features can hide '
+                    'each other.',
+                  ),
+                  const SizedBox(height: 8),
+                  for (final feature in _explainResult!.features)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  feature.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  '${(feature.share * 100).toStringAsFixed(1)}% · '
+                                  '${feature.importance.toStringAsFixed(4)} '
+                                  '± ${feature.std.toStringAsFixed(4)}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.right,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          LinearProgressIndicator(
+                            value: feature.share.clamp(0.0, 1.0),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (_history.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
@@ -4121,6 +4353,13 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                         icon: const Icon(Icons.chat_bubble),
                         label: const Text('Use in Bot'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _csvBusy ? null : _runExplain,
+                        icon: const Icon(Icons.bar_chart),
+                        label: Text(
+                          _explainBusy ? 'Explaining…' : 'Explain features',
+                        ),
                       ),
                       OutlinedButton.icon(
                         onPressed: _exportJson,
@@ -4252,6 +4491,7 @@ class BotPage extends StatefulWidget {
     this.imageEngine,
     this.audioEngine,
     this.forecastEngine,
+    this.ensembleEngine,
     this.externalTextModelBytes,
     this.externalTextModelName,
     this.externalTextModelRevision = 0,
@@ -4264,6 +4504,9 @@ class BotPage extends StatefulWidget {
     this.externalForecastModelBytes,
     this.externalForecastModelName,
     this.externalForecastModelRevision = 0,
+    this.externalEnsembleModelBytes,
+    this.externalEnsembleModelName,
+    this.externalEnsembleModelRevision = 0,
   });
   final MmModel? model;
   final String modelName;
@@ -4343,6 +4586,24 @@ class BotPage extends StatefulWidget {
   final String? externalForecastModelName;
   final int externalForecastModelRevision;
 
+  /// Injectable ensemble prediction engine for tests. When
+  /// null, the Rust engine above is used if it loaded with
+  /// ensemble-predict support; otherwise ensemble prediction
+  /// is unavailable and picking a GGUF ensemble bundle shows
+  /// a clear message while the MLP bot keeps working. There
+  /// is no fake Dart ensemble fallback.
+  final EnsembleEngine? ensembleEngine;
+
+  /// An ensemble GGUF bundle trained on the Train page ("Use
+  /// in Bot"): when [externalEnsembleModelRevision] changes
+  /// and the bytes are non-null, the bot validates them and
+  /// enters ensemble prediction mode, exactly like a picked
+  /// GGUF file. Without an ensemble-capable engine it
+  /// explains (MY+EN) instead.
+  final Uint8List? externalEnsembleModelBytes;
+  final String? externalEnsembleModelName;
+  final int externalEnsembleModelRevision;
+
   @override
   State<BotPage> createState() => _BotPageState();
 }
@@ -4394,10 +4655,23 @@ class _BotPageState extends State<BotPage> {
   bool _forecastBusy = false;
   final _forecastValuesController = TextEditingController();
 
+  // Ensemble prediction mode: same stateless-bytes pattern.
+  // All GGUF modes are mutually exclusive; entering one
+  // leaves the others. Feature values are typed
+  // comma-separated into [_ensembleValuesController]; there
+  // is no Dart ensemble math — prediction only runs in the
+  // Rust engine, averaging every member.
+  Uint8List? _ensembleModelBytes;
+  String? _ensembleModelFileName;
+  RustModelInfo? _ensembleModelInfo;
+  bool _ensembleBusy = false;
+  final _ensembleValuesController = TextEditingController();
+
   bool get _chatMode => _textModelBytes != null;
   bool get _imageMode => _imageModelBytes != null;
   bool get _audioMode => _audioModelBytes != null;
   bool get _forecastMode => _forecastModelBytes != null;
+  bool get _ensembleMode => _ensembleModelBytes != null;
 
   /// Leave audio mode without touching messages (callers that
   /// enter another mode clear/re-greet themselves).
@@ -4415,6 +4689,15 @@ class _BotPageState extends State<BotPage> {
     _forecastModelFileName = null;
     _forecastModelInfo = null;
     _forecastBusy = false;
+  }
+
+  /// Leave ensemble mode without touching messages (callers
+  /// that enter another mode clear/re-greet themselves).
+  void _clearEnsembleMode() {
+    _ensembleModelBytes = null;
+    _ensembleModelFileName = null;
+    _ensembleModelInfo = null;
+    _ensembleBusy = false;
   }
 
   RustEngine? get _engine {
@@ -4474,18 +4757,34 @@ class _BotPageState extends State<BotPage> {
     return (engine != null && engine.canPredictForecast) ? engine : null;
   }
 
+  /// Engine that can predict with ensemble bundles, or null
+  /// when ensemble prediction is unavailable in this install
+  /// (no native library, or a build predating
+  /// `mmte_predict_ensemble_json`).
+  EnsembleEngine? get _ensembleEngine {
+    final injected = widget.ensembleEngine;
+    if (injected != null) {
+      return injected.canPredictEnsemble ? injected : null;
+    }
+    final engine = _engine;
+    return (engine != null && engine.canPredictEnsemble) ? engine : null;
+  }
+
   @override
   void dispose() {
     _inputController.dispose();
     _scrollController.dispose();
     _forecastValuesController.dispose();
+    _ensembleValuesController.dispose();
     super.dispose();
   }
 
   @override
   void initState() {
     super.initState();
-    if (widget.externalForecastModelBytes != null) {
+    if (widget.externalEnsembleModelBytes != null) {
+      _enterExternalEnsembleModel();
+    } else if (widget.externalForecastModelBytes != null) {
       _enterExternalForecastModel();
     } else if (widget.externalAudioModelBytes != null) {
       _enterExternalAudioModel();
@@ -4501,6 +4800,14 @@ class _BotPageState extends State<BotPage> {
   @override
   void didUpdateWidget(BotPage old) {
     super.didUpdateWidget(old);
+    if (widget.externalEnsembleModelRevision !=
+            old.externalEnsembleModelRevision &&
+        widget.externalEnsembleModelBytes != null) {
+      // "Use in Bot" from the Train page: enter ensemble
+      // mode with the GGUF bundle, whatever mode we were in.
+      _enterExternalEnsembleModel();
+      return;
+    }
     if (widget.externalForecastModelRevision !=
             old.externalForecastModelRevision &&
         widget.externalForecastModelBytes != null) {
@@ -4530,7 +4837,11 @@ class _BotPageState extends State<BotPage> {
       _enterExternalTextModel();
       return;
     }
-    if (_chatMode || _imageMode || _audioMode || _forecastMode) {
+    if (_chatMode ||
+        _imageMode ||
+        _audioMode ||
+        _forecastMode ||
+        _ensembleMode) {
       // A new MLP model arrived behind text chat mode (e.g. trained
       // on the Train page): keep the chat untouched; leaving chat
       // mode re-greets with the new model.
@@ -4586,7 +4897,8 @@ class _BotPageState extends State<BotPage> {
         _chatBusy ||
         _imageMode ||
         _audioMode ||
-        _forecastMode) {
+        _forecastMode ||
+        _ensembleMode) {
       return;
     }
     if (_chatMode) {
@@ -4842,6 +5154,7 @@ class _BotPageState extends State<BotPage> {
       _imageBusy = false;
       _clearAudioMode();
       _clearForecastMode();
+      _clearEnsembleMode();
       _textModelBytes = file.bytes;
       _textModelFileName = file.name;
       _textModelInfo = textInfo;
@@ -4915,6 +5228,7 @@ class _BotPageState extends State<BotPage> {
     _imageBusy = false;
     _clearAudioMode();
     _clearForecastMode();
+    _clearEnsembleMode();
     _textModelBytes = bytes;
     _textModelFileName = name;
     _textModelInfo = textInfo;
@@ -4939,6 +5253,7 @@ class _BotPageState extends State<BotPage> {
   void _enterImageMode(Uint8List bytes, String name, RustModelInfo info) {
     _clearAudioMode();
     _clearForecastMode();
+    _clearEnsembleMode();
     _textModelBytes = null;
     _textModelFileName = null;
     _textModelInfo = null;
@@ -5210,6 +5525,7 @@ class _BotPageState extends State<BotPage> {
     _imageModelInfo = null;
     _imageBusy = false;
     _clearForecastMode();
+    _clearEnsembleMode();
     _audioModelBytes = bytes;
     _audioModelFileName = name;
     _audioModelInfo = info;
@@ -5496,6 +5812,7 @@ class _BotPageState extends State<BotPage> {
     _imageModelInfo = null;
     _imageBusy = false;
     _clearAudioMode();
+    _clearEnsembleMode();
     _forecastModelBytes = bytes;
     _forecastModelFileName = name;
     _forecastModelInfo = info;
@@ -5824,6 +6141,340 @@ class _BotPageState extends State<BotPage> {
     _scrollToBottom();
   }
 
+  /// Greeting for ensemble mode, naming members/features
+  /// when the model info carries them.
+  String _ensembleGreeting(String name, RustModelInfo? info) {
+    final members = info?.members;
+    final features = info?.features ?? const <String>[];
+    return 'မင်္ဂလာပါ! Hello, I am the $name ensemble bot.\n'
+        '${members != null ? '$members member models, averaged. ' : ''}'
+        '${features.isEmpty ? '' : 'Features: ${features.join(', ')}\n'}'
+        'Feature တန်ဖိုးတွေကို ကော်မာခြားပြီး ထည့်ပါ။ '
+        'Type the feature values comma-separated below'
+        '${features.isEmpty ? '' : ' (${features.join(', ')} order)'}, '
+        'then tap Predict.';
+  }
+
+  /// Enter ensemble prediction mode with validated GGUF
+  /// [bytes], leaving the other modes if active. Mutates
+  /// state directly (callers in initState/didUpdateWidget
+  /// rely on that; the picker wraps it in setState).
+  void _enterEnsembleMode(Uint8List bytes, String name, RustModelInfo info) {
+    _textModelBytes = null;
+    _textModelFileName = null;
+    _textModelInfo = null;
+    _chatBusy = false;
+    _imageModelBytes = null;
+    _imageModelFileName = null;
+    _imageModelInfo = null;
+    _imageBusy = false;
+    _clearAudioMode();
+    _clearForecastMode();
+    _ensembleModelBytes = bytes;
+    _ensembleModelFileName = name;
+    _ensembleModelInfo = info;
+    _ensembleBusy = false;
+    _ensembleValuesController.clear();
+    _messages.clear();
+    _answers.clear();
+    _messages.add(_Message(_ensembleGreeting(name, info), fromBot: true));
+    _scrollToBottom();
+  }
+
+  /// Honest no-engine message for ensemble prediction: there
+  /// is no fake Dart ensemble fallback (one member's answer
+  /// is not the bundle's averaged answer).
+  void _ensembleUnavailableMessage({required bool trained}) {
+    _messages.add(
+      _Message(
+        'Ensemble predict ရန် Rust engine build လိုပါတယ်။ '
+        'ဒီ install မှာ Rust engine မပါသေးလို့ ensemble model '
+        'နဲ့ predict မရသေးပါ'
+        '${trained ? ' — GGUF file အဖြစ် သိမ်းထားနိုင်ပါတယ်' : ' — အောက်က MLP bot ကို ဆက်သုံးနိုင်ပါတယ်'}။\n'
+        'Ensemble prediction with a GGUF bundle needs the Rust '
+        'engine build, which is not in this install yet. '
+        '${trained ? 'You can still save it as a GGUF file from the Train page.' : 'The MLP bot below still works.'}',
+        fromBot: true,
+      ),
+    );
+    _scrollToBottom();
+  }
+
+  /// "Pick GGUF ensemble model": with an ensemble-capable
+  /// engine, pick the file, validate it really is an
+  /// ensemble bundle, and enter ensemble mode. Without one,
+  /// explain (MY+EN) and leave the current bot untouched.
+  Future<void> _pickGgufEnsembleModel() async {
+    final engine = _ensembleEngine;
+    if (engine == null) {
+      setState(() => _ensembleUnavailableMessage(trained: false));
+      return;
+    }
+    final PickedBytesFile? picked;
+    try {
+      picked = await widget.pickBytesFile(extensions: const ['gguf']);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not pick GGUF file: $e')));
+      }
+      return;
+    }
+    if (picked == null || !mounted) return; // cancelled: change nothing
+    final file = picked;
+    if (!isGgufBytes(file.bytes)) {
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က GGUF file မဟုတ်ပါ။ '
+            '"${file.name}" is not a GGUF file — pick a .gguf '
+            'ensemble bundle exported by mm-ai-train '
+            '(train --ensemble).',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(file.bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (!mounted) return;
+    if (info == null) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(file.bytes);
+      } catch (_) {
+        detail = null;
+      }
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" ကို ဖွင့်မရပါ။ Could not load "${file.name}"'
+            '${detail != null ? ': $detail' : ''}',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    if (!info.isEnsemble) {
+      final rejected = info;
+      setState(() {
+        _messages.add(
+          _Message(
+            '"${file.name}" က ${rejected.kind} model ဖြစ်လို့ ensemble '
+            'predict မရပါ။ Ensemble (mmte-ensemble) GGUF ကို ရွေးပါ။\n'
+            '"${file.name}" is a ${rejected.kind} model '
+            '(${rejected.architecture}), not an ensemble bundle — '
+            'pick an ensemble (mmte-ensemble) GGUF'
+            '${rejected.isText ? ', or use "Pick GGUF text model" for chat' : ''}'
+            '${rejected.isImage ? ', or use "Pick GGUF image model"' : ''}'
+            '${rejected.isAudio ? ', or use "Pick GGUF audio model"' : ''}'
+            '${rejected.isForecast ? ', or use "Pick GGUF forecast model"' : ''}.',
+            fromBot: true,
+          ),
+        );
+      });
+      _scrollToBottom();
+      return;
+    }
+    final ensembleInfo = info;
+    setState(() => _enterEnsembleMode(file.bytes, file.name, ensembleInfo));
+  }
+
+  /// Enter ensemble mode with the GGUF bundle handed over
+  /// from the Train page, validating it through the ensemble
+  /// engine first — the same checks a picked GGUF file gets.
+  /// Without an ensemble-capable engine (or for bytes that do
+  /// not validate), explain in the message list and leave
+  /// the current bot untouched; never throws.
+  void _enterExternalEnsembleModel() {
+    final bytes = widget.externalEnsembleModelBytes;
+    if (bytes == null) return;
+    final name = widget.externalEnsembleModelName ?? 'Ensemble model.gguf';
+    final engine = _ensembleEngine;
+    if (engine == null) {
+      _ensembleUnavailableMessage(trained: true);
+      return;
+    }
+    RustModelInfo? info;
+    try {
+      info = engine.modelInfo(bytes);
+    } catch (_) {
+      info = null;
+    }
+    if (info == null || !info.isEnsemble) {
+      String? detail;
+      try {
+        detail = engine.modelInfoError(bytes);
+      } catch (_) {
+        detail = null;
+      }
+      _messages.add(
+        _Message(
+          '"$name" ကို ဖွင့်မရပါ။ Could not load the ensemble model '
+          '"$name"${detail != null ? ': $detail' : ''}',
+          fromBot: true,
+        ),
+      );
+      _scrollToBottom();
+      return;
+    }
+    _enterEnsembleMode(bytes, name, info);
+  }
+
+  /// Leave ensemble mode and return to the MLP feature bot,
+  /// re-greeting with the current MLP model.
+  void _exitEnsembleMode() {
+    setState(() {
+      _clearEnsembleMode();
+      _messages.clear();
+      _answers.clear();
+      _greetedModel = null;
+      _maybeGreet();
+    });
+    _scrollToBottom();
+  }
+
+  /// One ensemble prediction round: parse the feature values
+  /// typed comma/space-separated, check the count against
+  /// the bundle's feature list when known, and predict in
+  /// Rust (every member averaged). Bad input = a clear MY+EN
+  /// message and the engine is not called.
+  Future<void> _predictEnsemble() async {
+    final engine = _ensembleEngine;
+    final bytes = _ensembleModelBytes;
+    if (engine == null || bytes == null || _ensembleBusy) return;
+    final features = _ensembleModelInfo?.features ?? const <String>[];
+    final text = _ensembleValuesController.text;
+    final tokens = text
+        .split(RegExp(r'[,\s;]+'))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final values = <double>[];
+    String? badToken;
+    for (final token in tokens) {
+      final value = double.tryParse(token);
+      if (value == null || !value.isFinite) {
+        badToken = token;
+        break;
+      }
+      values.add(value);
+    }
+    String? error;
+    if (badToken != null) {
+      error =
+          '"$badToken" က ကိန်းဂဏန်း မဟုတ်ပါ။ '
+          '"$badToken" is not a number — type feature values '
+          'separated by commas'
+          '${features.isEmpty ? '' : ' (${features.join(', ')})'}.';
+    } else if (values.isEmpty) {
+      error =
+          'Feature တန်ဖိုးတွေ အရင် ထည့်ပါ။ '
+          'Type the feature values first, comma-separated'
+          '${features.isEmpty ? '' : ' (${features.join(', ')})'}.';
+    } else if (features.isNotEmpty && values.length != features.length) {
+      error =
+          'တန်ဖိုး ${values.length} ခု ထည့်ထားပါတယ် — ဒီ ensemble က '
+          '${features.length} ခု လိုပါတယ် (${features.join(', ')})။ '
+          'You typed ${values.length} value(s) — this ensemble '
+          'needs ${features.length} (${features.join(', ')}).';
+    }
+    if (error != null) {
+      setState(() {
+        _messages.add(_Message(error!, fromBot: true));
+      });
+      _scrollToBottom();
+      return;
+    }
+    final thinking = _Message('ခန့်မှန်းနေပါတယ်… Predicting…', fromBot: true);
+    setState(() {
+      _ensembleBusy = true;
+      _messages.add(
+        _Message(values.map((v) => v.toString()).join(', '), fromBot: false),
+      );
+      _messages.add(thinking);
+    });
+    _scrollToBottom();
+    // Let the bubbles paint before the synchronous native call
+    // blocks this isolate for prediction.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    RustEnsemblePredictResult result;
+    try {
+      result = engine.predictEnsemble(bytes, values);
+      // A reply whose class/output names contradict the
+      // bundle metadata is not this bundle's prediction.
+      final info = _ensembleModelInfo;
+      if (result.error == null && info != null) {
+        if (result.isClassification &&
+            info.classes.isNotEmpty &&
+            result.classes.join(',') != info.classes.join(',')) {
+          result = RustEnsemblePredictResult.failure(
+            'engine replied for classes ${result.classes.join(', ')}, '
+            'not this bundle\'s ${info.classes.join(', ')}',
+          );
+        } else if (!result.isClassification &&
+            info.outputs.isNotEmpty &&
+            result.outputNames.join(',') != info.outputs.join(',')) {
+          result = RustEnsemblePredictResult.failure(
+            'engine replied for outputs '
+            '${result.outputNames.join(', ')}, not this '
+            'bundle\'s ${info.outputs.join(', ')}',
+          );
+        }
+      }
+    } catch (e) {
+      result = RustEnsemblePredictResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _ensembleBusy = false;
+      _messages.remove(thinking);
+      if (result.error != null) {
+        _messages.add(
+          _Message(
+            'Predict မရပါ။ Could not predict with the ensemble: '
+            '${result.error}',
+            fromBot: true,
+          ),
+        );
+      } else if (result.isClassification) {
+        _messages.add(
+          _Message(
+            'Prediction: ${result.predicted} '
+            '(${result.members} members averaged)',
+            fromBot: true,
+            probabilities: [
+              for (var i = 0; i < result.classes.length; i++)
+                (result.classes[i], result.probabilities[i]),
+            ],
+          ),
+        );
+      } else {
+        final lines = [
+          for (var i = 0; i < result.outputs.length; i++)
+            '${result.outputNames[i]} = '
+                '${result.outputs[i].toStringAsFixed(4)}',
+        ];
+        _messages.add(
+          _Message(
+            'Prediction (${result.members} members averaged): '
+            '${lines.join(', ')}',
+            fromBot: true,
+          ),
+        );
+      }
+    });
+    _scrollToBottom();
+  }
+
   /// Leave text chat mode and return to the MLP feature bot,
   /// re-greeting with the current MLP model.
   void _exitChatMode() {
@@ -5841,6 +6492,16 @@ class _BotPageState extends State<BotPage> {
   }
 
   void _restart() {
+    if (_ensembleMode) {
+      final name = _ensembleModelFileName ?? 'ensemble model';
+      setState(() {
+        _messages.clear();
+        _messages.add(
+          _Message(_ensembleGreeting(name, _ensembleModelInfo), fromBot: true),
+        );
+      });
+      return;
+    }
     if (_forecastMode) {
       final name = _forecastModelFileName ?? 'forecast model';
       setState(() {
@@ -5944,6 +6605,7 @@ class _BotPageState extends State<BotPage> {
       if (_imageMode) _exitImageMode();
       if (_audioMode) _exitAudioMode();
       if (_forecastMode) _exitForecastMode();
+      if (_ensembleMode) _exitEnsembleMode();
       widget.onImportModel(model, 'Imported model');
     } catch (e) {
       if (mounted) {
@@ -5975,6 +6637,7 @@ class _BotPageState extends State<BotPage> {
       if (_imageMode) _exitImageMode();
       if (_audioMode) _exitAudioMode();
       if (_forecastMode) _exitForecastMode();
+      if (_ensembleMode) _exitEnsembleMode();
       widget.onImportModel(model, 'Imported model (${file.name})');
     } catch (e) {
       if (mounted) {
@@ -5992,10 +6655,13 @@ class _BotPageState extends State<BotPage> {
     final imageEngine = _imageEngine;
     final audioEngine = _audioEngine;
     final forecastEngine = _forecastEngine;
+    final ensembleEngine = _ensembleEngine;
     // Engine chip names what will actually answer: the chat
     // engine in text mode, the image engine in image mode, else
     // the Rust predictor when loaded, else Dart.
-    final engineLabel = (_forecastMode && forecastEngine != null)
+    final engineLabel = (_ensembleMode && ensembleEngine != null)
+        ? '${ensembleEngine.label} · ensemble'
+        : (_forecastMode && forecastEngine != null)
         ? '${forecastEngine.label} · forecast'
         : (_audioMode && audioEngine != null)
         ? '${audioEngine.label} · audio'
@@ -6013,6 +6679,8 @@ class _BotPageState extends State<BotPage> {
         ? audioEngine.label
         : forecastEngine != null
         ? forecastEngine.label
+        : ensembleEngine != null
+        ? ensembleEngine.label
         : 'Dart engine';
     return Column(
       children: [
@@ -6033,7 +6701,9 @@ class _BotPageState extends State<BotPage> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      _forecastMode
+                      _ensembleMode
+                          ? (_ensembleModelFileName ?? 'Ensemble model')
+                          : _forecastMode
                           ? (_forecastModelFileName ?? 'Forecast model')
                           : _audioMode
                           ? (_audioModelFileName ?? 'Audio model')
@@ -6047,7 +6717,11 @@ class _BotPageState extends State<BotPage> {
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     Text(
-                      _forecastMode
+                      _ensembleMode
+                          ? 'Ensemble prediction'
+                                '${_ensembleModelInfo?.members == null ? '' : ' · ${_ensembleModelInfo!.members} members'}'
+                                '${_ensembleModelInfo == null || _ensembleModelInfo!.features.isEmpty ? '' : ' · features: ${_ensembleModelInfo!.features.join(', ')}'}'
+                          : _forecastMode
                           ? 'Forecast prediction'
                                 '${_forecastModelInfo?.window == null ? '' : ' · window ${_forecastModelInfo!.window}'}'
                                 '${_forecastModelInfo?.horizon == null ? '' : ' · horizon ${_forecastModelInfo!.horizon}'}'
@@ -6080,6 +6754,7 @@ class _BotPageState extends State<BotPage> {
                         _imageMode ||
                         _audioMode ||
                         _forecastMode ||
+                        _ensembleMode ||
                         model != null)
                     ? _restart
                     : null,
@@ -6146,12 +6821,19 @@ class _BotPageState extends State<BotPage> {
                         icon: const Icon(Icons.numbers),
                         label: const Text('Back to MLP bot'),
                       ),
+                    if (_ensembleMode)
+                      TextButton.icon(
+                        onPressed: _ensembleBusy ? null : _exitEnsembleMode,
+                        icon: const Icon(Icons.numbers),
+                        label: const Text('Back to MLP bot'),
+                      ),
                     TextButton.icon(
                       onPressed:
                           (_chatBusy ||
                               _imageBusy ||
                               _audioBusy ||
-                              _forecastBusy)
+                              _forecastBusy ||
+                              _ensembleBusy)
                           ? null
                           : _pickGgufImageModel,
                       icon: const Icon(Icons.image),
@@ -6162,7 +6844,8 @@ class _BotPageState extends State<BotPage> {
                           (_chatBusy ||
                               _imageBusy ||
                               _audioBusy ||
-                              _forecastBusy)
+                              _forecastBusy ||
+                              _ensembleBusy)
                           ? null
                           : _pickGgufAudioModel,
                       icon: const Icon(Icons.graphic_eq),
@@ -6173,11 +6856,24 @@ class _BotPageState extends State<BotPage> {
                           (_chatBusy ||
                               _imageBusy ||
                               _audioBusy ||
-                              _forecastBusy)
+                              _forecastBusy ||
+                              _ensembleBusy)
                           ? null
                           : _pickGgufForecastModel,
                       icon: const Icon(Icons.show_chart),
                       label: const Text('Pick GGUF forecast model'),
+                    ),
+                    TextButton.icon(
+                      onPressed:
+                          (_chatBusy ||
+                              _imageBusy ||
+                              _audioBusy ||
+                              _forecastBusy ||
+                              _ensembleBusy)
+                          ? null
+                          : _pickGgufEnsembleModel,
+                      icon: const Icon(Icons.groups),
+                      label: const Text('Pick GGUF ensemble model'),
                     ),
                     TextButton.icon(
                       onPressed: _importJson,
@@ -6191,14 +6887,22 @@ class _BotPageState extends State<BotPage> {
                                 chatEngine != null ||
                                 imageEngine != null ||
                                 audioEngine != null ||
-                                forecastEngine != null)
+                                forecastEngine != null ||
+                                ensembleEngine != null)
                             ? Icons.memory
                             : Icons.code,
                         size: 18,
                       ),
                       label: Text(engineLabel),
                     ),
-                    if (_forecastMode && _forecastModelFileName != null) ...[
+                    if (_ensembleMode && _ensembleModelFileName != null) ...[
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: const Icon(Icons.description, size: 18),
+                        label: Text(_ensembleModelFileName!),
+                      ),
+                    ] else if (_forecastMode &&
+                        _forecastModelFileName != null) ...[
                       const SizedBox(width: 8),
                       Chip(
                         avatar: const Icon(Icons.description, size: 18),
@@ -6243,6 +6947,7 @@ class _BotPageState extends State<BotPage> {
                   !_imageMode &&
                   !_audioMode &&
                   !_forecastMode &&
+                  !_ensembleMode &&
                   _messages.isEmpty)
               ? Center(
                   child: Text(widget.loadError ?? 'Loading bundled model…'),
@@ -6254,7 +6959,42 @@ class _BotPageState extends State<BotPage> {
                   itemBuilder: (context, i) => _bubble(context, _messages[i]),
                 ),
         ),
-        if (_forecastMode)
+        if (_ensembleMode)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _ensembleValuesController,
+                    enabled: !_ensembleBusy,
+                    minLines: 1,
+                    maxLines: 3,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.send,
+                    decoration: InputDecoration(
+                      labelText: 'Feature values (comma-separated)',
+                      hintText:
+                          (_ensembleModelInfo?.features.isNotEmpty ?? false)
+                          ? '${_ensembleModelInfo!.features.join(', ')} '
+                                'in order, e.g. 1.2, 3.4'
+                          : 'e.g. 1.2, 3.4',
+                      border: const OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _predictEnsemble(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _ensembleBusy ? null : _predictEnsemble,
+                  icon: const Icon(Icons.groups),
+                  label: Text(_ensembleBusy ? 'Predicting…' : 'Predict'),
+                ),
+              ],
+            ),
+          )
+        else if (_forecastMode)
           Padding(
             padding: const EdgeInsets.all(12),
             child: Row(

@@ -7,10 +7,12 @@
 //!
 //! - **classification**: accuracy, per-class precision / recall / F1
 //!   with support, macro and support-weighted averages, the confusion
-//!   matrix (counts and row-normalized), log loss, and ROC AUC —
-//!   rank-based Mann-Whitney with average ranks for tied scores,
-//!   per class one-vs-rest plus their macro average (for a binary
-//!   model the macro one-vs-rest AUC equals the usual binary AUC).
+//!   matrix (counts and row-normalized), log loss, Brier score,
+//!   calibration bins with expected calibration error (ECE), ROC AUC
+//!   and PR AUC (average precision) — both rank/threshold based with
+//!   tied scores grouped, per class one-vs-rest plus their macro
+//!   average (for a binary model the macro one-vs-rest ROC AUC
+//!   equals the usual binary AUC).
 //! - **regression**: MAE / RMSE / R² per output and pooled overall.
 //!   R² is `None` (reported `n/a`, JSON `null`) when the actual
 //!   values are constant, since it is undefined there — never NaN.
@@ -43,8 +45,9 @@
 //!   probabilities for classification, values for regression.
 //! - Pure metric functions ([`classification_metrics`],
 //!   [`regression_metrics`], [`confusion_matrix`], [`roc_auc`],
-//!   [`population_stability_index`], [`feature_drift`]) for reuse
-//!   and known-answer testing.
+//!   [`average_precision`], [`brier_score`], [`brier_score_binary`],
+//!   [`calibration_report`], [`population_stability_index`],
+//!   [`feature_drift`]) for reuse and known-answer testing.
 //!
 //! CSV conventions: a header row is required; feature columns are
 //! the model's stored feature names (in model order, extra CSV
@@ -56,16 +59,42 @@
 //! matched to model classes **by name** (numeric class ids work when
 //! the model classes are `"0"`, `"1"`, …); a CSV class the model
 //! does not know is an error, while a model class absent from the
-//! CSV is fine (support 0, its AUC `n/a`). A single-class eval set
-//! is accepted: accuracy / log loss still compute, AUC is `n/a`
-//! because it needs both a positive and a negative example.
+//! CSV is fine (support 0, its ROC/PR AUC `n/a`). A single-class
+//! eval set is accepted: accuracy / log loss still compute, ROC
+//! AUC is `n/a` because it needs both a positive and a negative
+//! example, and PR AUC is 1 by construction for the one present
+//! class (flagged in the report notes, not evidence of skill).
 //!
 //! Conventions worth knowing: precision/recall/F1 use
 //! `zero_division = 0` (a class never predicted has precision 0, a
 //! class with no support has recall 0) and macro averages include
 //! every model class, absent ones included. Log loss clips the true
-//! class probability at `1e-15`. Work and memory are capped (see
-//! [`MAX_EVALUATE_ROWS`] and friends) so a typo'd flag cannot launch
+//! class probability at `1e-15`. The multiclass Brier score is the
+//! mean over rows of the summed squared probability error
+//! `sum_c (p_c - y_c)^2` (range 0..=2); the binary Brier score
+//! reported alongside it for two-class models is the usual
+//! `mean (p(positive) - y)^2` (range 0..=1, exactly half the
+//! multiclass value, positive = the second class). PR AUC is
+//! average precision — the step-function area
+//! `sum (R_n - R_{n-1}) * P_n` over distinct score thresholds with
+//! tied scores entering together, **not** a trapezoidal area under
+//! an interpolated PR curve (which overstates it); its chance
+//! baseline is the positive-class prevalence, not 0.5, and it is
+//! `n/a` for a class with no positive examples (a class with only
+//! positives scores 1 by construction, which says nothing about
+//! discrimination). Calibration uses equal-width bins over [0, 1]
+//! (default 10, last bin includes 1.0): the headline report is
+//! top-label calibration — probability assigned to the predicted
+//! class vs how often that prediction is correct — plus a
+//! one-vs-rest report per class (for a binary model, the second
+//! class's report is the usual positive-class reliability diagram).
+//! ECE is the bin-count-weighted mean `|mean predicted - observed
+//! frequency|`; empty bins report `n/a` / JSON `null`, never NaN.
+//! Calibration numbers are descriptive of this eval set only: bins
+//! with few examples are noisy, and ECE moves with the bin count
+//! and edges, so small eval sets give unreliable ECE. Work and
+//! memory are capped (see [`MAX_EVALUATE_ROWS`] and friends) so a
+//! typo'd flag cannot launch
 //! an unbounded run.
 //!
 //! ```rust
@@ -121,14 +150,19 @@ pub const MAX_PSI_BINS: usize = 50;
 pub const PSI_EPSILON: f64 = 1e-4;
 /// Log-loss probability clip (sklearn's convention).
 pub const LOG_LOSS_EPSILON: f64 = 1e-15;
+/// Default calibration bins (equal-width over [0, 1]).
+pub const DEFAULT_CALIBRATION_BINS: usize = 10;
+/// Maximum calibration bins.
+pub const MAX_CALIBRATION_BINS: usize = 50;
 
 /// Rows per predictor call in the model-file / ensemble wrappers,
 /// bounding the flat batch handed to the tape (same as explain).
 const PREDICT_CHUNK: usize = 4096;
 
 /// Evaluate configuration. `EvaluateConfig::default()` takes the
-/// label column from the model, no drift reference, 10 PSI bins, and
-/// treats predictor scores as logits; override fields as needed,
+/// label column from the model, no drift reference, 10 PSI bins, 10
+/// calibration bins, and treats predictor scores as logits;
+/// override fields as needed,
 /// e.g. `EvaluateConfig::default().with_label("label")`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvaluateConfig {
@@ -145,6 +179,12 @@ pub struct EvaluateConfig {
     /// PSI quantile bins over each reference column,
     /// 2..=[`MAX_PSI_BINS`] (default [`DEFAULT_PSI_BINS`]).
     pub psi_bins: usize,
+    /// Calibration bins: equal-width bins over [0, 1] for the
+    /// top-label and per-class one-vs-rest calibration reports,
+    /// 2..=[`MAX_CALIBRATION_BINS`] (default
+    /// [`DEFAULT_CALIBRATION_BINS`]). Classification only; more bins
+    /// need proportionally more eval rows to mean anything.
+    pub calibration_bins: usize,
     /// For [`evaluate_with_predictor`] classification only: the
     /// predictor already returns class probabilities instead of
     /// logits/scores. Rows are validated and renormalized. Ignored
@@ -159,6 +199,7 @@ impl Default for EvaluateConfig {
             label: None,
             reference_csv: None,
             psi_bins: DEFAULT_PSI_BINS,
+            calibration_bins: DEFAULT_CALIBRATION_BINS,
             scores_are_probabilities: false,
         }
     }
@@ -183,6 +224,12 @@ impl EvaluateConfig {
         self
     }
 
+    /// Set the calibration bin count (2..=[`MAX_CALIBRATION_BINS`]).
+    pub fn with_calibration_bins(mut self, calibration_bins: usize) -> Self {
+        self.calibration_bins = calibration_bins;
+        self
+    }
+
     /// Declare predictor outputs to be class probabilities.
     pub fn with_scores_are_probabilities(mut self, yes: bool) -> Self {
         self.scores_are_probabilities = yes;
@@ -196,6 +243,12 @@ impl EvaluateConfig {
             return shape_err(format!(
                 "evaluate: psi_bins must be in 2..={MAX_PSI_BINS}, got {}",
                 self.psi_bins
+            ));
+        }
+        if self.calibration_bins < 2 || self.calibration_bins > MAX_CALIBRATION_BINS {
+            return shape_err(format!(
+                "evaluate: calibration_bins must be in 2..={MAX_CALIBRATION_BINS}, got {}",
+                self.calibration_bins
             ));
         }
         if let Some(label) = &self.label {
@@ -257,6 +310,44 @@ pub struct MetricAverages {
     pub f1: f64,
 }
 
+/// One equal-width calibration bin over `[lower, upper)` (the last
+/// bin also includes `upper == 1.0`). `mean_predicted` /
+/// `observed_frequency` are `None` for an empty bin — reported
+/// `n/a`, JSON `null`, never NaN — because a bin with no examples
+/// has no observed frequency to report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationBin {
+    pub lower: f64,
+    pub upper: f64,
+    /// Examples whose predicted probability fell in this bin.
+    pub count: u64,
+    /// Mean predicted probability in the bin (`None` if empty).
+    pub mean_predicted: Option<f64>,
+    /// Fraction of bin examples that were positive / correct
+    /// (`None` if empty).
+    pub observed_frequency: Option<f64>,
+}
+
+/// Calibration of predicted probabilities against observed
+/// frequencies over equal-width bins (see [`calibration_report`]).
+/// Descriptive of the eval set only: bins with few examples are
+/// noisy, and ECE depends on the bin count and edges chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationReport {
+    /// Bins in ascending probability order; `bins.len()` is the bin
+    /// count requested.
+    pub bins: Vec<CalibrationBin>,
+    /// Expected calibration error: bin-count-weighted mean of
+    /// `|mean_predicted - observed_frequency|` over non-empty bins.
+    pub ece: f64,
+    /// Largest `|mean_predicted - observed_frequency|` over
+    /// non-empty bins. Dominated by the smallest bins; read it
+    /// next to the bin counts, not alone.
+    pub maximum_calibration_error: f64,
+    /// Examples scored (the ECE weighting denominator).
+    pub samples: usize,
+}
+
 /// Classification metrics over one eval set. All numbers are finite;
 /// undefined quantities (AUC without both sides present) are `None`,
 /// never NaN.
@@ -269,6 +360,15 @@ pub struct ClassificationMetrics {
     /// [`classification_metrics`] without probabilities; model
     /// evaluation always has them.
     pub log_loss: Option<f64>,
+    /// Multiclass Brier score: mean over rows of
+    /// `sum_c (p_c - y_c)^2`, range 0..=2 (0 is perfect). `None`
+    /// only from [`classification_metrics`] without probabilities.
+    pub brier_score: Option<f64>,
+    /// Binary Brier score `mean (p(positive) - y)^2`, range 0..=1,
+    /// present only for two-class models with probabilities
+    /// (positive = the second class, index 1). Exactly half of
+    /// `brier_score` there; `None` for any other class count.
+    pub brier_score_binary: Option<f64>,
     /// Per-class one-vs-rest ROC AUC; `None` for a class with no
     /// positive or no negative example in the eval data.
     pub roc_auc_per_class: Vec<Option<f64>>,
@@ -278,6 +378,27 @@ pub struct ClassificationMetrics {
     pub roc_auc_macro_ovr: Option<f64>,
     /// How many per-class AUCs were defined (the macro denominator).
     pub roc_auc_classes_defined: usize,
+    /// Per-class one-vs-rest PR AUC (average precision, tied scores
+    /// grouped at one threshold; see [`average_precision`]). `None`
+    /// for a class with no positive example in the eval data, or
+    /// without probabilities. A class with only positives is
+    /// `Some(1.0)` by construction. Chance baseline is the class
+    /// prevalence, not 0.5.
+    pub pr_auc_per_class: Vec<Option<f64>>,
+    /// Macro average of the defined per-class PR AUCs (`None` when
+    /// no class has a defined value, e.g. without probabilities).
+    pub pr_auc_macro_ovr: Option<f64>,
+    /// How many per-class PR AUCs were defined (macro denominator).
+    pub pr_auc_classes_defined: usize,
+    /// Top-label calibration: probability assigned to the predicted
+    /// class vs how often that prediction is correct, over
+    /// equal-width bins. `None` only without probabilities.
+    pub calibration: Option<CalibrationReport>,
+    /// Per-class one-vs-rest calibration (class probability vs
+    /// class membership), same binning as `calibration`; entries
+    /// are `None` only without probabilities. For a binary model,
+    /// entry 1 is the usual positive-class reliability diagram.
+    pub calibration_per_class: Vec<Option<CalibrationReport>>,
     pub per_class: Vec<ClassMetrics>,
     /// Unweighted mean over all classes, absent ones included.
     pub macro_avg: MetricAverages,
@@ -1028,7 +1149,7 @@ fn resolve_csv(meta: &ModelMeta, csv_text: &str, config: &EvaluateConfig) -> Res
                 .collect();
             notes.push(format!(
                 "model class(es) absent from the eval data: {} (support 0; their \
-                 per-class AUC is n/a and macro averages include them)",
+                 per-class ROC/PR AUC is n/a and macro averages include them)",
                 absent.join(", ")
             ));
         }
@@ -1316,8 +1437,13 @@ fn finish(input: FinishInput<'_>) -> Result<EvaluateReport> {
                 })
                 .collect::<Result<_>>()?;
             let predicted: Vec<usize> = probabilities.iter().map(|row| argmax(row)).collect();
-            let metrics =
-                classification_metrics(labels, &predicted, Some(&probabilities), &class_names)?;
+            let metrics = classification_metrics_with_calibration_bins(
+                labels,
+                &predicted,
+                Some(&probabilities),
+                &class_names,
+                config.calibration_bins,
+            )?;
             if metrics.roc_auc_macro_ovr.is_none()
                 && !notes.iter().any(|note| note.contains("ROC AUC is n/a"))
             {
@@ -1326,6 +1452,41 @@ fn finish(input: FinishInput<'_>) -> Result<EvaluateReport> {
                      example in the eval data"
                         .to_string(),
                 );
+            }
+            let present_classes = metrics
+                .per_class
+                .iter()
+                .filter(|class| class.support > 0)
+                .count();
+            if present_classes == 1 {
+                notes.push(
+                    "PR AUC (average precision) is 1 by construction for the only \
+                     class present and n/a for the rest; it is not evidence of \
+                     discrimination on single-class data, and calibration \
+                     observed frequencies are degenerate (every example is the \
+                     same class)"
+                        .to_string(),
+                );
+            } else if metrics.pr_auc_classes_defined < metrics.class_names.len()
+                && !notes
+                    .iter()
+                    .any(|note| note.contains("absent from the eval data"))
+            {
+                notes.push(
+                    "PR AUC (average precision) is n/a for class(es) with no \
+                     positive example; the macro average covers defined \
+                     classes only"
+                        .to_string(),
+                );
+            }
+            // Heuristic threshold, labelled as such: below ~100 rows
+            // most of the default 10 bins hold a handful of examples.
+            if rows < 100 {
+                notes.push(format!(
+                    "calibration ECE/bins are based on only {rows} rows; bins \
+                     with few examples are noisy and ECE is unreliable at this \
+                     sample size (descriptive of this eval set only)"
+                ));
             }
             (Some(metrics), None)
         }
@@ -1609,17 +1770,43 @@ pub fn confusion_matrix(
 
 /// Classification metrics from true labels, predicted labels, and
 /// optionally class probabilities (one row per example, width =
-/// class count; rows are renormalized). Without probabilities, log
-/// loss and AUC are `None`. `class_names` defines the class set
+/// class count; rows are renormalized), with
+/// [`DEFAULT_CALIBRATION_BINS`] calibration bins. Without
+/// probabilities, log loss, Brier score, ROC/PR AUC and calibration
+/// are `None`. `class_names` defines the class set
 /// (1..=[`MAX_EVALUATE_CLASSES`]); macro averages include every
-/// named class. See the module docs for the zero-division and
-/// absent-class conventions.
+/// named class. See the module docs for the zero-division,
+/// absent-class, Brier/PR-AUC/calibration conventions.
 pub fn classification_metrics(
     labels: &[usize],
     predicted: &[usize],
     probabilities: Option<&[Vec<f64>]>,
     class_names: &[String],
 ) -> Result<ClassificationMetrics> {
+    classification_metrics_with_calibration_bins(
+        labels,
+        predicted,
+        probabilities,
+        class_names,
+        DEFAULT_CALIBRATION_BINS,
+    )
+}
+
+/// [`classification_metrics`] with a chosen calibration bin count
+/// (2..=[`MAX_CALIBRATION_BINS`], equal-width over [0, 1]).
+pub fn classification_metrics_with_calibration_bins(
+    labels: &[usize],
+    predicted: &[usize],
+    probabilities: Option<&[Vec<f64>]>,
+    class_names: &[String],
+    calibration_bins: usize,
+) -> Result<ClassificationMetrics> {
+    if calibration_bins < 2 || calibration_bins > MAX_CALIBRATION_BINS {
+        return shape_err(format!(
+            "evaluate: calibration_bins must be in 2..={MAX_CALIBRATION_BINS}, got \
+             {calibration_bins}"
+        ));
+    }
     let num_classes = class_names.len();
     if labels.is_empty() {
         return shape_err("evaluate: no labels to score");
@@ -1694,7 +1881,15 @@ pub fn classification_metrics(
         })
         .collect();
 
-    let (log_loss, roc_auc_per_class) = match probabilities {
+    let (
+        log_loss,
+        brier,
+        brier_binary,
+        roc_auc_per_class,
+        pr_auc_per_class,
+        calibration,
+        calibration_per_class,
+    ) = match probabilities {
         Some(probabilities) => {
             let probs = validate_probabilities(probabilities, labels.len(), num_classes)?;
             let log_loss = probs
@@ -1703,15 +1898,85 @@ pub fn classification_metrics(
                 .map(|(row, &label)| -row[label].max(LOG_LOSS_EPSILON).ln())
                 .sum::<f64>()
                 / rows;
+            // Multiclass Brier: mean summed squared probability
+            // error; binary form (second class positive) is half.
+            let brier = probs
+                .iter()
+                .zip(labels)
+                .map(|(row, &label)| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(class, &prob)| {
+                            let target = if class == label { 1.0 } else { 0.0 };
+                            (prob - target) * (prob - target)
+                        })
+                        .sum::<f64>()
+                })
+                .sum::<f64>()
+                / rows;
+            let brier_binary = if num_classes == 2 {
+                Some(
+                    probs
+                        .iter()
+                        .zip(labels)
+                        .map(|(row, &label)| {
+                            let target = if label == 1 { 1.0 } else { 0.0 };
+                            (row[1] - target) * (row[1] - target)
+                        })
+                        .sum::<f64>()
+                        / rows,
+                )
+            } else {
+                None
+            };
             let mut aucs = Vec::with_capacity(num_classes);
+            let mut pr_aucs = Vec::with_capacity(num_classes);
+            let mut calibrations = Vec::with_capacity(num_classes);
             for class in 0..num_classes {
                 let scores: Vec<f64> = probs.iter().map(|row| row[class]).collect();
                 let positive: Vec<bool> = labels.iter().map(|&label| label == class).collect();
                 aucs.push(roc_auc(&scores, &positive)?);
+                pr_aucs.push(average_precision(&scores, &positive)?);
+                calibrations.push(Some(calibration_report(
+                    &scores,
+                    &positive,
+                    calibration_bins,
+                )?));
             }
-            (Some(log_loss), aucs)
+            // Top-label calibration: probability of the predicted
+            // class vs whether that prediction is correct. (In the
+            // evaluate entry points `predicted` is the argmax, so
+            // this is the usual confidence calibration.)
+            let confidence: Vec<f64> = probs
+                .iter()
+                .zip(predicted)
+                .map(|(row, &pred)| row[pred])
+                .collect();
+            let correct: Vec<bool> = labels
+                .iter()
+                .zip(predicted)
+                .map(|(&label, &pred)| label == pred)
+                .collect();
+            let calibration = calibration_report(&confidence, &correct, calibration_bins)?;
+            (
+                Some(log_loss),
+                Some(brier),
+                brier_binary,
+                aucs,
+                pr_aucs,
+                Some(calibration),
+                calibrations,
+            )
         }
-        None => (None, vec![None; num_classes]),
+        None => (
+            None,
+            None,
+            None,
+            vec![None; num_classes],
+            vec![None; num_classes],
+            None,
+            vec![None; num_classes],
+        ),
     };
     let defined: Vec<f64> = roc_auc_per_class.iter().filter_map(|&auc| auc).collect();
     let roc_auc_macro_ovr = if defined.is_empty() {
@@ -1719,14 +1984,27 @@ pub fn classification_metrics(
     } else {
         Some(defined.iter().sum::<f64>() / defined.len() as f64)
     };
+    let pr_defined: Vec<f64> = pr_auc_per_class.iter().filter_map(|&auc| auc).collect();
+    let pr_auc_macro_ovr = if pr_defined.is_empty() {
+        None
+    } else {
+        Some(pr_defined.iter().sum::<f64>() / pr_defined.len() as f64)
+    };
 
     Ok(ClassificationMetrics {
         class_names: class_names.to_vec(),
         accuracy,
         log_loss,
+        brier_score: brier,
+        brier_score_binary: brier_binary,
         roc_auc_classes_defined: defined.len(),
         roc_auc_per_class,
         roc_auc_macro_ovr,
+        pr_auc_classes_defined: pr_defined.len(),
+        pr_auc_per_class,
+        pr_auc_macro_ovr,
+        calibration,
+        calibration_per_class,
         per_class,
         macro_avg,
         weighted_avg,
@@ -1822,6 +2100,206 @@ pub fn roc_auc(scores: &[f64], positive: &[bool]) -> Result<Option<f64>> {
     let auc =
         (rank_sum_pos - n_pos as f64 * (n_pos + 1) as f64 / 2.0) / (n_pos as f64 * n_neg as f64);
     Ok(Some(auc))
+}
+
+/// PR AUC as average precision: the step-function area
+/// `sum (R_n - R_{n-1}) * P_n` over distinct score thresholds in
+/// descending order, where `P_n`/`R_n` are precision/recall after
+/// every example scoring at least the threshold is counted
+/// positive. Tied scores enter together at one threshold — the
+/// same tie discipline as [`roc_auc`]'s average ranks — so the
+/// result never depends on the order of tied examples. This is
+/// sklearn's `average_precision_score`, **not** a trapezoidal area
+/// under an interpolated precision-recall curve (interpolation
+/// overstates PR AUC). Scores are any finite ranking values.
+///
+/// Returns `Ok(None)` when there is no positive example, where
+/// average precision is undefined. With only positives it is
+/// `Some(1.0)` by construction. The chance baseline (all scores
+/// tied) is the positive prevalence, not 0.5.
+pub fn average_precision(scores: &[f64], positive: &[bool]) -> Result<Option<f64>> {
+    if scores.len() != positive.len() {
+        return shape_err(format!(
+            "evaluate: {} scores but {} positive flags",
+            scores.len(),
+            positive.len()
+        ));
+    }
+    if let Some((i, &score)) = scores.iter().enumerate().find(|(_, s)| !s.is_finite()) {
+        return shape_err(format!("evaluate: score {i} is not finite ({score})"));
+    }
+    let n_pos = positive.iter().filter(|&&p| p).count();
+    if n_pos == 0 {
+        return Ok(None);
+    }
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let (mut tp, mut fp) = (0u64, 0u64);
+    let mut prev_recall = 0.0f64;
+    let mut ap = 0.0f64;
+    let mut i = 0usize;
+    while i < order.len() {
+        // One threshold per distinct score: the whole tied group
+        // enters before precision/recall are read.
+        let mut j = i + 1;
+        while j < order.len() && scores[order[j]] == scores[order[i]] {
+            j += 1;
+        }
+        for &index in &order[i..j] {
+            if positive[index] {
+                tp += 1;
+            } else {
+                fp += 1;
+            }
+        }
+        let precision = tp as f64 / (tp + fp) as f64;
+        let recall = tp as f64 / n_pos as f64;
+        ap += (recall - prev_recall) * precision;
+        prev_recall = recall;
+        i = j;
+    }
+    Ok(Some(ap))
+}
+
+/// Multiclass Brier score: mean over rows of the summed squared
+/// probability error `sum_c (p_c - y_c)^2`, range 0..=2 (0 is a
+/// perfect confident prediction, 2 a perfectly confident wrong
+/// one). Probability rows are validated and renormalized, like
+/// [`classification_metrics`]. For the 0..=1 binary form see
+/// [`brier_score_binary`].
+pub fn brier_score(labels: &[usize], probabilities: &[Vec<f64>]) -> Result<f64> {
+    if labels.is_empty() {
+        return shape_err("evaluate: no labels to score");
+    }
+    let num_classes = probabilities.first().map_or(0, |row| row.len());
+    if num_classes == 0 {
+        return shape_err("evaluate: probability rows must be non-empty");
+    }
+    if let Some(&label) = labels.iter().find(|&&label| label >= num_classes) {
+        return Err(Error::InvalidLabel { label, num_classes });
+    }
+    let probs = validate_probabilities(probabilities, labels.len(), num_classes)?;
+    let total: f64 = probs
+        .iter()
+        .zip(labels)
+        .map(|(row, &label)| {
+            row.iter()
+                .enumerate()
+                .map(|(class, &prob)| {
+                    let target = if class == label { 1.0 } else { 0.0 };
+                    (prob - target) * (prob - target)
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    Ok(total / labels.len() as f64)
+}
+
+/// Binary Brier score: `mean (p - y)^2` for predicted positive
+/// probabilities `scores` (each in [0, 1]) against `positive`
+/// flags, range 0..=1. On a two-class probability matrix this is
+/// exactly half of [`brier_score`].
+pub fn brier_score_binary(scores: &[f64], positive: &[bool]) -> Result<f64> {
+    validate_probability_scores(scores, positive)?;
+    let total: f64 = scores
+        .iter()
+        .zip(positive)
+        .map(|(&score, &is_positive)| {
+            let target = if is_positive { 1.0 } else { 0.0 };
+            (score - target) * (score - target)
+        })
+        .sum();
+    Ok(total / scores.len() as f64)
+}
+
+/// Calibration bins + ECE for predicted probabilities `scores`
+/// (each in [0, 1]) against `positive` flags: `bins` equal-width
+/// bins over [0, 1] (`[i/bins, (i+1)/bins)`, the last bin also
+/// includes 1.0), each reporting its count, mean predicted
+/// probability and observed positive frequency (`None` when
+/// empty). ECE is the count-weighted mean absolute gap between
+/// the two; see [`CalibrationReport`]. Descriptive only — bins
+/// with few examples are noisy and ECE depends on the binning.
+pub fn calibration_report(
+    scores: &[f64],
+    positive: &[bool],
+    bins: usize,
+) -> Result<CalibrationReport> {
+    if bins < 2 || bins > MAX_CALIBRATION_BINS {
+        return shape_err(format!(
+            "evaluate: calibration bins must be in 2..={MAX_CALIBRATION_BINS}, got {bins}"
+        ));
+    }
+    validate_probability_scores(scores, positive)?;
+    let mut counts = vec![0u64; bins];
+    let mut predicted_sums = vec![0.0f64; bins];
+    let mut positive_counts = vec![0u64; bins];
+    for (&score, &is_positive) in scores.iter().zip(positive) {
+        // score == 1.0 lands in the last bin, not one past it.
+        let bin = ((score * bins as f64) as usize).min(bins - 1);
+        counts[bin] += 1;
+        predicted_sums[bin] += score;
+        if is_positive {
+            positive_counts[bin] += 1;
+        }
+    }
+    let samples = scores.len();
+    let mut ece = 0.0f64;
+    let mut maximum = 0.0f64;
+    let mut report_bins = Vec::with_capacity(bins);
+    for bin in 0..bins {
+        let count = counts[bin];
+        let (mean_predicted, observed_frequency) = if count > 0 {
+            let mean = predicted_sums[bin] / count as f64;
+            let observed = positive_counts[bin] as f64 / count as f64;
+            let gap = (mean - observed).abs();
+            ece += count as f64 / samples as f64 * gap;
+            maximum = maximum.max(gap);
+            (Some(mean), Some(observed))
+        } else {
+            (None, None)
+        };
+        report_bins.push(CalibrationBin {
+            lower: bin as f64 / bins as f64,
+            upper: (bin + 1) as f64 / bins as f64,
+            count,
+            mean_predicted,
+            observed_frequency,
+        });
+    }
+    Ok(CalibrationReport {
+        bins: report_bins,
+        ece,
+        maximum_calibration_error: maximum,
+        samples,
+    })
+}
+
+/// Shared validation for the binary probability metrics: equally
+/// long, non-empty, every score a finite probability in [0, 1].
+fn validate_probability_scores(scores: &[f64], positive: &[bool]) -> Result<()> {
+    if scores.len() != positive.len() {
+        return shape_err(format!(
+            "evaluate: {} scores but {} positive flags",
+            scores.len(),
+            positive.len()
+        ));
+    }
+    if scores.is_empty() {
+        return shape_err("evaluate: no scores to evaluate");
+    }
+    for (i, &score) in scores.iter().enumerate() {
+        if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+            return shape_err(format!(
+                "evaluate: score {i} is {score}, expected a probability in [0, 1]"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Regression metrics from actual and predicted value rows.
@@ -2079,6 +2557,19 @@ fn classification_text(metrics: &ClassificationMetrics) -> String {
         Some(log_loss) => out.push_str(&format!("log loss: {log_loss:.4}\n")),
         None => out.push_str("log loss: n/a\n"),
     }
+    match metrics.brier_score {
+        Some(brier) => out.push_str(&format!(
+            "Brier score (multiclass, mean summed squared prob. error, 0..2): {brier:.4}\n"
+        )),
+        None => out.push_str("Brier score: n/a\n"),
+    }
+    if let Some(brier_binary) = metrics.brier_score_binary {
+        // Binary only; positive class is the second class.
+        let positive = metrics.class_names.get(1).map_or("1", String::as_str);
+        out.push_str(&format!(
+            "Brier score (binary, positive class {positive:?}, 0..1): {brier_binary:.4}\n"
+        ));
+    }
     match metrics.roc_auc_macro_ovr {
         Some(auc) => out.push_str(&format!(
             "ROC AUC (macro one-vs-rest, {}/{} classes defined): {auc:.4}\n",
@@ -2086,6 +2577,67 @@ fn classification_text(metrics: &ClassificationMetrics) -> String {
             metrics.class_names.len()
         )),
         None => out.push_str("ROC AUC (macro one-vs-rest): n/a\n"),
+    }
+    match metrics.pr_auc_macro_ovr {
+        Some(auc) => out.push_str(&format!(
+            "PR AUC (average precision, macro one-vs-rest, {}/{} classes defined; \
+             chance baseline = class prevalence): {auc:.4}\n",
+            metrics.pr_auc_classes_defined,
+            metrics.class_names.len()
+        )),
+        None => out.push_str("PR AUC (average precision, macro one-vs-rest): n/a\n"),
+    }
+    match &metrics.calibration {
+        Some(calibration) => {
+            out.push_str(&format!(
+                "calibration ECE (top-label, {} equal-width bins; descriptive, \
+                 small bins are noisy): {:.4} (max bin gap {:.4})\n",
+                calibration.bins.len(),
+                calibration.ece,
+                calibration.maximum_calibration_error
+            ));
+            if metrics.class_names.len() == 2 {
+                if let Some(Some(positive_calibration)) = metrics.calibration_per_class.get(1) {
+                    let positive = &metrics.class_names[1];
+                    out.push_str(&format!(
+                        "calibration ECE (positive class {positive:?}, one-vs-rest): \
+                         {:.4} (max bin gap {:.4})\n",
+                        positive_calibration.ece, positive_calibration.maximum_calibration_error
+                    ));
+                }
+            }
+            out.push_str(
+                "calibration bins (top-label: predicted-class probability vs \
+                 correctness):\n",
+            );
+            out.push_str(&format!(
+                "  {:<14} {:>9} {:>15} {:>19}\n",
+                "bin", "count", "mean predicted", "observed frequency"
+            ));
+            let last = calibration.bins.len() - 1;
+            for (i, bin) in calibration.bins.iter().enumerate() {
+                let close = if i == last { ']' } else { ')' };
+                let range = format!(
+                    "[{}, {}{}",
+                    trim_number(format!("{:.4}", bin.lower)),
+                    trim_number(format!("{:.4}", bin.upper)),
+                    close
+                );
+                let mean = match bin.mean_predicted {
+                    Some(mean) => format!("{mean:.4}"),
+                    None => "n/a".to_string(),
+                };
+                let observed = match bin.observed_frequency {
+                    Some(observed) => format!("{observed:.4}"),
+                    None => "n/a".to_string(),
+                };
+                out.push_str(&format!(
+                    "  {range:<14} {:>9} {mean:>15} {observed:>19}\n",
+                    bin.count
+                ));
+            }
+        }
+        None => out.push_str("calibration ECE: n/a\n"),
     }
     let name_width = metrics
         .class_names
@@ -2096,24 +2648,40 @@ fn classification_text(metrics: &ClassificationMetrics) -> String {
         .clamp(12, 24);
     out.push_str("per-class:\n");
     out.push_str(&format!(
-        "  {:<width$} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
+        "  {:<width$} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
         "class",
         "precision",
         "recall",
         "f1",
         "support",
         "predicted",
+        "roc_auc",
+        "pr_auc",
+        "calib_ece",
         width = name_width
     ));
-    for class in &metrics.per_class {
+    for (i, class) in metrics.per_class.iter().enumerate() {
+        let cell = |value: Option<f64>| match value {
+            Some(value) => format!("{value:.4}"),
+            None => "n/a".to_string(),
+        };
         out.push_str(&format!(
-            "  {:<width$} {:>9.4} {:>9.4} {:>9.4} {:>9} {:>9}\n",
+            "  {:<width$} {:>9.4} {:>9.4} {:>9.4} {:>9} {:>9} {:>9} {:>9} {:>9}\n",
             truncate_display(&class.name, name_width),
             class.precision,
             class.recall,
             class.f1,
             class.support,
             class.predicted,
+            cell(metrics.roc_auc_per_class.get(i).copied().flatten()),
+            cell(metrics.pr_auc_per_class.get(i).copied().flatten()),
+            cell(
+                metrics
+                    .calibration_per_class
+                    .get(i)
+                    .and_then(|report| report.as_ref())
+                    .map(|report| report.ece)
+            ),
             width = name_width
         ));
     }
@@ -2299,6 +2867,10 @@ fn classification_json(metrics: &ClassificationMetrics) -> String {
     out.push_str(&json_number(metrics.accuracy));
     out.push_str(",\"log_loss\":");
     out.push_str(&json_opt_number(metrics.log_loss));
+    out.push_str(",\"brier_score\":");
+    out.push_str(&json_opt_number(metrics.brier_score));
+    out.push_str(",\"brier_score_binary\":");
+    out.push_str(&json_opt_number(metrics.brier_score_binary));
     out.push_str(",\"roc_auc_macro_ovr\":");
     out.push_str(&json_opt_number(metrics.roc_auc_macro_ovr));
     out.push_str(",\"roc_auc_classes_defined\":");
@@ -2309,6 +2881,42 @@ fn classification_json(metrics: &ClassificationMetrics) -> String {
             out.push(',');
         }
         out.push_str(&json_opt_number(*auc));
+    }
+    out.push_str("],\"pr_auc_macro_ovr\":");
+    out.push_str(&json_opt_number(metrics.pr_auc_macro_ovr));
+    out.push_str(",\"pr_auc_classes_defined\":");
+    out.push_str(&metrics.pr_auc_classes_defined.to_string());
+    out.push_str(",\"pr_auc_per_class\":[");
+    for (i, auc) in metrics.pr_auc_per_class.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_opt_number(*auc));
+    }
+    out.push_str("],\"calibration\":");
+    match &metrics.calibration {
+        Some(calibration) => out.push_str(&calibration_json(
+            calibration,
+            Some(
+                "top-label: predicted-class probability vs correctness; \
+                 descriptive of this eval set only, bins with few examples \
+                 are noisy and ECE depends on bin count/edges",
+            ),
+        )),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"calibration_per_class\":[");
+    for (i, calibration) in metrics.calibration_per_class.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match calibration {
+            // Basis (one-vs-rest class probability vs membership)
+            // is the field name; repeating it per class would bloat
+            // many-class reports.
+            Some(calibration) => out.push_str(&calibration_json(calibration, None)),
+            None => out.push_str("null"),
+        }
     }
     out.push_str("],\"per_class\":[");
     for (i, class) in metrics.per_class.iter().enumerate() {
@@ -2360,6 +2968,43 @@ fn classification_json(metrics: &ClassificationMetrics) -> String {
             out.push_str(&json_number(*share));
         }
         out.push(']');
+    }
+    out.push_str("]}");
+    out
+}
+
+/// One calibration report as JSON; empty bins are `null` mean /
+/// observed frequency. `basis` (top-label report only) states what
+/// the probabilities and outcomes are, with the small-bin caveat.
+fn calibration_json(calibration: &CalibrationReport, basis: Option<&str>) -> String {
+    let mut out = String::from("{");
+    if let Some(basis) = basis {
+        out.push_str("\"basis\":");
+        out.push_str(&json_escape(basis));
+        out.push(',');
+    }
+    out.push_str("\"samples\":");
+    out.push_str(&calibration.samples.to_string());
+    out.push_str(",\"ece\":");
+    out.push_str(&json_number(calibration.ece));
+    out.push_str(",\"maximum_calibration_error\":");
+    out.push_str(&json_number(calibration.maximum_calibration_error));
+    out.push_str(",\"bins\":[");
+    for (i, bin) in calibration.bins.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"lower\":");
+        out.push_str(&json_number(bin.lower));
+        out.push_str(",\"upper\":");
+        out.push_str(&json_number(bin.upper));
+        out.push_str(",\"count\":");
+        out.push_str(&bin.count.to_string());
+        out.push_str(",\"mean_predicted\":");
+        out.push_str(&json_opt_number(bin.mean_predicted));
+        out.push_str(",\"observed_frequency\":");
+        out.push_str(&json_opt_number(bin.observed_frequency));
+        out.push('}');
     }
     out.push_str("]}");
     out

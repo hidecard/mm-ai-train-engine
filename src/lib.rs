@@ -30,7 +30,9 @@
 //! - [`ensemble`] — bagged MLP ensembles in one GGUF bundle
 //!   (serve/telegram/bot/export + quantized bundles).
 //! - [`explain`] — permutation feature importance for tabular models.
-//! - [`evaluate`] — held-out metrics (confusion matrix, ROC AUC, drift PSI).
+//! - [`evaluate`] — held-out metrics (confusion, ROC/PR AUC, calibration, drift).
+//! - [`distill`] — distill an ensemble/single teacher into one MLP.
+//! - [`active`] — uncertainty scores + active-learning row selection.
 //! - [`prune`] — magnitude pruning with sparsity report + masked fine-tune.
 //! - [`text_augment`] — word dropout/swap text augmentation.
 //! - [`audio_augment`] — noise/gain/stretch/pitch/shift audio augmentation.
@@ -94,6 +96,7 @@
 //! Errors are values: every fallible operation returns [`error::Result`]
 //! with a descriptive [`error::Error`] instead of panicking on bad input.
 
+pub mod active;
 pub mod audio;
 pub mod audio_augment;
 pub mod augment;
@@ -102,6 +105,7 @@ pub mod cnn;
 pub mod cv;
 pub mod data;
 pub mod diag;
+pub mod distill;
 pub mod ensemble;
 pub mod error;
 pub mod evaluate;

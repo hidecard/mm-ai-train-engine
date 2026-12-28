@@ -14,6 +14,12 @@ fn bin() -> &'static str {
 const COMMANDS: &[&str] = &[
     "train",
     "tune",
+    "cv",
+    "explain",
+    "evaluate",
+    "prune",
+    "distill",
+    "active",
     "tables",
     "extract-pdf",
     "train-text",

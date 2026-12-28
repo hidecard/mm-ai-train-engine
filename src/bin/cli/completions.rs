@@ -241,7 +241,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "evaluate",
-        help: "Held-out metrics: confusion matrix, ROC AUC, drift",
+        help: "Held-out metrics: confusion, ROC/PR AUC, calibration, drift",
         positional: &[],
         flags: &[
             flag("model", "Trained MLP or ensemble GGUF", ValueKind::File),
@@ -249,6 +249,11 @@ pub const COMMANDS: &[CommandSpec] = &[
             flag("label", "Label/target column(s)", ValueKind::Free),
             flag("reference", "Reference CSV for drift PSI", ValueKind::File),
             flag("psi-bins", "PSI quantile bins (2..=50)", ValueKind::Free),
+            flag(
+                "calibration-bins",
+                "Calibration bins (2..=50)",
+                ValueKind::Free,
+            ),
             flag("json", "Print JSON instead of a table", ValueKind::None),
         ],
     },
@@ -288,6 +293,45 @@ pub const COMMANDS: &[CommandSpec] = &[
                 "GGUF quantization",
                 ValueKind::Choices(&["f32", "q8_0", "q4_0"]),
             ),
+            flag("json", "Print JSON instead of a table", ValueKind::None),
+        ],
+    },
+    CommandSpec {
+        name: "distill",
+        help: "Distill an ensemble/single teacher into one MLP",
+        positional: &[],
+        flags: &[
+            flag("teacher", "Ensemble GGUF or single model", ValueKind::File),
+            flag(
+                "data",
+                "CSV transfer rows (labels optional)",
+                ValueKind::File,
+            ),
+            flag("out", "Student model file to write", ValueKind::File),
+            flag("temperature", "Soft-target temperature", ValueKind::Free),
+            flag("alpha", "Weight on soft term (0..=1)", ValueKind::Free),
+            flag("hidden", "Student hidden size", ValueKind::Free),
+            flag("epochs", "Training epochs", ValueKind::Free),
+            flag("lr", "Learning rate", ValueKind::Free),
+            flag("batch", "Batch size", ValueKind::Free),
+            flag("seed", "Random seed", ValueKind::Free),
+            flag("json", "Print JSON instead of a table", ValueKind::None),
+        ],
+    },
+    CommandSpec {
+        name: "active",
+        help: "Active learning: pick most uncertain rows to label",
+        positional: &[],
+        flags: &[
+            flag("model", "Trained MLP or ensemble GGUF", ValueKind::File),
+            flag("data", "CSV pool of unlabeled rows", ValueKind::File),
+            flag("top-k", "Rows to select", ValueKind::Free),
+            flag(
+                "strategy",
+                "Uncertainty strategy",
+                ValueKind::Choices(&["entropy", "margin", "least-confidence", "disagreement"]),
+            ),
+            flag("out", "Write selected rows CSV", ValueKind::File),
             flag("json", "Print JSON instead of a table", ValueKind::None),
         ],
     },
@@ -569,6 +613,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         positional: &[],
         flags: &[
             flag("model", "Model file from train", ValueKind::File),
+            flag(
+                "uncertainty",
+                "Also print entropy/margin per row",
+                ValueKind::None,
+            ),
             flag(
                 "input",
                 "One row of feature values, comma-separated",

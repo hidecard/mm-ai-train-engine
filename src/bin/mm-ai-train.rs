@@ -15,6 +15,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use mm_ai_train_engine::active::{active_model_path, uncertainty, ActiveConfig, Strategy};
 use mm_ai_train_engine::audio_augment::{augment_samples, AudioAugmentConfig};
 use mm_ai_train_engine::augment::{augment_dataset, AugmentConfig};
 use mm_ai_train_engine::checkpoint::{
@@ -27,6 +28,7 @@ use mm_ai_train_engine::cnn::{Cnn, CnnConfig};
 use mm_ai_train_engine::cv::{cross_validate, CvConfig};
 use mm_ai_train_engine::data::{DataLoader, Dataset};
 use mm_ai_train_engine::diag::{bench, doctor};
+use mm_ai_train_engine::distill::{distill_file, DistillConfig};
 use mm_ai_train_engine::ensemble::{
     is_ensemble_gguf, load_ensemble_gguf, requantize_ensemble_gguf_bytes, save_ensemble_gguf,
     train_ensemble, EnsembleConfig, EnsembleTemplate,
@@ -73,6 +75,8 @@ COMMANDS:
     explain       Permutation feature importance       (feature အရေးပါမှု ကြည့်ရန်)
     evaluate      Held-out metrics + drift (PSI)       (score တိုင်း၊ drift စစ်ရန်)
     prune         Magnitude pruning + sparsity report  (weight ဖြတ်၊ sparsity ကြည့်ရန်)
+    distill       Distill ensemble into a single MLP   (ensemble ကို model တစ်ခုတည်းဖြစ်အောင်)
+    active        Pick most uncertain rows to label    (label တပ်ဖို့ မသေချာဆုံးတွေ ရွေးရန်)
     tables        List tables/columns in a SQLite file (SQLite table တွေ ကြည့်ရန်)
     extract-pdf   Extract text from a PDF file         (PDF ကနေ text ထုတ်ရန်)
     train-text    Train a tiny GPT/llama text model    (text model train လုပ်ရန်)
@@ -311,10 +315,13 @@ OPTIONS:
                        multi-output regression [default: the model's]
     --reference <path> Reference CSV (e.g. training data) for drift
     --psi-bins <n>     PSI quantile bins, 2..=50 [default: 10]
+    --calibration-bins <n>  Calibration bins, 2..=50 [default: 10]
     --json             Print machine-readable JSON instead of a table
 
 Classification: accuracy, per-class precision/recall/F1, confusion
-matrix, log loss, ROC AUC (binary + one-vs-rest). Regression:
+matrix, log loss, ROC AUC + PR AUC (average precision; chance =
+class prevalence), Brier score, calibration bins + ECE.
+Regression:
 MAE/RMSE/R2. PSI bands are a heuristic rule of thumb, not a
 statistical test; undefined metrics print n/a, never NaN.
 
@@ -353,6 +360,60 @@ EXAMPLE:
     mm-ai-train prune --model ensemble.gguf --out pruned.gguf --sparsity 0.7 --data train.csv --epochs 20 --quantize q8_0
 ";
 
+const DISTILL_HELP: &str = "\
+mm-ai-train distill — distill a teacher into a single student MLP
+Ensemble (သို့) model တစ်ခုရဲ့ အဖြေတွေကို student MLP တစ်ခုတည်းက
+သင်ယူအောင် train ပေးပါတယ်။ File သေးပြီး predict မြန်လာပါတယ်။
+
+USAGE:
+    mm-ai-train distill --teacher <ensemble.gguf|model> --data <file.csv> --out <student.gguf> [options]
+
+OPTIONS:
+    --teacher <path>   Ensemble GGUF bundle or single tabular model [required]
+    --data <path>      CSV transfer rows (labels optional) [required]
+    --out <path>       Student model to write (.gguf/.json/.bin) [required]
+    --temperature <f>  Soft-target temperature [default: 2]
+    --alpha <f>        Weight on soft term, 0..=1 [default: 0.7]
+    --hidden <n>       Student hidden size [default: 32]
+    --epochs <n>       Training epochs [default: 100]
+    --lr <f>           Learning rate [default: 0.01]
+    --batch <n>        Batch size [default: 32]
+    --seed <n>         Random seed [default: 42]
+    --json             Print machine-readable JSON report
+
+Classification only. Without labels the hard term is dropped and
+the report says so (alpha_effective = 1). Student accuracy is
+usually close to, not above, the teacher.
+
+EXAMPLE:
+    mm-ai-train distill --teacher ensemble.gguf --data rows.csv --out student.gguf
+";
+
+const ACTIVE_HELP: &str = "\
+mm-ai-train active — active learning: pick rows to label next
+Label မတပ်ရသေးတဲ့ row တွေထဲက model အမသေချာဆုံးတွေကို
+အရင် label တပ်ဖို့ ရွေးပေးပါတယ်။
+
+USAGE:
+    mm-ai-train active --model <model|ensemble.gguf> --data <pool.csv> [options]
+
+OPTIONS:
+    --model <path>     Tabular MLP or ensemble GGUF bundle [required]
+    --data <path>      CSV pool of (mostly) unlabeled rows [required]
+    --top-k <n>        Rows to select [default: 20, or pool size if smaller]
+    --strategy <s>     entropy | margin | least-confidence | disagreement
+                       [default: entropy; disagreement needs ensemble]
+    --out <path>       Write selected rows CSV (original columns kept)
+    --json             Print machine-readable JSON instead of a table
+
+Uncertainty scores are heuristics, not calibrated error
+probabilities. Label the selected rows, add them to training
+data, and retrain.
+
+EXAMPLE:
+    mm-ai-train active --model ensemble.gguf --data pool.csv --top-k 50 --out to-label.csv
+";
+
 const PREDICT_HELP: &str = "\
 mm-ai-train predict — predict with a trained model
 Train ပြီးသား model နဲ့ အဖြေခန့်မှန်းပေးပါတယ်။
@@ -369,6 +430,8 @@ OPTIONS:
     --format <kind>  text | json | csv [default: text, or by --predict-out extension]
     --predict-out <path>  Also save predictions to this file (any path;
                      .json/.csv extension picks the format unless --format given)
+    --uncertainty    Also print entropy/margin/least-confidence per row
+                     (classification only; heuristic, not calibrated)
 
 EXAMPLE:
     mm-ai-train predict --model model.bin --input \"1.2,3.4\"
@@ -1081,6 +1144,14 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
             print!("{PRUNE_HELP}");
             Ok(())
         }
+        "distill" if wants_help => {
+            print!("{DISTILL_HELP}");
+            Ok(())
+        }
+        "active" if wants_help => {
+            print!("{ACTIVE_HELP}");
+            Ok(())
+        }
         "train-text" if wants_help => {
             print!("{TRAIN_TEXT_HELP}");
             Ok(())
@@ -1171,6 +1242,8 @@ fn run(args: &[String]) -> std::result::Result<(), String> {
         "explain" => cmd_explain(rest).map_err(|e| e.to_string()),
         "evaluate" => cmd_evaluate(rest).map_err(|e| e.to_string()),
         "prune" => cmd_prune(rest).map_err(|e| e.to_string()),
+        "distill" => cmd_distill(rest).map_err(|e| e.to_string()),
+        "active" => cmd_active(rest).map_err(|e| e.to_string()),
         "tables" => cmd_tables(rest).map_err(|e| e.to_string()),
         "extract-pdf" => cmd_extract_pdf(rest).map_err(|e| e.to_string()),
         "train-text" => cmd_train_text(rest).map_err(|e| e.to_string()),
@@ -1898,8 +1971,18 @@ fn cmd_explain(args: &[String]) -> Result<()> {
 
 fn cmd_evaluate(args: &[String]) -> Result<()> {
     let (json, args) = extract_bool_flag(args, "json").map_err(to_engine_error)?;
-    let options = parse_options(&args, &["model", "data", "label", "reference", "psi-bins"])
-        .map_err(to_engine_error)?;
+    let options = parse_options(
+        &args,
+        &[
+            "model",
+            "data",
+            "label",
+            "reference",
+            "psi-bins",
+            "calibration-bins",
+        ],
+    )
+    .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let data_path = required(&options, "data").map_err(to_engine_error)?;
     if !data_path.to_lowercase().ends_with(".csv") {
@@ -1909,7 +1992,10 @@ fn cmd_evaluate(args: &[String]) -> Result<()> {
     }
     let csv = std::fs::read_to_string(data_path)?;
     let mut config = EvaluateConfig::default()
-        .with_psi_bins(parse_or(&options, "psi-bins", 10).map_err(to_engine_error)?);
+        .with_psi_bins(parse_or(&options, "psi-bins", 10).map_err(to_engine_error)?)
+        .with_calibration_bins(
+            parse_or(&options, "calibration-bins", 10).map_err(to_engine_error)?,
+        );
     if let Some(label) = options.get("label") {
         config = config.with_label(label.clone());
     }
@@ -3044,8 +3130,143 @@ fn standardize_dataset(
 
 // ----------------------------------------------------------------- predict
 
+fn cmd_distill(args: &[String]) -> Result<()> {
+    let (json, args) = extract_bool_flag(args, "json").map_err(to_engine_error)?;
+    let options = parse_options(
+        &args,
+        &[
+            "teacher",
+            "data",
+            "out",
+            "temperature",
+            "alpha",
+            "hidden",
+            "epochs",
+            "lr",
+            "batch",
+            "seed",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let teacher = required(&options, "teacher")
+        .map_err(to_engine_error)?
+        .to_string();
+    let data = required(&options, "data")
+        .map_err(to_engine_error)?
+        .to_string();
+    let out = required(&options, "out")
+        .map_err(to_engine_error)?
+        .to_string();
+    if !data.to_lowercase().ends_with(".csv") {
+        return Err(to_engine_error(format!(
+            "distill reads CSV data; {data:?} is not a .csv file"
+        )));
+    }
+    let config = DistillConfig::default()
+        .with_temperature(parse_or(&options, "temperature", 2.0f32).map_err(to_engine_error)?)
+        .with_alpha(parse_or(&options, "alpha", 0.7f32).map_err(to_engine_error)?)
+        .with_hidden(parse_or(&options, "hidden", 32).map_err(to_engine_error)?)
+        .with_epochs(parse_or(&options, "epochs", 100).map_err(to_engine_error)?)
+        .with_lr(parse_or(&options, "lr", 0.01f32).map_err(to_engine_error)?)
+        .with_batch_size(parse_or(&options, "batch", 32).map_err(to_engine_error)?)
+        .with_seed(parse_or(&options, "seed", 42).map_err(to_engine_error)?);
+    let report = distill_file(&teacher, &data, &out, &config)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text());
+        println!("wrote {out}");
+    }
+    Ok(())
+}
+
+fn cmd_active(args: &[String]) -> Result<()> {
+    let (json, args) = extract_bool_flag(args, "json").map_err(to_engine_error)?;
+    let options = parse_options(&args, &["model", "data", "top-k", "strategy", "out"])
+        .map_err(to_engine_error)?;
+    let model_path = required(&options, "model").map_err(to_engine_error)?;
+    let data_path = required(&options, "data").map_err(to_engine_error)?;
+    if !data_path.to_lowercase().ends_with(".csv") {
+        return Err(to_engine_error(format!(
+            "active reads CSV data; {data_path:?} is not a .csv file"
+        )));
+    }
+    let strategy = match options.get("strategy").map(|s| s.as_str()) {
+        None => Strategy::Entropy,
+        Some(name) => Strategy::from_name(name).ok_or_else(|| {
+            to_engine_error(format!(
+                "--strategy must be entropy, margin, least-confidence or disagreement, got {name:?}"
+            ))
+        })?,
+    };
+    let csv = std::fs::read_to_string(data_path)?;
+    // Default top-k: 20, capped at pool size (explicit --top-k is
+    // validated strictly by the library, never clamped).
+    let pool_rows = csv.lines().count().saturating_sub(1);
+    let top_k: usize = match options.get("top-k") {
+        Some(_) => parse_or(&options, "top-k", 20).map_err(to_engine_error)?,
+        None => pool_rows.min(20),
+    };
+    let config = ActiveConfig::default()
+        .with_strategy(strategy)
+        .with_top_k(top_k);
+    let report = active_model_path(model_path, &csv, &config)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text());
+    }
+    if let Some(out) = options.get("out") {
+        if let Some(parent) = Path::new(out).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out, report.selected_csv())?;
+        println!("wrote {top_k} selected rows to {out}");
+    }
+    Ok(())
+}
+
+/// Print per-row uncertainty lines for `predict --uncertainty`.
+/// `outputs` are mean probabilities when `outputs_are_probs`, else
+/// raw logits (softmaxed here). Classification only.
+fn print_uncertainty(
+    model_file: &ModelFile,
+    outputs: &[f32],
+    output_dim: usize,
+    outputs_are_probs: bool,
+) -> Result<()> {
+    if !model_file.classification {
+        return Err(to_engine_error(
+            "predict --uncertainty is classification only (regression model given)".into(),
+        ));
+    }
+    println!("uncertainty (heuristic, not calibrated):");
+    for (i, chunk) in outputs.chunks(output_dim).enumerate() {
+        let probs: Vec<f64> = if outputs_are_probs {
+            chunk.iter().map(|v| *v as f64).collect()
+        } else {
+            softmax(chunk).iter().map(|v| *v as f64).collect()
+        };
+        let u = uncertainty(&probs)?;
+        println!(
+            "  row {}: entropy={:.4} normalized={:.4} margin={:.4} least-confidence={:.4} top={:.4}",
+            i + 1,
+            u.entropy,
+            u.normalized_entropy,
+            u.margin,
+            u.least_confidence,
+            u.top_prob
+        );
+    }
+    Ok(())
+}
+
 fn cmd_predict(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["model", "input", "data", "format", "predict-out"])
+    let (show_uncertainty, args) =
+        extract_bool_flag(args, "uncertainty").map_err(to_engine_error)?;
+    let options = parse_options(&args, &["model", "input", "data", "format", "predict-out"])
         .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     // Ensemble GGUF bundle: members average their predictions. The
@@ -3066,7 +3287,11 @@ fn cmd_predict(args: &[String]) -> Result<()> {
             .flatten()
             .collect();
         let output_dim = head.sizes.last().copied().unwrap_or(0);
-        return render_and_save_predictions(&options, &head, &rows, &outputs, output_dim, true);
+        render_and_save_predictions(&options, &head, &rows, &outputs, output_dim, true)?;
+        if show_uncertainty {
+            print_uncertainty(&head, &outputs, output_dim, true)?;
+        }
+        return Ok(());
     }
     let model_file = load_mlp_model(model_path)?;
     let model = model_file.to_mlp()?;
@@ -3087,7 +3312,11 @@ fn cmd_predict(args: &[String]) -> Result<()> {
         .flat_map(|chunk| model_file.display_outputs(chunk))
         .collect();
 
-    render_and_save_predictions(&options, &model_file, &rows, &outputs, output_dim, false)
+    render_and_save_predictions(&options, &model_file, &rows, &outputs, output_dim, false)?;
+    if show_uncertainty {
+        print_uncertainty(&model_file, &outputs, output_dim, false)?;
+    }
+    Ok(())
 }
 
 /// Feature rows for `predict`: --input one row or --data CSV.

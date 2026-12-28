@@ -4,6 +4,30 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.0.0 — 2026-12-28
+
+Calibration + distillation + active learning.
+Engine 2.0.0, app 1.17.0.
+
+- Evaluate probability quality: Brier score (multiclass +
+  binary), PR AUC / average precision (binary + one-vs-rest
+  macro, chance = prevalence), calibration bins + ECE/MCE
+  (`--calibration-bins`, top-label headline, per-class in JSON).
+  Undefined values are `n/a` / JSON null, never NaN; small eval
+  sets are flagged unreliable for ECE.
+- Distill: `mm-ai-train distill --teacher ensemble.gguf --data
+  rows.csv --out student.gguf` trains a single student MLP on
+  teacher soft probabilities (temperature/alpha, labels
+  optional with honest `alpha_effective`), report with teacher
+  vs student accuracy, agreement, KL, parameter counts.
+- Active learning: `mm-ai-train active --model --data pool.csv
+  --top-k 50 [--strategy entropy|margin|least-confidence|
+  disagreement] [--out to-label.csv]` ranks unlabeled rows by
+  uncertainty; `predict --uncertainty` prints per-row
+  entropy/margin/least-confidence. Heuristic scores, not
+  calibrated error probabilities.
+- Docs EN+MY 19-calibration-distill-active.
+
 ## v1.9.0 — 2026-12-27
 
 Evaluate + prune + ensemble library routing.

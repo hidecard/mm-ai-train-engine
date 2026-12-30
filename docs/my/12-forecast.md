@@ -97,8 +97,10 @@ Model ရဲ့ MAE/RMSE က naive baseline **အောက်**မှာ ရှ�
 - Model က **windowed MLP** ပါ — ပုံသေအရှည် window တစ်ခုကိုပဲ
   မြင်ရပြီး သမိုင်းတစ်ခုလုံးကို မမြင်ရပါ။ Window ထဲ ဆန့်သလောက်ကလွဲလို့
   trend ဒါမှမဟုတ် seasonality အကြောင်း သီးခြား အသိမရှိပါ။
-- Point value တွေပဲ ခန့်မှန်းပါတယ် — confidence interval ဒါမှမဟုတ်
-  probability အပိုင်းအခြားတွေ မပါပါ။
+- ပုံမှန်အားဖြင့် point value ပဲ ခန့်မှန်းပါတယ်။ v2.1 ကစပြီး
+  `--interval 80|90|95` နဲ့ split-conformal prediction အပိုင်းအခြား
+  ထည့်လို့ရပါတယ် — [20-forecast-intervals-exog-evaluate.md](20-forecast-intervals-exog-evaluate.md)
+  ကို ကြည့်ပါ။
 - ရုတ်တရက် အခြေအနေ ပြောင်းလဲမှုတွေ (ဈေးပြောင်းတာ၊ ဆိုင်အသစ်၊
   sensor ပျက်တာ) က ခန့်မှန်းချက်တွေကို ပျက်စီးစေပါတယ်။ အဲဒီလို
   ပြောင်းလဲပြီးရင် လတ်တလော ဒေတာနဲ့ ပြန် train လုပ်ပါ။

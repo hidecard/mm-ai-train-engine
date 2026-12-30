@@ -18,6 +18,15 @@
 ///   char* mmte_chat_json(const unsigned char* model_bytes,
 ///                        size_t model_len,
 ///                        const char* question); // caller frees
+///   char* mmte_chat_with_sampling_json(
+///                        const unsigned char* model_bytes,
+///                        size_t model_len,
+///                        const char* question,
+///                        const char* options_json); // caller frees
+///     // options_json: {"temperature":0.7,"top_k":40,
+///     // "top_p":1.0,"repetition_penalty":1.0,"tokens":80,
+///     // "seed":42}, every field optional; same
+///     // {"answer":...}/{"error":...} reply as mmte_chat_json
 ///   char* mmte_model_info_json(const unsigned char* model_bytes,
 ///                              size_t model_len); // caller frees
 ///   char* mmte_train_text_json(const char* input_json); // caller frees
@@ -45,8 +54,9 @@
 ///     // its presence marks ensemble-explain support
 ///   char* mmte_evaluate_json(const char* input_json); // caller frees
 ///     // explain-shaped request (model_json or model_gguf_base64
-///     // ensemble bundle + csv + label), metrics reply; its
-///     // presence marks evaluate support for both model kinds
+///     // ensemble bundle + csv + label, optional reference_csv
+///     // for feature drift), metrics reply; its presence marks
+///     // evaluate support for both model kinds
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
@@ -100,6 +110,20 @@ typedef _ChatDart =
       Pointer<Uint8> modelBytes,
       int modelLen,
       Pointer<Utf8> question,
+    );
+typedef _ChatWithSamplingNative =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      Size modelLen,
+      Pointer<Utf8> question,
+      Pointer<Utf8> optionsJson,
+    );
+typedef _ChatWithSamplingDart =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> modelBytes,
+      int modelLen,
+      Pointer<Utf8> question,
+      Pointer<Utf8> optionsJson,
     );
 typedef _ModelInfoNative =
     Pointer<Utf8> Function(Pointer<Uint8> modelBytes, Size modelLen);
@@ -410,14 +434,107 @@ String? parseRustError(String jsonText) {
 /// is non-null. [answer] may be empty (the model generated nothing);
 /// the UI shows its own "no reply" message then.
 class RustChatResult {
-  const RustChatResult({this.answer, this.error});
-  const RustChatResult.failure(String message) : answer = null, error = message;
+  const RustChatResult({this.answer, this.error, this.samplingApplied});
+  const RustChatResult.failure(String message)
+    : answer = null,
+      error = message,
+      samplingApplied = null;
 
   final String? answer;
   final String? error;
 
+  /// Whether the reply controls were actually applied: true
+  /// when `mmte_chat_with_sampling_json` ran, false when an
+  /// older engine without that symbol answered with its fixed
+  /// defaults instead, null when unknown (plain chat / parse).
+  /// The UI must never claim controls applied when this is
+  /// false.
+  final bool? samplingApplied;
+
   bool get ok => error == null;
 }
+
+/// Reply controls for text Q&A (`mmte_chat_with_sampling_json`
+/// options). The defaults are exactly the fixed
+/// `mmte_chat_json` behaviour — temperature 0.7, top-k 40,
+/// top-p 1.0 (off), repetition penalty 1.0 (off) — so an
+/// untouched control panel answers exactly as before.
+class ChatSamplingOptions {
+  const ChatSamplingOptions({
+    this.temperature = 0.7,
+    this.topK = 40,
+    this.topP = 1.0,
+    this.repetitionPenalty = 1.0,
+    this.tokens,
+    this.seed,
+  });
+
+  /// The untouched defaults (see class doc).
+  static const defaults = ChatSamplingOptions();
+
+  /// 0 = most predictable, higher = more varied.
+  final double temperature;
+
+  /// Keep only the k likeliest next tokens; 0 = off.
+  final int topK;
+
+  /// Nucleus cutoff 0..1; 1.0 = off.
+  final double topP;
+
+  /// Penalize repeating tokens; 1.0 = off.
+  final double repetitionPenalty;
+
+  /// Optional reply length cap / seed (not exposed in the UI;
+  /// null = engine default).
+  final int? tokens;
+  final int? seed;
+
+  bool get isDefault => this == defaults;
+
+  ChatSamplingOptions copyWith({
+    double? temperature,
+    int? topK,
+    double? topP,
+    double? repetitionPenalty,
+    int? tokens,
+    int? seed,
+  }) => ChatSamplingOptions(
+    temperature: temperature ?? this.temperature,
+    topK: topK ?? this.topK,
+    topP: topP ?? this.topP,
+    repetitionPenalty: repetitionPenalty ?? this.repetitionPenalty,
+    tokens: tokens ?? this.tokens,
+    seed: seed ?? this.seed,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      other is ChatSamplingOptions &&
+      other.temperature == temperature &&
+      other.topK == topK &&
+      other.topP == topP &&
+      other.repetitionPenalty == repetitionPenalty &&
+      other.tokens == tokens &&
+      other.seed == seed;
+
+  @override
+  int get hashCode =>
+      Object.hash(temperature, topK, topP, repetitionPenalty, tokens, seed);
+}
+
+/// Encode [options] as the `options_json` argument of
+/// `mmte_chat_with_sampling_json`:
+/// `{"temperature":0.7,"top_k":40,"top_p":1.0,
+/// "repetition_penalty":1.0}` plus `tokens`/`seed` only when
+/// set. Pure, unit-testable.
+String encodeChatSamplingOptions(ChatSamplingOptions options) => jsonEncode({
+  'temperature': options.temperature,
+  'top_k': options.topK,
+  'top_p': options.topP,
+  'repetition_penalty': options.repetitionPenalty,
+  if (options.tokens != null) 'tokens': options.tokens,
+  if (options.seed != null) 'seed': options.seed,
+});
 
 /// Parse the JSON reply from `mmte_chat_json`
 /// (`{"answer": "..."}` or `{"error": "..."}`). Malformed replies
@@ -2794,6 +2911,81 @@ class RustEvaluateOutputMetrics {
   final double? r2;
 }
 
+/// Drift of one feature column, reference (training) CSV vs
+/// evaluated CSV, from `mmte_evaluate_json`'s `drift` object.
+/// [psi] is the population stability index over
+/// reference-quantile bins (0 = identical distribution);
+/// [meanShiftStd] is the mean shift in reference-std units,
+/// null when the reference column is constant but the eval
+/// mean moved (unbounded in std units — the engine reports
+/// JSON `null`, never NaN).
+class RustEvaluateDriftFeature {
+  const RustEvaluateDriftFeature({
+    required this.name,
+    required this.referenceMean,
+    required this.referenceStd,
+    required this.evalMean,
+    required this.evalStd,
+    required this.meanShift,
+    required this.psi,
+    this.index,
+    this.meanShiftStd,
+    this.level,
+  });
+
+  /// Zero-based column index in model feature order, when the
+  /// engine sent it.
+  final int? index;
+  final String name;
+  final double referenceMean;
+  final double referenceStd;
+  final double evalMean;
+  final double evalStd;
+
+  /// `evalMean - referenceMean`, raw feature units.
+  final double meanShift;
+
+  /// Mean shift in reference-std units; null = unbounded
+  /// (constant reference, moved eval mean).
+  final double? meanShiftStd;
+
+  /// Population stability index; >= 0, growing with shift.
+  final double psi;
+
+  /// Engine band name (`stable`/`moderate`/`significant`),
+  /// when sent. A heuristic rule of thumb, not a test.
+  final String? level;
+}
+
+/// Feature drift of the evaluated CSV against a reference CSV
+/// (usually held-out data vs the training data). [features]
+/// is sorted by PSI descending, as the engine sends it.
+class RustEvaluateDrift {
+  const RustEvaluateDrift({
+    required this.referenceRows,
+    required this.evalRows,
+    required this.features,
+    this.bins,
+    this.maxPsi,
+    this.psiThresholds,
+  });
+
+  final int referenceRows;
+  final int evalRows;
+
+  /// PSI quantile bins requested, when sent.
+  final int? bins;
+
+  /// Largest per-feature PSI, when sent.
+  final double? maxPsi;
+
+  /// The engine's heuristic-band wording, when sent.
+  final String? psiThresholds;
+
+  /// Per-feature drift, PSI descending.
+  final List<RustEvaluateDriftFeature> features;
+}
+
 /// Result of one evaluate run (`mmte_evaluate_json`): metrics
 /// for a trained tabular model on a labelled CSV. The metrics
 /// describe exactly the CSV that was passed in — whether that
@@ -2827,6 +3019,7 @@ class RustEvaluateResult {
     this.mae,
     this.rmse,
     this.r2,
+    this.drift,
   }) : error = null;
 
   const RustEvaluateResult.failure(String message)
@@ -2853,6 +3046,7 @@ class RustEvaluateResult {
       mae = null,
       rmse = null,
       r2 = null,
+      drift = null,
       error = message;
 
   /// `classification` or `regression`.
@@ -2916,6 +3110,11 @@ class RustEvaluateResult {
   final double? rmse;
   final double? r2;
 
+  /// Feature drift vs the reference CSV, present only when a
+  /// `reference_csv` was passed (held-out evaluate passes the
+  /// training CSV). Null on in-sample runs and older replies.
+  final RustEvaluateDrift? drift;
+
   final String? error;
 
   bool get isEnsemble => kind == 'ensemble';
@@ -2926,14 +3125,23 @@ class RustEvaluateResult {
 /// Encode one `mmte_evaluate_json` request:
 /// `{"model_json":"...","csv":"x1,x2,label\n...",
 /// "label":"label"}` — explain's request shape minus
-/// repeats/seed, so payload building is shared. Pure,
+/// repeats/seed, so payload building is shared. A non-empty
+/// [referenceCsv] adds `"reference_csv"` (drift reference,
+/// e.g. the training CSV when [csv] is held out). Pure,
 /// unit-testable.
 String encodeEvaluateRequest({
   required String modelJson,
   required String csv,
   required String label,
+  String? referenceCsv,
 }) {
-  return jsonEncode({'model_json': modelJson, 'csv': csv, 'label': label});
+  return jsonEncode({
+    'model_json': modelJson,
+    'csv': csv,
+    'label': label,
+    if (referenceCsv != null && referenceCsv.trim().isNotEmpty)
+      'reference_csv': referenceCsv,
+  });
 }
 
 /// Encode one ensemble evaluate request for
@@ -2946,11 +3154,14 @@ String encodeEnsembleEvaluateRequest({
   required Uint8List ggufBytes,
   required String csv,
   required String label,
+  String? referenceCsv,
 }) {
   return jsonEncode({
     'model_gguf_base64': base64Encode(ggufBytes),
     'csv': csv,
     'label': label,
+    if (referenceCsv != null && referenceCsv.trim().isNotEmpty)
+      'reference_csv': referenceCsv,
   });
 }
 
@@ -2959,6 +3170,92 @@ double? _evaluateOptNumber(Object? value) =>
 
 bool _evaluateIsOptNumber(Object? value) =>
     value == null || (value is num && value.isFinite);
+
+/// Parse the optional `drift` object of an evaluate reply.
+/// Absent/null is fine (in-sample run, older engine) and
+/// returns `(null, true)`; present-but-wrong-shape returns
+/// `(null, false)` so the caller reports a malformed reply
+/// instead of showing half-parsed drift. Features come back
+/// sorted by PSI descending (the engine already sorts; this
+/// keeps the UI order honest for any reply).
+(RustEvaluateDrift?, bool) _parseEvaluateDrift(Object? raw) {
+  if (raw == null) return (null, true);
+  if (raw is! Map<String, dynamic>) return (null, false);
+  bool isCount(Object? v, int min) =>
+      v is num && v.isFinite && v >= min && v % 1 == 0;
+  final referenceRows = raw['reference_rows'];
+  final evalRows = raw['eval_rows'];
+  final bins = raw['bins'];
+  final thresholds = raw['psi_thresholds'];
+  if (!isCount(referenceRows, 1) ||
+      !isCount(evalRows, 1) ||
+      (bins != null && !isCount(bins, 1)) ||
+      !_evaluateIsOptNumber(raw['max_psi']) ||
+      (thresholds != null && thresholds is! String)) {
+    return (null, false);
+  }
+  final featuresRaw = raw['features'];
+  if (featuresRaw is! List) return (null, false);
+  bool isNumber(Object? v) => v is num && v.isFinite;
+  final features = <RustEvaluateDriftFeature>[];
+  for (final entry in featuresRaw) {
+    if (entry is! Map<String, dynamic>) return (null, false);
+    final name = entry['name'];
+    final index = entry['index'];
+    final level = entry['level'];
+    // Engine field is mean_shift_std_units; accept the shorter
+    // alias too, validating whichever is present.
+    final shiftStd = entry.containsKey('mean_shift_std_units')
+        ? entry['mean_shift_std_units']
+        : entry['mean_shift_std'];
+    if (name is! String ||
+        name.isEmpty ||
+        (index != null && !isCount(index, 0)) ||
+        (level != null && level is! String) ||
+        !isNumber(entry['reference_mean']) ||
+        !isNumber(entry['reference_std']) ||
+        (entry['reference_std'] as num) < 0 ||
+        !isNumber(entry['eval_mean']) ||
+        !isNumber(entry['eval_std']) ||
+        (entry['eval_std'] as num) < 0 ||
+        !isNumber(entry['mean_shift']) ||
+        !_evaluateIsOptNumber(shiftStd) ||
+        !isNumber(entry['psi']) ||
+        (entry['psi'] as num) < 0) {
+      return (null, false);
+    }
+    features.add(
+      RustEvaluateDriftFeature(
+        index: index is num ? index.toInt() : null,
+        name: name,
+        referenceMean: (entry['reference_mean'] as num).toDouble(),
+        referenceStd: (entry['reference_std'] as num).toDouble(),
+        evalMean: (entry['eval_mean'] as num).toDouble(),
+        evalStd: (entry['eval_std'] as num).toDouble(),
+        meanShift: (entry['mean_shift'] as num).toDouble(),
+        meanShiftStd: _evaluateOptNumber(shiftStd),
+        psi: (entry['psi'] as num).toDouble(),
+        level: level is String ? level : null,
+      ),
+    );
+  }
+  features.sort((a, b) {
+    final byPsi = b.psi.compareTo(a.psi);
+    if (byPsi != 0) return byPsi;
+    return (a.index ?? 0).compareTo(b.index ?? 0);
+  });
+  return (
+    RustEvaluateDrift(
+      referenceRows: (referenceRows as num).toInt(),
+      evalRows: (evalRows as num).toInt(),
+      bins: bins is num ? bins.toInt() : null,
+      maxPsi: _evaluateOptNumber(raw['max_psi']),
+      psiThresholds: thresholds is String ? thresholds : null,
+      features: features,
+    ),
+    true,
+  );
+}
 
 /// Parse the JSON reply from `mmte_evaluate_json`:
 /// `{"ok":true,"kind":"mlp"|"ensemble","members":n,
@@ -3014,6 +3311,8 @@ RustEvaluateResult parseRustEvaluateReply(String jsonText) {
     }
   }
   final labelColumn = decoded['label_column'];
+  final (drift, driftOk) = _parseEvaluateDrift(decoded['drift']);
+  if (!driftOk) return malformed;
 
   if (task == 'classification') {
     final metrics = decoded['classification'];
@@ -3162,6 +3461,7 @@ RustEvaluateResult parseRustEvaluateReply(String jsonText) {
       calibrationBins: calibrationBins,
       perClass: perClass,
       confusion: confusion,
+      drift: drift,
     );
   }
 
@@ -3213,6 +3513,7 @@ RustEvaluateResult parseRustEvaluateReply(String jsonText) {
     mae: mae.toDouble(),
     rmse: rmse.toDouble(),
     r2: _evaluateOptNumber(metrics['r2']),
+    drift: drift,
   );
 }
 
@@ -3269,9 +3570,33 @@ abstract interface class ChatEngine {
   RustChatResult chat(Uint8List modelBytes, String question);
 }
 
+/// A [ChatEngine] that can also apply reply controls
+/// ([ChatSamplingOptions]) through
+/// `mmte_chat_with_sampling_json`. Separate from [ChatEngine]
+/// so existing engines/fakes keep working unchanged: the Bot
+/// page checks for this interface, and an engine without it
+/// (or with [canChatWithSampling] false — an older native
+/// build without the symbol) answers with fixed defaults and
+/// the UI says the controls need a newer engine, never
+/// pretending they applied.
+abstract interface class SamplingChatEngine implements ChatEngine {
+  /// True when this build carries
+  /// `mmte_chat_with_sampling_json`.
+  bool get canChatWithSampling;
+
+  /// Answer [question] applying [options]. When the symbol is
+  /// missing this falls back to [chat] and the result's
+  /// `samplingApplied` is false.
+  RustChatResult chatWithSampling(
+    Uint8List modelBytes,
+    String question,
+    ChatSamplingOptions options,
+  );
+}
+
 class RustEngine
     implements
-        ChatEngine,
+        SamplingChatEngine,
         TextTrainEngine,
         ImageEngine,
         AudioEngine,
@@ -3301,6 +3626,7 @@ class RustEngine
     this._explain,
     this._explainEnsemble,
     this._evaluate,
+    this._chatWithSampling,
   ]);
 
   final _PredictNative _predict;
@@ -3397,6 +3723,12 @@ class RustEngine
   /// explains evaluate needs a newer build). One symbol
   /// scores single models and ensemble bundles alike.
   final _EvaluateNative? _evaluate;
+
+  /// Sampling chat entry point; null when the loaded library
+  /// predates `mmte_chat_with_sampling_json` (plain chat still
+  /// works then, with fixed defaults; the Bot page says reply
+  /// controls need a newer build).
+  final _ChatWithSamplingDart? _chatWithSampling;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -3637,6 +3969,17 @@ class RustEngine
           } catch (_) {
             evaluateFn = null;
           }
+          // Optional: reply controls. Looked up on its own so an
+          // older library without it still chats with defaults.
+          _ChatWithSamplingDart? chatWithSamplingFn;
+          try {
+            chatWithSamplingFn = lib
+                .lookupFunction<_ChatWithSamplingNative, _ChatWithSamplingDart>(
+                  'mmte_chat_with_sampling_json',
+                );
+          } catch (_) {
+            chatWithSamplingFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -3660,6 +4003,7 @@ class RustEngine
             explainFn,
             explainEnsembleFn,
             evaluateFn,
+            chatWithSamplingFn,
           );
           return _cached;
         } catch (_) {
@@ -3823,6 +4167,61 @@ class RustEngine
       return const RustChatResult.failure('Rust engine chat call failed');
     } finally {
       if (questionPtr != null) calloc.free(questionPtr);
+    }
+  }
+
+  /// True when this build can apply reply controls
+  /// (`mmte_chat_with_sampling_json` present).
+  @override
+  bool get canChatWithSampling =>
+      _chatWithSampling != null && _modelInfo != null;
+
+  /// Answer [question] applying [options] via
+  /// `mmte_chat_with_sampling_json`. An older build without
+  /// that symbol falls back to [chat] (fixed defaults) and
+  /// marks `samplingApplied: false` so the UI can say the
+  /// controls were not applied — never faked.
+  @override
+  RustChatResult chatWithSampling(
+    Uint8List modelBytes,
+    String question,
+    ChatSamplingOptions options,
+  ) {
+    final chatFn = _chatWithSampling;
+    if (chatFn == null) {
+      final fallback = chat(modelBytes, question);
+      return RustChatResult(
+        answer: fallback.answer,
+        error: fallback.error,
+        samplingApplied: false,
+      );
+    }
+    if (modelBytes.isEmpty) {
+      return const RustChatResult.failure('text model file is empty');
+    }
+    Pointer<Utf8>? questionPtr;
+    Pointer<Utf8>? optionsPtr;
+    try {
+      questionPtr = question.toNativeUtf8();
+      optionsPtr = encodeChatSamplingOptions(options).toNativeUtf8();
+      final reply = _callWithModelBytes(
+        modelBytes,
+        (bytes, len) => chatFn(bytes, len, questionPtr!, optionsPtr!),
+      );
+      if (reply == null) {
+        return const RustChatResult.failure('Rust engine chat call failed');
+      }
+      final parsed = parseRustChatReply(reply);
+      return RustChatResult(
+        answer: parsed.answer,
+        error: parsed.error,
+        samplingApplied: parsed.ok,
+      );
+    } catch (_) {
+      return const RustChatResult.failure('Rust engine chat call failed');
+    } finally {
+      if (questionPtr != null) calloc.free(questionPtr);
+      if (optionsPtr != null) calloc.free(optionsPtr);
     }
   }
 

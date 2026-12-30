@@ -5,6 +5,8 @@
 /// ensemble training, permutation-importance explain (single
 /// model and averaged ensemble bundle) and model evaluation
 /// on the loaded training CSV (labelled in-sample in the UI)
+/// or on a picked held-out CSV (honest estimate, with feature
+/// drift vs the training CSV as reference)
 /// through the Rust engine (`mmte_tune_json`, `mmte_cv_json`,
 /// `mmte_train_ensemble_json`, `mmte_explain_json`,
 /// `mmte_explain_ensemble_json`, `mmte_evaluate_json`); Text Q&A mode trains a tiny GPT through the
@@ -20,7 +22,9 @@
 /// Bot chats with the active model: bundled sample, imported JSON, or the
 /// model just trained on the Train page (MLP feature Q&A, pure Dart with
 /// optional Rust prediction). It can also pick a GGUF text model and do
-/// free-text Q&A through the Rust engine (`mmte_chat_json`), or a GGUF
+/// free-text Q&A through the Rust engine (`mmte_chat_json`, with
+/// reply controls via `mmte_chat_with_sampling_json` when the
+/// engine build carries it), or a GGUF
 /// image model and predict picked images (`mmte_predict_image_json`),
 /// or a GGUF audio model and predict picked .wav files
 /// (`mmte_predict_audio_json`), or a GGUF forecast model and
@@ -161,6 +165,303 @@ void main() {
   );
 }
 
+/// App theme (light/dark from the same teal seed): rounded
+/// cards/inputs/buttons, 48dp minimum touch targets, and
+/// colour-scheme roles throughout — no hard-coded white/black
+/// surfaces, so both modes keep readable contrast.
+ThemeData _appTheme(Brightness brightness) {
+  final scheme = ColorScheme.fromSeed(
+    seedColor: Colors.teal,
+    brightness: brightness,
+  );
+  final buttonShape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(12),
+  );
+  final buttonStyle = ButtonStyle(
+    minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+    padding: const WidgetStatePropertyAll(
+      EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+    ),
+    shape: WidgetStatePropertyAll(buttonShape),
+    tapTargetSize: MaterialTapTargetSize.padded,
+  );
+  return ThemeData(
+    colorScheme: scheme,
+    useMaterial3: true,
+    scaffoldBackgroundColor: scheme.surface,
+    appBarTheme: AppBarTheme(
+      backgroundColor: scheme.surface,
+      foregroundColor: scheme.onSurface,
+      surfaceTintColor: scheme.surfaceTint,
+      elevation: 0,
+      scrolledUnderElevation: 1,
+    ),
+    cardTheme: CardThemeData(
+      color: scheme.surfaceContainerLow,
+      elevation: 0,
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: scheme.surfaceContainerLowest,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      labelStyle: TextStyle(color: scheme.onSurfaceVariant),
+      hintStyle: TextStyle(color: scheme.onSurfaceVariant),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: scheme.outline),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: scheme.outline),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: scheme.primary, width: 2),
+      ),
+      errorBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: BorderSide(color: scheme.error),
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(style: buttonStyle),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: buttonStyle.copyWith(
+        side: WidgetStatePropertyAll(BorderSide(color: scheme.outline)),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(style: buttonStyle),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: ButtonStyle(
+        minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+        shape: WidgetStatePropertyAll(buttonShape),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
+    ),
+    chipTheme: ChipThemeData(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: scheme.surfaceContainer,
+      indicatorColor: scheme.secondaryContainer,
+      height: 68,
+      labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+    ),
+    navigationRailTheme: NavigationRailThemeData(
+      backgroundColor: scheme.surfaceContainerLow,
+      indicatorColor: scheme.secondaryContainer,
+      minWidth: 80,
+    ),
+    dividerTheme: DividerThemeData(
+      color: scheme.outlineVariant,
+      thickness: 1,
+      space: 1,
+    ),
+    listTileTheme: ListTileThemeData(
+      minTileHeight: 56,
+      iconColor: scheme.onSurfaceVariant,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ),
+    expansionTileTheme: ExpansionTileThemeData(
+      backgroundColor: scheme.surfaceContainerLow,
+      collapsedBackgroundColor: scheme.surfaceContainerLow,
+      iconColor: scheme.primary,
+      collapsedIconColor: scheme.onSurfaceVariant,
+      tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+      collapsedShape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+    ),
+    sliderTheme: SliderThemeData(
+      activeTrackColor: scheme.primary,
+      inactiveTrackColor: scheme.surfaceContainerHighest,
+      thumbColor: scheme.primary,
+      overlayColor: scheme.primary.withValues(alpha: 0.12),
+      trackHeight: 4,
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: scheme.inverseSurface,
+      contentTextStyle: TextStyle(color: scheme.onInverseSurface),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: scheme.surfaceContainerHigh,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+    ),
+    textTheme: TextTheme(
+      headlineSmall: TextStyle(
+        fontWeight: FontWeight.w700,
+        color: scheme.onSurface,
+      ),
+      titleMedium: TextStyle(
+        fontWeight: FontWeight.w600,
+        color: scheme.onSurface,
+      ),
+      titleSmall: TextStyle(
+        fontWeight: FontWeight.w600,
+        color: scheme.onSurface,
+      ),
+      bodyMedium: TextStyle(height: 1.4, color: scheme.onSurface),
+      bodySmall: TextStyle(height: 1.35, color: scheme.onSurfaceVariant),
+      labelLarge: const TextStyle(fontWeight: FontWeight.w600),
+    ),
+  );
+}
+
+/// Minimum 48dp touch target for key buttons, explicit so it
+/// holds even under a plain test theme.
+const _minTouchStyle = ButtonStyle(
+  minimumSize: WidgetStatePropertyAll(Size(48, 48)),
+  tapTargetSize: MaterialTapTargetSize.padded,
+);
+
+/// Page padding with a comfortable maximum content width on
+/// desktop (content stays ~960dp wide, centred by padding)
+/// and 16dp on phones.
+EdgeInsets _pagePadding(BuildContext context) {
+  final width = MediaQuery.sizeOf(context).width;
+  final horizontal = width > 992 ? (width - 960) / 2 : 16.0;
+  return EdgeInsets.fromLTRB(horizontal, 16, horizontal, 32);
+}
+
+/// Consistent section header: icon in a tonal tile, title,
+/// optional Burmese+English subtitle. Wraps/ellipsizes safely
+/// at phone width.
+class _SectionHeader extends StatelessWidget {
+  const _SectionHeader({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: scheme.secondaryContainer,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Icon(icon, color: scheme.onSecondaryContainer),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(title, style: Theme.of(context).textTheme.headlineSmall),
+              if (subtitle != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  subtitle!,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Compact sub-header inside a page (icon + title).
+class _SubHeader extends StatelessWidget {
+  const _SubHeader({required this.icon, required this.title});
+
+  final IconData icon;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        Icon(icon, size: 20, color: scheme.primary),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+        ),
+      ],
+    );
+  }
+}
+
+/// Empty state: icon + title + hint, centred.
+class _EmptyState extends StatelessWidget {
+  const _EmptyState({
+    required this.icon,
+    required this.title,
+    required this.hint,
+  });
+
+  final IconData icon;
+  final String title;
+  final String hint;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Icon(icon, size: 36, color: scheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              hint,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class MmApp extends StatefulWidget {
   const MmApp({
     super.key,
@@ -297,17 +598,8 @@ class _MmAppState extends State<MmApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Mm AI Train Engine',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.teal,
-          brightness: Brightness.dark,
-        ),
-        useMaterial3: true,
-      ),
+      theme: _appTheme(Brightness.light),
+      darkTheme: _appTheme(Brightness.dark),
       themeMode: _themeMode,
       home: HomePage(
         pickTextFile: widget.pickTextFile,
@@ -667,11 +959,13 @@ class _HomePageState extends State<HomePage> {
                   labelType: NavigationRailLabelType.all,
                   destinations: const [
                     NavigationRailDestination(
-                      icon: Icon(Icons.school),
+                      icon: Icon(Icons.school_outlined),
+                      selectedIcon: Icon(Icons.school),
                       label: Text('Train'),
                     ),
                     NavigationRailDestination(
-                      icon: Icon(Icons.chat_bubble),
+                      icon: Icon(Icons.chat_bubble_outline),
+                      selectedIcon: Icon(Icons.chat_bubble),
                       label: Text('Bot'),
                     ),
                   ],
@@ -689,9 +983,14 @@ class _HomePageState extends State<HomePage> {
               selectedIndex: _index,
               onDestinationSelected: (i) => setState(() => _index = i),
               destinations: const [
-                NavigationDestination(icon: Icon(Icons.school), label: 'Train'),
                 NavigationDestination(
-                  icon: Icon(Icons.chat_bubble),
+                  icon: Icon(Icons.school_outlined),
+                  selectedIcon: Icon(Icons.school),
+                  label: 'Train',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.chat_bubble_outline),
+                  selectedIcon: Icon(Icons.chat_bubble),
                   label: 'Bot',
                 ),
               ],
@@ -948,12 +1247,27 @@ class _TrainPageState extends State<TrainPage> {
   String? _explainError;
 
   // Evaluate state (Rust `mmte_evaluate_json`): metrics for
-  // the just-trained CSV model / ensemble on the current CSV
-  // text — the training data, so the panel labels the numbers
-  // in-sample/optimistic. No Dart fallback.
+  // the just-trained CSV model / ensemble, either on the
+  // current CSV text (the training data — in-sample/
+  // optimistic, labelled as such) or on a picked held-out CSV
+  // (the honest estimate, with drift vs the training CSV as
+  // reference when it is loaded). No Dart fallback.
   bool _evaluateBusy = false;
   RustEvaluateResult? _evaluateResult;
   String? _evaluateError;
+
+  // Picked held-out CSV for evaluate (name + text). Kept
+  // separate from the training CSV above: picking/clearing it
+  // never touches the training data or the trained model.
+  PickedTextFile? _heldOutCsv;
+  bool _heldOutPicking = false;
+
+  // What the last evaluate run scored, for the result panel
+  // label: held-out file name vs training data, and whether a
+  // drift reference was sent.
+  bool _evaluateHeldOut = false;
+  String? _evaluateSourceName;
+  bool _evaluateReferenceSent = false;
 
   // Text Q&A mode state.
   _TrainMode _mode = _TrainMode.csv;
@@ -1198,6 +1512,9 @@ class _TrainPageState extends State<TrainPage> {
       _explainError = null;
       _evaluateResult = null;
       _evaluateError = null;
+      _evaluateHeldOut = false;
+      _evaluateSourceName = null;
+      _evaluateReferenceSent = false;
     });
     try {
       final trainer = Trainer.fromCsv(
@@ -1278,6 +1595,9 @@ class _TrainPageState extends State<TrainPage> {
       _explainError = null;
       _evaluateResult = null;
       _evaluateError = null;
+      _evaluateHeldOut = false;
+      _evaluateSourceName = null;
+      _evaluateReferenceSent = false;
     });
     RustTuneResult result;
     try {
@@ -1532,6 +1852,9 @@ class _TrainPageState extends State<TrainPage> {
       _explainError = null;
       _evaluateResult = null;
       _evaluateError = null;
+      _evaluateHeldOut = false;
+      _evaluateSourceName = null;
+      _evaluateReferenceSent = false;
       _history.clear();
     });
     RustEnsembleResult result;
@@ -1753,15 +2076,68 @@ class _TrainPageState extends State<TrainPage> {
     });
   }
 
+  /// Single model available to evaluate (Dart-trained CSV
+  /// model, or the tune winner's model JSON).
+  String? get _evaluateModelJson =>
+      _trainedModel?.toJsonString() ?? _tuneResult?.modelJson;
+
+  bool get _hasEvaluateModel =>
+      _evaluateModelJson != null || _ensembleResult?.ggufBytes != null;
+
+  /// Drift reference for held-out evaluate: the training CSV,
+  /// automatically, when it is loaded and parses. Null (no
+  /// drift) when there is no usable training CSV — the result
+  /// panel says so instead of faking a drift view.
+  String? get _evaluateReferenceCsv =>
+      (_table != null && _csvController.text.trim().isNotEmpty)
+      ? _csvController.text
+      : null;
+
+  /// Pick a held-out CSV for evaluate. The training CSV and
+  /// trained model are untouched; cancelling changes nothing.
+  Future<void> _pickHeldOutCsv() async {
+    setState(() {
+      _heldOutPicking = true;
+      _evaluateError = null;
+    });
+    final PickedTextFile? picked;
+    try {
+      picked = await widget.pickTextFile(extensions: const ['csv', 'txt']);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _heldOutPicking = false;
+          _evaluateError =
+              'Held-out CSV ရွေးမရပါ။ '
+              'Could not pick held-out CSV file: $e';
+        });
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _heldOutPicking = false;
+      if (picked != null) _heldOutCsv = picked;
+    });
+  }
+
+  void _clearHeldOutCsv() {
+    setState(() => _heldOutCsv = null);
+  }
+
   /// Evaluate model (`mmte_evaluate_json`): metrics for the
   /// just-trained single model (Dart-trained CSV model, or the
-  /// tune winner's model JSON) on the current CSV text + label,
-  /// in a background isolate. That CSV is the training data,
-  /// so the result panel labels the numbers in-sample /
-  /// optimistic — never held-out. No Dart fallback.
-  Future<void> _runEvaluate() async {
-    final modelJson = _trainedModel?.toJsonString() ?? _tuneResult?.modelJson;
-    if (_csvReadyForEvaluate() && modelJson == null) {
+  /// tune winner's model JSON), in a background isolate.
+  /// [heldOut] false scores the current CSV text — the
+  /// training data, labelled in-sample/optimistic, never
+  /// held-out. [heldOut] true scores the picked held-out CSV
+  /// (honest estimate; label column = the current label
+  /// field) with the training CSV as drift reference when it
+  /// is loaded. No Dart fallback.
+  Future<void> _runEvaluate({bool heldOut = false}) async {
+    final modelJson = _evaluateModelJson;
+    if (!_evaluateReady(heldOut: heldOut)) return;
+    if (modelJson == null) {
       setState(
         () => _evaluateError =
             'အရင် Train လုပ်ပါ။ '
@@ -1769,24 +2145,29 @@ class _TrainPageState extends State<TrainPage> {
       );
       return;
     }
-    if (modelJson == null) return; // CSV error already shown
+    final reference = heldOut ? _evaluateReferenceCsv : null;
     await _runEvaluateRequest(
       encodeEvaluateRequest(
         modelJson: modelJson,
-        csv: _csvController.text,
+        csv: heldOut ? _heldOutCsv!.text : _csvController.text,
         label: _labelColumn!,
+        referenceCsv: reference,
       ),
+      heldOut: heldOut,
+      sourceName: heldOut ? _heldOutCsv!.name : null,
+      referenceSent: reference != null,
     );
   }
 
   /// Evaluate the trained ensemble (`mmte_evaluate_json` with
   /// the GGUF bundle): metrics of the bundle's averaged
-  /// predictions (mean class probabilities / mean outputs) on
-  /// the current CSV text + label — never one member's metrics
-  /// posing as the ensemble's. In-sample, like [_runEvaluate].
-  Future<void> _runEnsembleEvaluate() async {
+  /// predictions (mean class probabilities / mean outputs) —
+  /// never one member's metrics posing as the ensemble's.
+  /// In-sample or held-out exactly like [_runEvaluate].
+  Future<void> _runEnsembleEvaluate({bool heldOut = false}) async {
     final bytes = _ensembleResult?.ggufBytes;
-    if (_csvReadyForEvaluate() && bytes == null) {
+    if (!_evaluateReady(heldOut: heldOut)) return;
+    if (bytes == null) {
       setState(
         () => _evaluateError =
             'အရင် Ensemble train လုပ်ပါ။ '
@@ -1794,37 +2175,100 @@ class _TrainPageState extends State<TrainPage> {
       );
       return;
     }
-    if (bytes == null) return; // CSV error already shown
+    final reference = heldOut ? _evaluateReferenceCsv : null;
     await _runEvaluateRequest(
       encodeEnsembleEvaluateRequest(
         ggufBytes: bytes,
-        csv: _csvController.text,
+        csv: heldOut ? _heldOutCsv!.text : _csvController.text,
         label: _labelColumn!,
+        referenceCsv: reference,
       ),
+      heldOut: heldOut,
+      sourceName: heldOut ? _heldOutCsv!.name : null,
+      referenceSent: reference != null,
     );
   }
 
-  /// Shared evaluate preconditions: CSV text + label column
-  /// present. Shows the MY+EN error and returns false when not.
-  bool _csvReadyForEvaluate() {
-    if (_table != null &&
-        _labelColumn != null &&
-        _csvController.text.trim().isNotEmpty) {
-      return true;
+  /// Shared evaluate preconditions. In-sample needs the
+  /// training CSV + label column; held-out needs a picked
+  /// held-out CSV and the current label field (its header must
+  /// carry that label column — the engine checks feature
+  /// columns and class names and errors clearly). Shows the
+  /// MY+EN error and returns false when not ready.
+  bool _evaluateReady({required bool heldOut}) {
+    if (!heldOut) {
+      if (_table != null &&
+          _labelColumn != null &&
+          _csvController.text.trim().isNotEmpty) {
+        return true;
+      }
+      setState(
+        () => _evaluateError =
+            'CSV data အရင် ထည့်ပါ။ '
+            'Paste CSV data (with a header row) first.',
+      );
+      return false;
     }
-    setState(
-      () => _evaluateError =
-          'CSV data အရင် ထည့်ပါ။ '
-          'Paste CSV data (with a header row) first.',
-    );
-    return false;
+    final heldOutCsv = _heldOutCsv;
+    if (heldOutCsv == null) {
+      setState(
+        () => _evaluateError =
+            'Held-out CSV အရင် ရွေးပါ။ '
+            'Pick a held-out CSV first, then evaluate it.',
+      );
+      return false;
+    }
+    final label = _labelColumn;
+    if (label == null || label.trim().isEmpty) {
+      setState(
+        () => _evaluateError =
+            'Label column အရင် ရွေးပါ။ '
+            'Load the training CSV and choose its label column '
+            'first — the held-out CSV uses that same label column.',
+      );
+      return false;
+    }
+    if (heldOutCsv.text.trim().isEmpty) {
+      setState(
+        () => _evaluateError =
+            'Held-out CSV က ဗလာ ဖြစ်နေပါတယ်။ '
+            'The held-out CSV "${heldOutCsv.name}" is empty — '
+            'pick a labelled CSV with a header row.',
+      );
+      return false;
+    }
+    final header = heldOutCsv.text
+        .split('\n')
+        .first
+        .split(',')
+        .map((h) => h.trim().replaceAll('"', ''))
+        .toList();
+    if (!header.contains(label)) {
+      setState(
+        () => _evaluateError =
+            'Held-out CSV မှာ label column "$label" မရှိပါ။ '
+            'The held-out CSV "${heldOutCsv.name}" has no label '
+            'column "$label" (header: ${header.join(', ')}). '
+            'It must use the same label column as the training CSV.',
+      );
+      return false;
+    }
+    return true;
   }
 
-  Future<void> _runEvaluateRequest(String requestJson) async {
+  Future<void> _runEvaluateRequest(
+    String requestJson, {
+    required bool heldOut,
+    required String? sourceName,
+    required bool referenceSent,
+  }) async {
     setState(() {
       _evaluateBusy = true;
       _evaluateResult = null;
       _evaluateError = null;
+      _evaluateHeldOut = heldOut;
+      _evaluateSourceName = sourceName;
+      _evaluateReferenceSent = referenceSent;
     });
     RustEvaluateResult result;
     try {
@@ -2384,19 +2828,18 @@ class _TrainPageState extends State<TrainPage> {
       (sum, c) => sum + c.images.length,
     );
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: _pagePadding(context),
       children: [
-        Text(
-          'Train an image model',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const Text(
-          'အမျိုးအစားတစ်ခုချင်းစီအတွက် ပုံတွေ ရွေးပြီး tiny CNN ကို '
-          'ဒီ device ပေါ်မှာပဲ train ပါ။ '
-          'Trains a tiny CNN on-device — no network, no API key. '
-          'Images become small grayscale squares (colour and aspect '
-          'ratio are not kept), so it suits simple, distinct classes — '
-          'it is not a big vision model.',
+        const _SectionHeader(
+          icon: Icons.image,
+          title: 'Train an image model',
+          subtitle:
+              'အမျိုးအစားတစ်ခုချင်းစီအတွက် ပုံတွေ ရွေးပြီး tiny CNN ကို '
+              'ဒီ device ပေါ်မှာပဲ train ပါ။ '
+              'Trains a tiny CNN on-device — no network, no API key. '
+              'Images become small grayscale squares (colour and aspect '
+              'ratio are not kept), so it suits simple, distinct classes — '
+              'it is not a big vision model.',
         ),
         const SizedBox(height: 12),
         _modeToggle(),
@@ -2868,18 +3311,17 @@ class _TrainPageState extends State<TrainPage> {
     final result = _audioTrainResult;
     final totalFiles = _audioClasses.fold(0, (sum, c) => sum + c.files.length);
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: _pagePadding(context),
       children: [
-        Text(
-          'Train an audio model',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const Text(
-          'အမျိုးအစားတစ်ခုချင်းစီအတွက် .wav အသံဖိုင်တွေ ရွေးပြီး '
-          'ဒီ device ပေါ်မှာပဲ train ပါ။ '
-          'Trains a small audio classifier on-device — no network, '
-          'no API key. Short, distinct .wav clips per class work '
-          'best; it is not a big speech model.',
+        const _SectionHeader(
+          icon: Icons.graphic_eq,
+          title: 'Train an audio model',
+          subtitle:
+              'အမျိုးအစားတစ်ခုချင်းစီအတွက် .wav အသံဖိုင်တွေ ရွေးပြီး '
+              'ဒီ device ပေါ်မှာပဲ train ပါ။ '
+              'Trains a small audio classifier on-device — no network, '
+              'no API key. Short, distinct .wav clips per class work '
+              'best; it is not a big speech model.',
         ),
         const SizedBox(height: 12),
         _modeToggle(),
@@ -3379,18 +3821,17 @@ class _TrainPageState extends State<TrainPage> {
       }
     }
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: _pagePadding(context),
       children: [
-        Text(
-          'Train a forecast model',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const Text(
-          'ကိန်းဂဏန်း အစဉ်လိုက် ထည့်ပြီး နောက်တန်ဖိုးတွေကို '
-          'ဒီ device ပေါ်မှာပဲ ခန့်မှန်းပါ။ '
-          'Paste a series of numbers (e.g. daily sales) and train '
-          'on-device to forecast the next values — no network, '
-          'no API key.',
+        const _SectionHeader(
+          icon: Icons.show_chart,
+          title: 'Train a forecast model',
+          subtitle:
+              'ကိန်းဂဏန်း အစဉ်လိုက် ထည့်ပြီး နောက်တန်ဖိုးတွေကို '
+              'ဒီ device ပေါ်မှာပဲ ခန့်မှန်းပါ။ '
+              'Paste a series of numbers (e.g. daily sales) and train '
+              'on-device to forecast the next values — no network, '
+              'no API key.',
         ),
         const SizedBox(height: 12),
         _modeToggle(),
@@ -3667,16 +4108,15 @@ class _TrainPageState extends State<TrainPage> {
     final data = _qaController.text;
     final lineCount = data.trim().isEmpty ? 0 : data.trim().split('\n').length;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: _pagePadding(context),
       children: [
-        Text(
-          'Train a text Q&A model',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const Text(
-          'မေးခွန်း/အဖြေ ထည့်ပြီး tiny text model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
-          'Trains a tiny text model on-device — no network, no API key. '
-          'Small data, small model: it learns your Q&A, it is not a big LLM.',
+        const _SectionHeader(
+          icon: Icons.forum,
+          title: 'Train a text Q&A model',
+          subtitle:
+              'မေးခွန်း/အဖြေ ထည့်ပြီး tiny text model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
+              'Trains a tiny text model on-device — no network, no API key. '
+              'Small data, small model: it learns your Q&A, it is not a big LLM.',
         ),
         const SizedBox(height: 12),
         _modeToggle(),
@@ -3892,27 +4332,33 @@ class _TrainPageState extends State<TrainPage> {
     if (_mode == _TrainMode.forecast) return _buildForecastTrain(context);
     final last = _history.isEmpty ? null : _history.last;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: _pagePadding(context),
       children: [
-        Text('Train a model', style: Theme.of(context).textTheme.headlineSmall),
-        const Text(
-          'CSV data ထည့်ပြီး model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
-          'Trains on-device — no network, no API key.',
+        const _SectionHeader(
+          icon: Icons.table_chart,
+          title: 'Train a model',
+          subtitle:
+              'CSV data ထည့်ပြီး model ကို ဒီ device ပေါ်မှာပဲ train ပါ။ '
+              'Trains on-device — no network, no API key.',
         ),
         const SizedBox(height: 12),
         _modeToggle(),
-        const SizedBox(height: 12),
+        const SizedBox(height: 16),
+        const _SubHeader(icon: Icons.table_chart, title: 'CSV data'),
+        const SizedBox(height: 8),
         Wrap(
           spacing: 8,
           runSpacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             FilledButton.tonalIcon(
+              style: _minTouchStyle,
               onPressed: _loadSample,
               icon: const Icon(Icons.dataset),
               label: const Text('Load sample CSV'),
             ),
             OutlinedButton.icon(
+              style: _minTouchStyle,
               onPressed: _pickCsv,
               icon: const Icon(Icons.folder_open),
               label: const Text('Pick CSV file'),
@@ -4003,7 +4449,9 @@ class _TrainPageState extends State<TrainPage> {
             _numberField(_modelNameController, 'Model name'),
           ],
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 16),
+        const _SubHeader(icon: Icons.tune, title: 'Training options'),
+        const SizedBox(height: 4),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Tune (search best)'),
@@ -4262,13 +4710,6 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                       ),
                       OutlinedButton.icon(
-                        onPressed: _csvBusy ? null : _runEvaluate,
-                        icon: const Icon(Icons.fact_check),
-                        label: Text(
-                          _evaluateBusy ? 'Evaluating…' : 'Evaluate model',
-                        ),
-                      ),
-                      OutlinedButton.icon(
                         onPressed: _saveTuneGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
@@ -4386,13 +4827,6 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                       ),
                       OutlinedButton.icon(
-                        onPressed: _csvBusy ? null : _runEnsembleEvaluate,
-                        icon: const Icon(Icons.fact_check),
-                        label: Text(
-                          _evaluateBusy ? 'Evaluating…' : 'Evaluate model',
-                        ),
-                      ),
-                      OutlinedButton.icon(
                         onPressed: _saveEnsembleGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
@@ -4502,27 +4936,6 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
-        if (_evaluateBusy) ...[
-          const SizedBox(height: 12),
-          const LinearProgressIndicator(),
-          const SizedBox(height: 8),
-          const Text(
-            'Model ကို တိုင်းနေပါတယ်၊ စောင့်ပါ… '
-            'Evaluating the model — please wait.',
-          ),
-        ],
-        if (_evaluateError != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(
-              _evaluateError!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-          ),
-        if (_evaluateResult != null) ...[
-          const SizedBox(height: 16),
-          _evaluateResultCard(),
-        ],
         if (_history.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
@@ -4581,13 +4994,6 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                       ),
                       OutlinedButton.icon(
-                        onPressed: _csvBusy ? null : _runEvaluate,
-                        icon: const Icon(Icons.fact_check),
-                        label: Text(
-                          _evaluateBusy ? 'Evaluating…' : 'Evaluate model',
-                        ),
-                      ),
-                      OutlinedButton.icon(
                         onPressed: _exportJson,
                         icon: const Icon(Icons.download),
                         label: const Text('Export model JSON'),
@@ -4614,46 +5020,286 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
+        const SizedBox(height: 16),
+        _evaluateSection(),
+        if (_evaluateResult != null) ...[
+          const SizedBox(height: 16),
+          _evaluateResultCard(),
+        ],
       ],
     );
   }
 
-  /// Honest MY+EN card when explain and/or evaluate cannot run
-  /// in this install (no Rust engine, or an older build
-  /// without the symbol): one card naming whichever feature is
-  /// missing, shown once a model exists to explain/evaluate.
-  /// Null when both can run (or no model yet).
+  /// Evaluate section: the two honest choices side by side —
+  /// (a) training data (in-sample, optimistic) and (b) a
+  /// picked held-out CSV (honest estimate, drift vs the
+  /// training CSV as reference). Always shown in CSV mode so
+  /// the feature is findable before training; buttons enable
+  /// once a model exists. Works for the single model and the
+  /// ensemble bundle, each labelled.
+  Widget _evaluateSection() {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final hasSingle = _evaluateModelJson != null;
+    final hasEnsemble = _ensembleResult?.ggufBytes != null;
+    final busy = _csvBusy || _heldOutPicking;
+    final canEvaluate = _evaluateAvailable && !busy;
+    final label = _labelColumn;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const _SectionHeader(
+              icon: Icons.fact_check,
+              title: 'Model evaluation',
+              subtitle:
+                  'Model ကို စစ်ဆေးပါ။ Check the trained model — '
+                  'on its training data, or on new held-out data '
+                  'for an honest estimate.',
+            ),
+            const SizedBox(height: 12),
+            if (!_hasEvaluateModel) ...[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.school, color: scheme.onSurfaceVariant),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'အရင် CSV model train လုပ်ပါ၊ ပြီးမှ ဒီမှာ '
+                      'evaluate လုပ်နိုင်ပါတယ်။ Held-out CSV ကိုတော့ '
+                      'အရင် ရွေးထားနိုင်ပါတယ်။\n'
+                      'Train a CSV model first, then evaluate it '
+                      'here. You can pick the held-out CSV ahead '
+                      'of time.',
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (!_evaluateAvailable && _hasEvaluateModel) ...[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.memory, color: scheme.onSurfaceVariant),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Evaluate model ရန် Rust engine build '
+                      'လိုပါတယ်။ ဒီ install မှာ Rust engine '
+                      'မပါသေးလို့ metrics မရသေးပါ — Train / Bot '
+                      'ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+                      'Evaluate model needs the Rust engine '
+                      'build, which is not in this install yet. '
+                      'Train and Bot still work.',
+                      style: theme.textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+            ],
+            const _SubHeader(
+              icon: Icons.dataset,
+              title: 'Training data (in-sample)',
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Training data ပေါ်မှာပဲ တိုင်းတာပါ — model က '
+              'မြင်ပြီးသားမို့ အမှတ်တွေ ပိုကောင်းနေနိုင်ပါတယ် '
+              '(optimistic)။\n'
+              'Scores the loaded training CSV. The model has '
+              'already seen it, so numbers are optimistic.',
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (hasSingle)
+                  OutlinedButton.icon(
+                    style: _minTouchStyle,
+                    onPressed: canEvaluate ? () => _runEvaluate() : null,
+                    icon: const Icon(Icons.fact_check),
+                    label: Text(
+                      _evaluateBusy
+                          ? 'Evaluating…'
+                          : 'Evaluate on training data',
+                    ),
+                  ),
+                if (hasEnsemble)
+                  OutlinedButton.icon(
+                    style: _minTouchStyle,
+                    onPressed: canEvaluate
+                        ? () => _runEnsembleEvaluate()
+                        : null,
+                    icon: const Icon(Icons.groups),
+                    label: Text(
+                      _evaluateBusy
+                          ? 'Evaluating…'
+                          : 'Evaluate ensemble on training data',
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            const _SubHeader(
+              icon: Icons.new_releases,
+              title: 'Held-out CSV (honest estimate)',
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Model မမြင်ဖူးသေးတဲ့ labelled CSV အသစ်နဲ့ '
+              'တိုင်းတာပါ — အမှန်ဆုံး အမှတ်ပါ။ Label column က '
+              'အပေါ်က label field အတိုင်းပဲ သုံးပါတယ်'
+              '${label == null ? '' : ' ("$label")'}။ Training '
+              'CSV ရှိရင် feature drift ကိုပါ အလိုအလျောက် '
+              'ပြပေးပါတယ်။\n'
+              'Scores a new labelled CSV the model has not '
+              'seen — the honest estimate. The label column is '
+              'the current label field'
+              '${label == null ? '' : ' ("$label")'}. Feature '
+              'drift vs the training CSV is shown automatically '
+              'when the training CSV is loaded.',
+              style: theme.textTheme.bodySmall,
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilledButton.tonalIcon(
+                  style: _minTouchStyle,
+                  onPressed: busy ? null : _pickHeldOutCsv,
+                  icon: const Icon(Icons.folder_open),
+                  label: Text(
+                    _heldOutPicking
+                        ? 'Picking…'
+                        : _heldOutCsv == null
+                        ? 'Pick held-out CSV'
+                        : 'Replace held-out CSV',
+                  ),
+                ),
+                if (_heldOutCsv != null) ...[
+                  Chip(
+                    avatar: const Icon(Icons.description, size: 18),
+                    label: Text(
+                      _heldOutCsv!.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  TextButton.icon(
+                    style: _minTouchStyle,
+                    onPressed: busy ? null : _clearHeldOutCsv,
+                    icon: const Icon(Icons.clear),
+                    label: const Text('Clear'),
+                  ),
+                ],
+              ],
+            ),
+            if (_heldOutCsv == null) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Held-out CSV မရွေးရသေးပါ။ '
+                'No held-out CSV picked yet.',
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (hasSingle)
+                  FilledButton.icon(
+                    style: _minTouchStyle,
+                    onPressed: (canEvaluate && _heldOutCsv != null)
+                        ? () => _runEvaluate(heldOut: true)
+                        : null,
+                    icon: const Icon(Icons.fact_check),
+                    label: Text(
+                      _evaluateBusy ? 'Evaluating…' : 'Evaluate held-out CSV',
+                    ),
+                  ),
+                if (hasEnsemble)
+                  FilledButton.icon(
+                    style: _minTouchStyle,
+                    onPressed: (canEvaluate && _heldOutCsv != null)
+                        ? () => _runEnsembleEvaluate(heldOut: true)
+                        : null,
+                    icon: const Icon(Icons.groups),
+                    label: Text(
+                      _evaluateBusy
+                          ? 'Evaluating…'
+                          : 'Evaluate ensemble on held-out CSV',
+                    ),
+                  ),
+              ],
+            ),
+            if (_evaluateBusy) ...[
+              const SizedBox(height: 12),
+              const LinearProgressIndicator(),
+              const SizedBox(height: 8),
+              const Text(
+                'Model ကို တိုင်းနေပါတယ်၊ စောင့်ပါ… '
+                'Evaluating the model — please wait.',
+              ),
+            ],
+            if (_evaluateError != null) ...[
+              const SizedBox(height: 12),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.error_outline, color: scheme.error),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _evaluateError!,
+                      style: TextStyle(color: scheme.error),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// PSI heuristic band: <0.1 small, 0.1–0.25 moderate,
+  /// >0.25 large. A rule of thumb, not a guarantee — the
+  /// panel labels it heuristic wherever it appears.
+  String _psiBand(double psi) =>
+      psi < 0.1 ? 'small' : (psi <= 0.25 ? 'moderate' : 'large');
+
+  /// Honest MY+EN card when explain cannot run in this
+  /// install (no Rust engine, or an older build without the
+  /// symbol), shown once a model exists to explain. Evaluate
+  /// carries its own unavailable note in its section. Null
+  /// when explain can run (or no model yet).
   Widget? _explainEvaluateUnavailableCard() {
     final singlePresent = _trainedModel != null || _tuneResult != null;
     final explainMissing =
         (singlePresent && !_explainAvailable) ||
         (_ensembleResult != null && !_ensembleExplainAvailable);
-    final evaluateMissing =
-        (singlePresent || _ensembleResult != null) && !_evaluateAvailable;
-    if (!explainMissing && !evaluateMissing) return null;
-    final parts = <String>[];
-    if (explainMissing) {
-      parts.add(
-        'Explain features ရန် Rust engine build လိုပါတယ်။ '
-        'ဒီ install မှာ Rust engine မပါသေးလို့ feature '
-        'importance မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
-        'Explain features needs the Rust engine build, '
-        'which is not in this install yet. '
-        'Train and Bot still work.'
-        '${_ensembleResult != null && !_ensembleExplainAvailable ? ' Ensemble explain needs the newer ensemble-explain build.' : ''}',
-      );
-    }
-    if (evaluateMissing) {
-      parts.add(
-        'Evaluate model ရန် Rust engine build လိုပါတယ်။ '
-        'ဒီ install မှာ Rust engine မပါသေးလို့ metrics '
-        'မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
-        'Evaluate model needs the Rust engine build, '
-        'which is not in this install yet. '
-        'Train and Bot still work.',
-      );
-    }
-    return _rustUnavailableCard(parts.join('\n'));
+    if (!explainMissing) return null;
+    return _rustUnavailableCard(
+      'Explain features ရန် Rust engine build လိုပါတယ်။ '
+      'ဒီ install မှာ Rust engine မပါသေးလို့ feature '
+      'importance မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+      'Explain features needs the Rust engine build, '
+      'which is not in this install yet. '
+      'Train and Bot still work.'
+      '${_ensembleResult != null && !_ensembleExplainAvailable ? ' Ensemble explain needs the newer ensemble-explain build.' : ''}',
+    );
   }
 
   /// Metric value for the evaluate panel: 4 decimals, or `n/a`
@@ -4662,36 +5308,75 @@ class _TrainPageState extends State<TrainPage> {
   String _fmtMetric(double? value) =>
       value == null ? 'n/a' : value.toStringAsFixed(4);
 
-  /// Evaluate results panel. The numbers score the training
-  /// CSV currently loaded, so the in-sample/optimistic label
-  /// sits directly under the title, before any metric. Every
-  /// row wraps or ellipsizes — no overflow at phone width.
+  /// Drift features PSI-descending (parser already sorts;
+  /// re-sorted here so directly-constructed results render
+  /// in the same honest order).
+  List<RustEvaluateDriftFeature> _sortedDriftFeatures(RustEvaluateDrift drift) {
+    final features = [...drift.features];
+    features.sort((a, b) {
+      final byPsi = b.psi.compareTo(a.psi);
+      if (byPsi != 0) return byPsi;
+      return (a.index ?? 0).compareTo(b.index ?? 0);
+    });
+    return features;
+  }
+
+  /// Evaluate results panel. The label naming which data was
+  /// scored — training data (in-sample/optimistic) or the
+  /// held-out file (honest estimate) — sits directly under
+  /// the title, before any metric. Drift vs the training CSV
+  /// follows the metrics when present. Every row wraps or
+  /// ellipsizes — no overflow at phone width.
   Widget _evaluateResultCard() {
     final result = _evaluateResult!;
     final theme = Theme.of(context);
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              'Evaluation (training data)',
-              style: theme.textTheme.titleMedium,
+            Row(
+              children: [
+                Icon(
+                  _evaluateHeldOut ? Icons.new_releases : Icons.dataset,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _evaluateHeldOut
+                        ? 'Evaluation (held-out data)'
+                        : 'Evaluation (training data)',
+                    style: theme.textTheme.titleMedium,
+                  ),
+                ),
+              ],
             ),
             if (result.isEnsemble)
               Text('Ensemble · ${result.members} members averaged'),
             const SizedBox(height: 4),
-            const Text(
-              'Training data ပေါ်မှာပဲ တိုင်းထားတာပါ (in-sample) — '
-              'model က ဒီ data ကို မြင်ပြီးသားမို့ အမှတ်တွေ '
-              'ပိုကောင်းနေနိုင်ပါတယ်၊ held-out မဟုတ်ပါ။\n'
-              'In-sample: scored on the training data currently '
-              'loaded. The model has already seen this data, so '
-              'these numbers are optimistic — not held-out. '
-              'Cross-validation or new data gives an honest '
-              'estimate.',
-            ),
+            if (_evaluateHeldOut)
+              Text(
+                'Held-out data "${_evaluateSourceName ?? 'held-out CSV'}" '
+                'ပေါ်မှာ တိုင်းထားတာပါ — model မမြင်ဖူးသေးတဲ့ '
+                'data မို့ အမှန်ဆုံး အမှတ်ပါ။\n'
+                'Held-out: scored on '
+                '"${_evaluateSourceName ?? 'held-out CSV'}", data '
+                'the model was not trained on — the honest '
+                'estimate.',
+              )
+            else
+              const Text(
+                'Training data ပေါ်မှာပဲ တိုင်းထားတာပါ (in-sample) — '
+                'model က ဒီ data ကို မြင်ပြီးသားမို့ အမှတ်တွေ '
+                'ပိုကောင်းနေနိုင်ပါတယ်၊ held-out မဟုတ်ပါ။\n'
+                'In-sample: scored on the training data currently '
+                'loaded. The model has already seen this data, so '
+                'these numbers are optimistic — not held-out. '
+                'Cross-validation or new data gives an honest '
+                'estimate.',
+              ),
             const SizedBox(height: 8),
             Text(
               '${result.rows} rows'
@@ -4802,6 +5487,105 @@ class _TrainPageState extends State<TrainPage> {
                   'R² ${_fmtMetric(output.r2)}',
                 ),
             ],
+            if (result.drift != null) ...[
+              const SizedBox(height: 16),
+              const Divider(),
+              const SizedBox(height: 12),
+              const _SubHeader(
+                icon: Icons.compare_arrows,
+                title: 'Feature drift vs training data',
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Training data (reference ${result.drift!.referenceRows} '
+                'rows) နဲ့ ဒီ data (${result.drift!.evalRows} rows) '
+                'ကို နှိုင်းထားတာပါ။ PSI က heuristic အဆင့်ပဲ '
+                'ဖြစ်ပါတယ် — အာမခံချက် မဟုတ်ပါ။\n'
+                'Compared with the training data (reference '
+                '${result.drift!.referenceRows} rows vs '
+                '${result.drift!.evalRows} evaluated rows). PSI '
+                'bands are a heuristic rule of thumb — small '
+                '<0.1, moderate 0.1–0.25, large >0.25 — not a '
+                'guarantee or a statistical test.',
+                style: theme.textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+              for (final feature in _sortedDriftFeatures(result.drift!))
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              feature.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              'PSI ${_fmtMetric(feature.psi)} · '
+                              '${_psiBand(feature.psi)} (heuristic)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.right,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Wrap(
+                        spacing: 16,
+                        runSpacing: 2,
+                        children: [
+                          Text(
+                            'mean shift '
+                            '${feature.meanShiftStd == null ? 'n/a (constant reference)' : '${_fmtMetric(feature.meanShiftStd)} ref-std'}',
+                          ),
+                          Text(
+                            'mean ${_fmtMetric(feature.referenceMean)} '
+                            '→ ${_fmtMetric(feature.evalMean)}',
+                          ),
+                          Text(
+                            'std ${_fmtMetric(feature.referenceStd)} '
+                            '→ ${_fmtMetric(feature.evalStd)}',
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+            ] else if (_evaluateHeldOut) ...[
+              const SizedBox(height: 16),
+              const Divider(),
+              const SizedBox(height: 12),
+              const _SubHeader(
+                icon: Icons.compare_arrows,
+                title: 'Feature drift vs training data',
+              ),
+              const SizedBox(height: 4),
+              Text(
+                _evaluateReferenceSent
+                    ? 'Drift မပြနိုင်ပါ — Rust engine build က '
+                          'reference_csv ကို မသိသေးလို့ ဖြစ်နိုင်ပါတယ်၊ '
+                          'engine အသစ် လိုပါတယ်။\n'
+                          'Drift is not shown — this Rust engine '
+                          'build may not support reference_csv yet; '
+                          'a newer engine build is needed for drift.'
+                    : 'Drift မပြနိုင်ပါ — training CSV မရှိလို့ '
+                          'reference မပို့နိုင်ခဲ့ပါ။ Training CSV '
+                          'ကို load ထားပြီး ထပ် evaluate လုပ်ပါ။\n'
+                          'Drift is not shown — no training CSV '
+                          'was loaded to use as the reference. '
+                          'Load the training CSV and evaluate again.',
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
             if (result.notes.isNotEmpty) ...[
               const SizedBox(height: 8),
               for (final note in result.notes)
@@ -4835,7 +5619,8 @@ class _TrainPageState extends State<TrainPage> {
 
   Widget _numberField(TextEditingController controller, String label) {
     return SizedBox(
-      width: 180,
+      // Two fields fit side by side at 360px phone width.
+      width: 156,
       child: TextField(
         controller: controller,
         decoration: InputDecoration(
@@ -5047,6 +5832,12 @@ class _BotPageState extends State<BotPage> {
   RustModelInfo? _textModelInfo;
   bool _chatBusy = false;
 
+  // Reply controls for text Q&A. Defaults match the fixed
+  // engine defaults exactly, so untouched controls answer as
+  // before; applied only when the engine carries
+  // mmte_chat_with_sampling_json (see _samplingSupported).
+  ChatSamplingOptions _sampling = ChatSamplingOptions.defaults;
+
   // Image prediction mode: same stateless-bytes pattern as
   // text chat. Null bytes = not in image mode. Text chat and
   // image mode are mutually exclusive; entering one leaves
@@ -5139,6 +5930,15 @@ class _BotPageState extends State<BotPage> {
     if (injected != null) return injected.canChat ? injected : null;
     final engine = _engine;
     return (engine != null && engine.canChat) ? engine : null;
+  }
+
+  /// True when reply controls will actually be applied: the
+  /// chat engine supports sampling and its build carries
+  /// `mmte_chat_with_sampling_json`. False = answers use the
+  /// engine's fixed defaults and the controls say so.
+  bool get _samplingSupported {
+    final engine = _chatEngine;
+    return engine is SamplingChatEngine && engine.canChatWithSampling;
   }
 
   /// Engine that can predict images, or null when image
@@ -5441,7 +6241,12 @@ class _BotPageState extends State<BotPage> {
     await Future<void>.delayed(const Duration(milliseconds: 50));
     RustChatResult result;
     try {
-      result = engine.chat(bytes, question);
+      // Reply controls only when the engine can apply them;
+      // otherwise fixed defaults (the controls panel says a
+      // newer engine is needed — never faked).
+      result = (engine is SamplingChatEngine && engine.canChatWithSampling)
+          ? engine.chatWithSampling(bytes, question, _sampling)
+          : engine.chat(bytes, question);
     } catch (e) {
       result = RustChatResult.failure('$e');
     }
@@ -7069,6 +7874,217 @@ class _BotPageState extends State<BotPage> {
     }
   }
 
+  /// One reply-control slider: label + hint on the left, the
+  /// current value on the right, slider below (48dp+ touch).
+  Widget _samplingSlider({
+    required String label,
+    required String hint,
+    required String valueLabel,
+    required double value,
+    required double min,
+    required double max,
+    required int divisions,
+    required ValueChanged<double> onChanged,
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label, style: theme.textTheme.titleSmall),
+                    Text(hint, style: theme.textTheme.bodySmall),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Chip(label: Text(valueLabel)),
+            ],
+          ),
+          Slider(
+            value: value,
+            min: min,
+            max: max,
+            divisions: divisions,
+            label: valueLabel,
+            onChanged: _chatBusy ? null : onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Collapsible reply controls for text Q&A (temperature /
+  /// top-k / top-p / repetition penalty). Defaults match the
+  /// engine defaults (0.7 / 40 / 1.0 off / 1.0 off), so an
+  /// untouched panel answers exactly as before. When the
+  /// engine build cannot apply them, the subtitle and a note
+  /// say a newer engine is needed and answers use defaults.
+  Widget _replyControls() {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final supported = _samplingSupported;
+    final options = _sampling;
+    String fixed(double v) => v.toStringAsFixed(2);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Card(
+        margin: EdgeInsets.zero,
+        child: ExpansionTile(
+          leading: Icon(Icons.tune, color: scheme.primary),
+          title: const Text('Reply controls'),
+          subtitle: Text(
+            supported
+                ? 'Temperature '
+                      '${fixed(options.temperature)} · top-k '
+                      '${options.topK == 0 ? 'off' : options.topK} · '
+                      'top-p ${options.topP >= 1.0 ? 'off' : fixed(options.topP)} · '
+                      'repetition '
+                      '${options.repetitionPenalty <= 1.0 ? 'off' : fixed(options.repetitionPenalty)}'
+                : 'Engine အသစ် လိုပါတယ် — အဖြေတွေက default '
+                      'အတိုင်းပဲ ထွက်ပါမယ်။ Needs a newer Rust '
+                      'engine — answers use engine defaults.',
+          ),
+          children: [
+            // Bounded + scrollable so expanding the controls
+            // on a small phone never pushes the composer off
+            // screen or overflows the column.
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                // Height-aware: small phones keep the composer
+                // and message list on screen; taller screens
+                // show more controls without scrolling.
+                maxHeight: (MediaQuery.sizeOf(context).height - 620).clamp(
+                  140.0,
+                  340.0,
+                ),
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (!supported) ...[
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.info_outline,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'ဒီ Rust engine build မှာ reply controls '
+                              'မပါသေးလို့ slider တွေ ပြောင်းလည်း '
+                              'အဖြေမှာ မသက်ရောက်ပါ — default အတိုင်းပဲ '
+                              'ဖြေပါမယ်။\n'
+                              'This Rust engine build has no reply '
+                              'controls yet, so moving these sliders '
+                              'does not change answers — the engine '
+                              'defaults are used. A newer engine build '
+                              'applies them.',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    _samplingSlider(
+                      label: 'Temperature',
+                      hint:
+                          'အပူချိန် — higher = more varied, 0 = most predictable',
+                      valueLabel: fixed(options.temperature),
+                      value: options.temperature,
+                      min: 0,
+                      max: 1.5,
+                      divisions: 30,
+                      onChanged: (v) => setState(
+                        () => _sampling = options.copyWith(temperature: v),
+                      ),
+                    ),
+                    _samplingSlider(
+                      label: 'Top-k',
+                      hint: 'အကောင်းဆုံး k ခုထဲကပဲ ရွေးပါ — 0 = off',
+                      valueLabel: options.topK == 0
+                          ? '0 (off)'
+                          : '${options.topK}',
+                      value: options.topK.toDouble(),
+                      min: 0,
+                      max: 100,
+                      divisions: 100,
+                      onChanged: (v) => setState(
+                        () => _sampling = options.copyWith(topK: v.round()),
+                      ),
+                    ),
+                    _samplingSlider(
+                      label: 'Top-p',
+                      hint: 'Nucleus cutoff — 1.00 = off',
+                      valueLabel: options.topP >= 1.0
+                          ? '1.00 (off)'
+                          : fixed(options.topP),
+                      value: options.topP,
+                      min: 0.05,
+                      max: 1.0,
+                      divisions: 95,
+                      onChanged: (v) =>
+                          setState(() => _sampling = options.copyWith(topP: v)),
+                    ),
+                    _samplingSlider(
+                      label: 'Repetition penalty',
+                      hint: 'စကားထပ်တာ လျှော့ပါ — 1.00 = off',
+                      valueLabel: options.repetitionPenalty <= 1.0
+                          ? '1.00 (off)'
+                          : fixed(options.repetitionPenalty),
+                      value: options.repetitionPenalty,
+                      min: 1.0,
+                      max: 2.0,
+                      divisions: 20,
+                      onChanged: (v) => setState(
+                        () =>
+                            _sampling = options.copyWith(repetitionPenalty: v),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        OutlinedButton.icon(
+                          style: _minTouchStyle,
+                          onPressed: (_chatBusy || options.isDefault)
+                              ? null
+                              : () => setState(
+                                  () =>
+                                      _sampling = ChatSamplingOptions.defaults,
+                                ),
+                          icon: const Icon(Icons.restart_alt),
+                          label: const Text('Reset defaults'),
+                        ),
+                        Text(
+                          'Defaults: temperature 0.70 · top-k 40 · '
+                          'top-p 1.00 (off) · repetition 1.00 (off)',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final model = widget.model;
@@ -7103,433 +8119,474 @@ class _BotPageState extends State<BotPage> {
         : ensembleEngine != null
         ? ensembleEngine.label
         : 'Dart engine';
-    return Column(
-      children: [
-        // Compact header: a ListTile + wrapping button row ate most
-        // of a small phone's height (message list down to a sliver),
-        // so title/subtitle ellipsize and the controls are two fixed
-        // rows — the two pick buttons side by side, the rest in a
-        // horizontally scrolling row.
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
-          child: Row(
-            children: [
-              const Icon(Icons.smart_toy),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
+    final pageWidth = MediaQuery.sizeOf(context).width;
+    final sidePadding = pageWidth > 992 ? (pageWidth - 960) / 2 : 0.0;
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: sidePadding),
+      child: Column(
+        children: [
+          // Compact header: a ListTile + wrapping button row ate most
+          // of a small phone's height (message list down to a sliver),
+          // so title/subtitle ellipsize and the controls are two fixed
+          // rows — the two pick buttons side by side, the rest in a
+          // horizontally scrolling row.
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.secondaryContainer,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    Icons.smart_toy,
+                    color: Theme.of(context).colorScheme.onSecondaryContainer,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _ensembleMode
+                            ? (_ensembleModelFileName ?? 'Ensemble model')
+                            : _forecastMode
+                            ? (_forecastModelFileName ?? 'Forecast model')
+                            : _audioMode
+                            ? (_audioModelFileName ?? 'Audio model')
+                            : _imageMode
+                            ? (_imageModelFileName ?? 'Image model')
+                            : _chatMode
+                            ? (_textModelFileName ?? 'Text model')
+                            : widget.modelName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      Text(
+                        _ensembleMode
+                            ? 'Ensemble prediction'
+                                  '${_ensembleModelInfo?.members == null ? '' : ' · ${_ensembleModelInfo!.members} members'}'
+                                  '${_ensembleModelInfo == null || _ensembleModelInfo!.features.isEmpty ? '' : ' · features: ${_ensembleModelInfo!.features.join(', ')}'}'
+                            : _forecastMode
+                            ? 'Forecast prediction'
+                                  '${_forecastModelInfo?.window == null ? '' : ' · window ${_forecastModelInfo!.window}'}'
+                                  '${_forecastModelInfo?.horizon == null ? '' : ' · horizon ${_forecastModelInfo!.horizon}'}'
+                                  '${_forecastModelInfo == null || _forecastModelInfo!.columns.isEmpty ? '' : ' · columns: ${_forecastModelInfo!.columns.join(', ')}'}'
+                            : _audioMode
+                            ? 'Audio classification'
+                                  '${_audioModelInfo == null || _audioModelInfo!.classes.isEmpty ? '' : ' · classes: ${_audioModelInfo!.classes.join(', ')}'}'
+                            : _imageMode
+                            ? 'Image classification'
+                                  '${_imageModelInfo == null || _imageModelInfo!.classes.isEmpty ? '' : ' · classes: ${_imageModelInfo!.classes.join(', ')}'}'
+                                  '${_imageModelInfo?.inputSize == null ? '' : ' · ${_imageModelInfo!.inputSize}×${_imageModelInfo!.inputSize} grayscale'}'
+                            : _chatMode
+                            ? 'Text Q&A · ${_textModelInfo?.name ?? 'tiny GPT text model'}'
+                                  ' (${_textModelInfo?.architecture ?? 'mmte-gpt'})'
+                            : model == null
+                            ? (widget.loadError ?? 'Loading model…')
+                            : '${model.taskName} · ${model.outputSpec} · features: ${model.featureNames.join(', ')}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Restart chat',
+                  icon: const Icon(Icons.refresh),
+                  onPressed:
+                      (_chatMode ||
+                          _imageMode ||
+                          _audioMode ||
+                          _forecastMode ||
+                          _ensembleMode ||
+                          model != null)
+                      ? _restart
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Column(
+              children: [
+                Row(
                   children: [
-                    Text(
-                      _ensembleMode
-                          ? (_ensembleModelFileName ?? 'Ensemble model')
-                          : _forecastMode
-                          ? (_forecastModelFileName ?? 'Forecast model')
-                          : _audioMode
-                          ? (_audioModelFileName ?? 'Audio model')
-                          : _imageMode
-                          ? (_imageModelFileName ?? 'Image model')
-                          : _chatMode
-                          ? (_textModelFileName ?? 'Text model')
-                          : widget.modelName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium,
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: _minTouchStyle,
+                        onPressed: _pickModelJson,
+                        icon: const Icon(Icons.folder_open),
+                        label: const Text(
+                          'Pick model JSON',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ),
-                    Text(
-                      _ensembleMode
-                          ? 'Ensemble prediction'
-                                '${_ensembleModelInfo?.members == null ? '' : ' · ${_ensembleModelInfo!.members} members'}'
-                                '${_ensembleModelInfo == null || _ensembleModelInfo!.features.isEmpty ? '' : ' · features: ${_ensembleModelInfo!.features.join(', ')}'}'
-                          : _forecastMode
-                          ? 'Forecast prediction'
-                                '${_forecastModelInfo?.window == null ? '' : ' · window ${_forecastModelInfo!.window}'}'
-                                '${_forecastModelInfo?.horizon == null ? '' : ' · horizon ${_forecastModelInfo!.horizon}'}'
-                                '${_forecastModelInfo == null || _forecastModelInfo!.columns.isEmpty ? '' : ' · columns: ${_forecastModelInfo!.columns.join(', ')}'}'
-                          : _audioMode
-                          ? 'Audio classification'
-                                '${_audioModelInfo == null || _audioModelInfo!.classes.isEmpty ? '' : ' · classes: ${_audioModelInfo!.classes.join(', ')}'}'
-                          : _imageMode
-                          ? 'Image classification'
-                                '${_imageModelInfo == null || _imageModelInfo!.classes.isEmpty ? '' : ' · classes: ${_imageModelInfo!.classes.join(', ')}'}'
-                                '${_imageModelInfo?.inputSize == null ? '' : ' · ${_imageModelInfo!.inputSize}×${_imageModelInfo!.inputSize} grayscale'}'
-                          : _chatMode
-                          ? 'Text Q&A · ${_textModelInfo?.name ?? 'tiny GPT text model'}'
-                                ' (${_textModelInfo?.architecture ?? 'mmte-gpt'})'
-                          : model == null
-                          ? (widget.loadError ?? 'Loading model…')
-                          : '${model.taskName} · ${model.outputSpec} · features: ${model.featureNames.join(', ')}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: _minTouchStyle,
+                        onPressed: _chatBusy ? null : _pickGgufTextModel,
+                        icon: const Icon(Icons.forum),
+                        label: const Text(
+                          'Pick GGUF text model',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ),
                   ],
                 ),
-              ),
-              IconButton(
-                tooltip: 'Restart chat',
-                icon: const Icon(Icons.refresh),
-                onPressed:
-                    (_chatMode ||
-                        _imageMode ||
-                        _audioMode ||
-                        _forecastMode ||
-                        _ensembleMode ||
-                        model != null)
-                    ? _restart
-                    : null,
-              ),
-            ],
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      if (_chatMode)
+                        TextButton.icon(
+                          onPressed: _chatBusy ? null : _exitChatMode,
+                          icon: const Icon(Icons.numbers),
+                          label: const Text('Back to MLP bot'),
+                        ),
+                      if (_imageMode)
+                        TextButton.icon(
+                          onPressed: _imageBusy ? null : _exitImageMode,
+                          icon: const Icon(Icons.numbers),
+                          label: const Text('Back to MLP bot'),
+                        ),
+                      if (_audioMode)
+                        TextButton.icon(
+                          onPressed: _audioBusy ? null : _exitAudioMode,
+                          icon: const Icon(Icons.numbers),
+                          label: const Text('Back to MLP bot'),
+                        ),
+                      if (_forecastMode)
+                        TextButton.icon(
+                          onPressed: _forecastBusy ? null : _exitForecastMode,
+                          icon: const Icon(Icons.numbers),
+                          label: const Text('Back to MLP bot'),
+                        ),
+                      if (_ensembleMode)
+                        TextButton.icon(
+                          onPressed: _ensembleBusy ? null : _exitEnsembleMode,
+                          icon: const Icon(Icons.numbers),
+                          label: const Text('Back to MLP bot'),
+                        ),
+                      TextButton.icon(
+                        onPressed:
+                            (_chatBusy ||
+                                _imageBusy ||
+                                _audioBusy ||
+                                _forecastBusy ||
+                                _ensembleBusy)
+                            ? null
+                            : _pickGgufImageModel,
+                        icon: const Icon(Icons.image),
+                        label: const Text('Pick GGUF image model'),
+                      ),
+                      TextButton.icon(
+                        onPressed:
+                            (_chatBusy ||
+                                _imageBusy ||
+                                _audioBusy ||
+                                _forecastBusy ||
+                                _ensembleBusy)
+                            ? null
+                            : _pickGgufAudioModel,
+                        icon: const Icon(Icons.graphic_eq),
+                        label: const Text('Pick GGUF audio model'),
+                      ),
+                      TextButton.icon(
+                        onPressed:
+                            (_chatBusy ||
+                                _imageBusy ||
+                                _audioBusy ||
+                                _forecastBusy ||
+                                _ensembleBusy)
+                            ? null
+                            : _pickGgufForecastModel,
+                        icon: const Icon(Icons.show_chart),
+                        label: const Text('Pick GGUF forecast model'),
+                      ),
+                      TextButton.icon(
+                        onPressed:
+                            (_chatBusy ||
+                                _imageBusy ||
+                                _audioBusy ||
+                                _forecastBusy ||
+                                _ensembleBusy)
+                            ? null
+                            : _pickGgufEnsembleModel,
+                        icon: const Icon(Icons.groups),
+                        label: const Text('Pick GGUF ensemble model'),
+                      ),
+                      TextButton.icon(
+                        onPressed: _importJson,
+                        icon: const Icon(Icons.content_paste),
+                        label: const Text('Paste model JSON'),
+                      ),
+                      const SizedBox(width: 8),
+                      Chip(
+                        avatar: Icon(
+                          (_engine != null ||
+                                  chatEngine != null ||
+                                  imageEngine != null ||
+                                  audioEngine != null ||
+                                  forecastEngine != null ||
+                                  ensembleEngine != null)
+                              ? Icons.memory
+                              : Icons.code,
+                          size: 18,
+                        ),
+                        label: Text(engineLabel),
+                      ),
+                      if (_ensembleMode && _ensembleModelFileName != null) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: const Icon(Icons.description, size: 18),
+                          label: Text(_ensembleModelFileName!),
+                        ),
+                      ] else if (_forecastMode &&
+                          _forecastModelFileName != null) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: const Icon(Icons.description, size: 18),
+                          label: Text(_forecastModelFileName!),
+                        ),
+                      ] else if (_audioMode && _audioModelFileName != null) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: const Icon(Icons.description, size: 18),
+                          label: Text(_audioModelFileName!),
+                        ),
+                      ] else if (_imageMode && _imageModelFileName != null) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: const Icon(Icons.description, size: 18),
+                          label: Text(_imageModelFileName!),
+                        ),
+                      ] else if (_chatMode && _textModelFileName != null) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: const Icon(Icons.description, size: 18),
+                          label: Text(_textModelFileName!),
+                        ),
+                      ] else if (_pickedModelFileName != null) ...[
+                        const SizedBox(width: 8),
+                        Chip(
+                          avatar: const Icon(Icons.description, size: 18),
+                          label: Text(_pickedModelFileName!),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Column(
-            children: [
-              Row(
+          const Divider(height: 1),
+          Expanded(
+            child:
+                (model == null &&
+                    !_chatMode &&
+                    !_imageMode &&
+                    !_audioMode &&
+                    !_forecastMode &&
+                    !_ensembleMode &&
+                    _messages.isEmpty)
+                ? _EmptyState(
+                    icon: Icons.smart_toy,
+                    title: widget.loadError ?? 'Loading bundled model…',
+                    hint:
+                        'Model တစ်ခု ရွေးပါ ဒါမှမဟုတ် Train page မှာ '
+                        'train လုပ်ပါ။ Pick a model above, or train '
+                        'one on the Train page.',
+                  )
+                : ListView.builder(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.all(12),
+                    itemCount: _messages.length,
+                    itemBuilder: (context, i) => _bubble(context, _messages[i]),
+                  ),
+          ),
+          if (_chatMode) _replyControls(),
+          if (_ensembleMode)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _pickModelJson,
-                      icon: const Icon(Icons.folder_open),
-                      label: const Text(
-                        'Pick model JSON',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    child: TextField(
+                      controller: _ensembleValuesController,
+                      enabled: !_ensembleBusy,
+                      minLines: 1,
+                      maxLines: 3,
+                      keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.send,
+                      decoration: InputDecoration(
+                        labelText: 'Feature values (comma-separated)',
+                        hintText:
+                            (_ensembleModelInfo?.features.isNotEmpty ?? false)
+                            ? '${_ensembleModelInfo!.features.join(', ')} '
+                                  'in order, e.g. 1.2, 3.4'
+                            : 'e.g. 1.2, 3.4',
+                        border: const OutlineInputBorder(),
                       ),
+                      onSubmitted: (_) => _predictEnsemble(),
                     ),
                   ),
                   const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: _ensembleBusy ? null : _predictEnsemble,
+                    icon: const Icon(Icons.groups),
+                    label: Text(_ensembleBusy ? 'Predicting…' : 'Predict'),
+                  ),
+                ],
+              ),
+            )
+          else if (_forecastMode)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
                   Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _chatBusy ? null : _pickGgufTextModel,
-                      icon: const Icon(Icons.forum),
-                      label: const Text(
-                        'Pick GGUF text model',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    child: TextField(
+                      controller: _forecastValuesController,
+                      enabled: !_forecastBusy,
+                      minLines: 1,
+                      maxLines:
+                          (_forecastModelInfo?.isMultivariateForecast ?? false)
+                          ? 6
+                          : 3,
+                      keyboardType:
+                          (_forecastModelInfo?.isMultivariateForecast ?? false)
+                          ? TextInputType.multiline
+                          : TextInputType.number,
+                      textInputAction: TextInputAction.send,
+                      decoration: InputDecoration(
+                        labelText:
+                            (_forecastModelInfo?.isMultivariateForecast ??
+                                false)
+                            ? 'Recent rows (one row per line)'
+                            : 'Recent values (comma-separated)',
+                        hintText:
+                            (_forecastModelInfo?.isMultivariateForecast ??
+                                false)
+                            ? '${_forecastModelInfo!.columns.join(', ')} '
+                                  'per line'
+                                  '${_forecastModelInfo!.window == null ? '' : ' — last ${_forecastModelInfo!.window} rows'}'
+                            : _forecastModelInfo?.window != null
+                            ? 'Last ${_forecastModelInfo!.window} values, e.g. 12, 15, 14, …'
+                            : 'e.g. 12, 15, 14, 18, …',
+                        border: const OutlineInputBorder(),
+                      ),
+                      onSubmitted: (_) => _predictForecast(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: _forecastBusy ? null : _predictForecast,
+                    icon: const Icon(Icons.show_chart),
+                    label: Text(_forecastBusy ? 'Predicting…' : 'Predict'),
+                  ),
+                ],
+              ),
+            )
+          else if (_audioMode)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _audioBusy ? null : _pickWavToPredict,
+                      icon: const Icon(Icons.audio_file),
+                      label: Text(
+                        _audioBusy
+                            ? 'Predicting…'
+                            : 'Pick .wav/.flac to predict',
                       ),
                     ),
                   ),
                 ],
               ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    if (_chatMode)
-                      TextButton.icon(
-                        onPressed: _chatBusy ? null : _exitChatMode,
-                        icon: const Icon(Icons.numbers),
-                        label: const Text('Back to MLP bot'),
+            )
+          else if (_imageMode)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _imageBusy ? null : _pickImageToPredict,
+                      icon: const Icon(Icons.add_photo_alternate),
+                      label: Text(
+                        _imageBusy ? 'Predicting…' : 'Pick image to predict',
                       ),
-                    if (_imageMode)
-                      TextButton.icon(
-                        onPressed: _imageBusy ? null : _exitImageMode,
-                        icon: const Icon(Icons.numbers),
-                        label: const Text('Back to MLP bot'),
-                      ),
-                    if (_audioMode)
-                      TextButton.icon(
-                        onPressed: _audioBusy ? null : _exitAudioMode,
-                        icon: const Icon(Icons.numbers),
-                        label: const Text('Back to MLP bot'),
-                      ),
-                    if (_forecastMode)
-                      TextButton.icon(
-                        onPressed: _forecastBusy ? null : _exitForecastMode,
-                        icon: const Icon(Icons.numbers),
-                        label: const Text('Back to MLP bot'),
-                      ),
-                    if (_ensembleMode)
-                      TextButton.icon(
-                        onPressed: _ensembleBusy ? null : _exitEnsembleMode,
-                        icon: const Icon(Icons.numbers),
-                        label: const Text('Back to MLP bot'),
-                      ),
-                    TextButton.icon(
-                      onPressed:
-                          (_chatBusy ||
-                              _imageBusy ||
-                              _audioBusy ||
-                              _forecastBusy ||
-                              _ensembleBusy)
-                          ? null
-                          : _pickGgufImageModel,
-                      icon: const Icon(Icons.image),
-                      label: const Text('Pick GGUF image model'),
                     ),
-                    TextButton.icon(
-                      onPressed:
-                          (_chatBusy ||
-                              _imageBusy ||
-                              _audioBusy ||
-                              _forecastBusy ||
-                              _ensembleBusy)
-                          ? null
-                          : _pickGgufAudioModel,
-                      icon: const Icon(Icons.graphic_eq),
-                      label: const Text('Pick GGUF audio model'),
-                    ),
-                    TextButton.icon(
-                      onPressed:
-                          (_chatBusy ||
-                              _imageBusy ||
-                              _audioBusy ||
-                              _forecastBusy ||
-                              _ensembleBusy)
-                          ? null
-                          : _pickGgufForecastModel,
-                      icon: const Icon(Icons.show_chart),
-                      label: const Text('Pick GGUF forecast model'),
-                    ),
-                    TextButton.icon(
-                      onPressed:
-                          (_chatBusy ||
-                              _imageBusy ||
-                              _audioBusy ||
-                              _forecastBusy ||
-                              _ensembleBusy)
-                          ? null
-                          : _pickGgufEnsembleModel,
-                      icon: const Icon(Icons.groups),
-                      label: const Text('Pick GGUF ensemble model'),
-                    ),
-                    TextButton.icon(
-                      onPressed: _importJson,
-                      icon: const Icon(Icons.content_paste),
-                      label: const Text('Paste model JSON'),
-                    ),
-                    const SizedBox(width: 8),
-                    Chip(
-                      avatar: Icon(
-                        (_engine != null ||
-                                chatEngine != null ||
-                                imageEngine != null ||
-                                audioEngine != null ||
-                                forecastEngine != null ||
-                                ensembleEngine != null)
-                            ? Icons.memory
-                            : Icons.code,
-                        size: 18,
-                      ),
-                      label: Text(engineLabel),
-                    ),
-                    if (_ensembleMode && _ensembleModelFileName != null) ...[
-                      const SizedBox(width: 8),
-                      Chip(
-                        avatar: const Icon(Icons.description, size: 18),
-                        label: Text(_ensembleModelFileName!),
-                      ),
-                    ] else if (_forecastMode &&
-                        _forecastModelFileName != null) ...[
-                      const SizedBox(width: 8),
-                      Chip(
-                        avatar: const Icon(Icons.description, size: 18),
-                        label: Text(_forecastModelFileName!),
-                      ),
-                    ] else if (_audioMode && _audioModelFileName != null) ...[
-                      const SizedBox(width: 8),
-                      Chip(
-                        avatar: const Icon(Icons.description, size: 18),
-                        label: Text(_audioModelFileName!),
-                      ),
-                    ] else if (_imageMode && _imageModelFileName != null) ...[
-                      const SizedBox(width: 8),
-                      Chip(
-                        avatar: const Icon(Icons.description, size: 18),
-                        label: Text(_imageModelFileName!),
-                      ),
-                    ] else if (_chatMode && _textModelFileName != null) ...[
-                      const SizedBox(width: 8),
-                      Chip(
-                        avatar: const Icon(Icons.description, size: 18),
-                        label: Text(_textModelFileName!),
-                      ),
-                    ] else if (_pickedModelFileName != null) ...[
-                      const SizedBox(width: 8),
-                      Chip(
-                        avatar: const Icon(Icons.description, size: 18),
-                        label: Text(_pickedModelFileName!),
-                      ),
-                    ],
-                  ],
+                  ),
+                ],
+              ),
+            )
+          else
+            Container(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerLow,
+                border: Border(
+                  top: BorderSide(
+                    color: Theme.of(context).colorScheme.outlineVariant,
+                  ),
                 ),
               ),
-            ],
-          ),
-        ),
-        const Divider(height: 1),
-        Expanded(
-          child:
-              (model == null &&
-                  !_chatMode &&
-                  !_imageMode &&
-                  !_audioMode &&
-                  !_forecastMode &&
-                  !_ensembleMode &&
-                  _messages.isEmpty)
-              ? Center(
-                  child: Text(widget.loadError ?? 'Loading bundled model…'),
-                )
-              : ListView.builder(
-                  controller: _scrollController,
+              child: SafeArea(
+                top: false,
+                child: Padding(
                   padding: const EdgeInsets.all(12),
-                  itemCount: _messages.length,
-                  itemBuilder: (context, i) => _bubble(context, _messages[i]),
-                ),
-        ),
-        if (_ensembleMode)
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _ensembleValuesController,
-                    enabled: !_ensembleBusy,
-                    minLines: 1,
-                    maxLines: 3,
-                    keyboardType: TextInputType.number,
-                    textInputAction: TextInputAction.send,
-                    decoration: InputDecoration(
-                      labelText: 'Feature values (comma-separated)',
-                      hintText:
-                          (_ensembleModelInfo?.features.isNotEmpty ?? false)
-                          ? '${_ensembleModelInfo!.features.join(', ')} '
-                                'in order, e.g. 1.2, 3.4'
-                          : 'e.g. 1.2, 3.4',
-                      border: const OutlineInputBorder(),
-                    ),
-                    onSubmitted: (_) => _predictEnsemble(),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _inputController,
+                          enabled: !_chatBusy,
+                          keyboardType: _chatMode
+                              ? TextInputType.text
+                              : TextInputType.number,
+                          textInputAction: TextInputAction.send,
+                          decoration: InputDecoration(
+                            hintText: _chatMode
+                                ? 'Ask a question… မေးခွန်းမေးပါ…'
+                                : 'Type a number…',
+                            border: const OutlineInputBorder(),
+                          ),
+                          onSubmitted: (_) => _send(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.icon(
+                        style: _minTouchStyle,
+                        onPressed: ((_chatMode || model != null) && !_chatBusy)
+                            ? _send
+                            : null,
+                        icon: const Icon(Icons.send),
+                        label: const Text('Send'),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: _ensembleBusy ? null : _predictEnsemble,
-                  icon: const Icon(Icons.groups),
-                  label: Text(_ensembleBusy ? 'Predicting…' : 'Predict'),
-                ),
-              ],
+              ),
             ),
-          )
-        else if (_forecastMode)
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _forecastValuesController,
-                    enabled: !_forecastBusy,
-                    minLines: 1,
-                    maxLines:
-                        (_forecastModelInfo?.isMultivariateForecast ?? false)
-                        ? 6
-                        : 3,
-                    keyboardType:
-                        (_forecastModelInfo?.isMultivariateForecast ?? false)
-                        ? TextInputType.multiline
-                        : TextInputType.number,
-                    textInputAction: TextInputAction.send,
-                    decoration: InputDecoration(
-                      labelText:
-                          (_forecastModelInfo?.isMultivariateForecast ?? false)
-                          ? 'Recent rows (one row per line)'
-                          : 'Recent values (comma-separated)',
-                      hintText:
-                          (_forecastModelInfo?.isMultivariateForecast ?? false)
-                          ? '${_forecastModelInfo!.columns.join(', ')} '
-                                'per line'
-                                '${_forecastModelInfo!.window == null ? '' : ' — last ${_forecastModelInfo!.window} rows'}'
-                          : _forecastModelInfo?.window != null
-                          ? 'Last ${_forecastModelInfo!.window} values, e.g. 12, 15, 14, …'
-                          : 'e.g. 12, 15, 14, 18, …',
-                      border: const OutlineInputBorder(),
-                    ),
-                    onSubmitted: (_) => _predictForecast(),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: _forecastBusy ? null : _predictForecast,
-                  icon: const Icon(Icons.show_chart),
-                  label: Text(_forecastBusy ? 'Predicting…' : 'Predict'),
-                ),
-              ],
-            ),
-          )
-        else if (_audioMode)
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _audioBusy ? null : _pickWavToPredict,
-                    icon: const Icon(Icons.audio_file),
-                    label: Text(
-                      _audioBusy ? 'Predicting…' : 'Pick .wav/.flac to predict',
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          )
-        else if (_imageMode)
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _imageBusy ? null : _pickImageToPredict,
-                    icon: const Icon(Icons.add_photo_alternate),
-                    label: Text(
-                      _imageBusy ? 'Predicting…' : 'Pick image to predict',
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          )
-        else
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _inputController,
-                    enabled: !_chatBusy,
-                    keyboardType: _chatMode
-                        ? TextInputType.text
-                        : TextInputType.number,
-                    textInputAction: TextInputAction.send,
-                    decoration: InputDecoration(
-                      hintText: _chatMode
-                          ? 'Ask a question… မေးခွန်းမေးပါ…'
-                          : 'Type a number…',
-                      border: const OutlineInputBorder(),
-                    ),
-                    onSubmitted: (_) => _send(),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: ((_chatMode || model != null) && !_chatBusy)
-                      ? _send
-                      : null,
-                  icon: const Icon(Icons.send),
-                  label: const Text('Send'),
-                ),
-              ],
-            ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -7541,15 +8598,19 @@ class _BotPageState extends State<BotPage> {
     final color = message.fromBot
         ? scheme.surfaceContainerHighest
         : scheme.primaryContainer;
+    final maxBubble = MediaQuery.sizeOf(context).width * 0.85;
     return Align(
       alignment: alignment,
       child: Container(
         margin: const EdgeInsets.symmetric(vertical: 4),
         padding: const EdgeInsets.all(12),
-        constraints: const BoxConstraints(maxWidth: 520),
+        constraints: BoxConstraints(
+          maxWidth: maxBubble > 520 ? 520 : maxBubble,
+        ),
         decoration: BoxDecoration(
           color: color,
           borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: scheme.outlineVariant),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -7583,9 +8644,17 @@ class _BotPageState extends State<BotPage> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      SizedBox(width: 80, child: Text(name)),
                       SizedBox(
-                        width: 140,
+                        width: 64,
+                        child: Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 96,
                         child: LinearProgressIndicator(value: prob),
                       ),
                       const SizedBox(width: 8),

@@ -827,20 +827,29 @@ USAGE:
 DATA: one numeric column (header optional), or pick a column with
 --column <name>. --model mlp (default) is a window MLP; --model gru
 is a single-layer GRU read one value per step (BPTT, slower).
-Both: last --window values predict next --horizon (no prediction
-intervals). Validation is the most recent segment; MAE/RMSE are
-compared with a naive last-value baseline.
+Both: last --window values predict next --horizon. Validation is
+the most recent segment; MAE/RMSE are compared with a naive
+last-value baseline. Training also calibrates 80/90/95 prediction
+intervals from the held-out validation residuals (split-conformal
+style; coverage is approximate, not guaranteed — overlapping windows
+break exact exchangeability). Use predict-forecast --interval 90.
 
 Multivariate: --columns a,b,c --target a reads several columns; the
 model sees the last --window steps of every column and predicts the
 next --horizon values of the target column ONLY (the other columns
 are inputs, not forecast). Column names are stored in the GGUF.
 
+--future-exog (multivariate, --model mlp only): the model also reads
+the KNOWN future values of the non-target columns over the horizon
+(e.g. planned price, weather forecast). Predicting then requires
+those values: predict-forecast --future-data <future.csv>.
+
 OPTIONS:
     --data <path>     CSV file [required]
     --column <name>   Numeric column name (multi-column CSV)
     --columns <names> Multivariate input columns, comma-separated
     --target <name>   Multivariate target column (one of --columns)
+    --future-exog     Also use known future non-target values (mlp)
     --out <path>      GGUF model file [default: forecast-model.gguf]
     --window <n>      Past values per input [default: 24]
     --horizon <n>     Future values to predict [default: 6]
@@ -854,7 +863,8 @@ EXAMPLE:
     mm-ai-train train-forecast --data sales.csv --column sales --out sales.gguf
     mm-ai-train train-forecast --data sales.csv --model gru --out sales-gru.gguf
     mm-ai-train train-forecast --data sales.csv --columns sales,temp,rain --target sales --out sales-multi.gguf
-    mm-ai-train predict-forecast --model sales.gguf --data sales.csv --column sales
+    mm-ai-train train-forecast --data sales.csv --columns sales,temp --target sales --future-exog --out sales-future.gguf
+    mm-ai-train predict-forecast --model sales.gguf --data sales.csv --column sales --interval 90
 ";
 
 const PREDICT_FORECAST_HELP: &str = "\
@@ -871,6 +881,15 @@ A multivariate model (trained with --columns) needs --data: the CSV
 must carry the model's stored columns (or name them with --columns);
 --input alone cannot supply several columns.
 
+--interval 80|90|95 also prints a calibrated prediction interval per
+step: point [lower, upper]. Coverage is approximate (see
+train-forecast). A model saved before intervals existed has no
+calibration: --interval on it errors — retrain to get intervals.
+
+A --future-exog model additionally needs --future-data <future.csv>:
+header row with exactly the non-target column names and exactly
+--horizon data rows of their known future values.
+
 OPTIONS:
     --model <path>   Forecast GGUF from `train-forecast` [required]
     --input <vals>   Recent values, comma-separated (univariate only)
@@ -878,10 +897,14 @@ OPTIONS:
     --column <name>  Numeric column name for --data (univariate)
     --columns <names> Column names for --data (multivariate;
                       default: the model's stored columns)
+    --interval <lvl>  Prediction interval level: 80, 90, or 95
+    --future-data <path> Known future exogenous values CSV
+                      (future-exog models; header + horizon rows)
 
 EXAMPLE:
     mm-ai-train predict-forecast --model sales.gguf --input \"10,12,11,13\"
-    mm-ai-train predict-forecast --model sales-multi.gguf --data sales.csv
+    mm-ai-train predict-forecast --model sales-multi.gguf --data sales.csv --interval 90
+    mm-ai-train predict-forecast --model sales-future.gguf --data sales.csv --future-data future.csv --interval 90
 ";
 
 const TABLES_HELP: &str = "\
@@ -5778,8 +5801,9 @@ fn cmd_demo_audio(args: &[String]) -> Result<()> {
 // ---------------------------------------------------------- train-forecast
 
 fn cmd_train_forecast(args: &[String]) -> Result<()> {
+    let (future_exog, args) = extract_bool_flag(args, "future-exog").map_err(to_engine_error)?;
     let options = parse_options(
-        args,
+        &args,
         &[
             "data", "out", "window", "horizon", "epochs", "hidden", "lr", "seed", "column",
             "columns", "target", "model",
@@ -5841,22 +5865,39 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
             columns.join(", "),
             kind.name()
         );
-        let (mut model, report) =
+        let (mut model, report) = if future_exog {
+            mm_ai_train_engine::forecast::ForecastModel::train_multi_with_kind_future_exog(
+                kind, &multi, target_idx, window, horizon, &hidden, epochs, lr, seed,
+            )?
+        } else {
             mm_ai_train_engine::forecast::ForecastModel::train_multi_with_kind(
                 kind, &multi, target_idx, window, horizon, &hidden, epochs, lr, seed,
-            )?;
+            )?
+        };
         model.set_column_names(columns.clone())?;
-        let forecast = model.predict_multi_columns(&multi)?;
-        println!(
-            "next {horizon} forecast ({target}): [{}]",
-            forecast
-                .iter()
-                .map(|v| format!("{v:.4}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        if future_exog {
+            println!(
+                "future-exog model: next forecast needs the known future values of {} — predict with --future-data <future.csv>",
+                model.exog_column_names().join(", ")
+            );
+        } else {
+            let forecast = model.predict_multi_columns(&multi)?;
+            println!(
+                "next {horizon} forecast ({target}): [{}]",
+                forecast
+                    .iter()
+                    .map(|v| format!("{v:.4}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         (model, report, multi[target_idx].clone())
     } else {
+        if future_exog {
+            return Err(to_engine_error(
+                "--future-exog needs --columns a,b,c --target a (multivariate, mlp only)".into(),
+            ));
+        }
         if options.contains_key("target") {
             return Err(to_engine_error(
                 "--target needs --columns a,b,c (multivariate);                  use --column for a single column"
@@ -5887,6 +5928,13 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
         "naive baseline (last value) validation MAE: {:.4}  RMSE: {:.4}",
         report.naive_val_mae, report.naive_val_rmse
     );
+    if let Some(calibration) = model.interval_calibration() {
+        println!(
+            "interval calibration: {} validation windows, mean 90% half-width {:.4} (approximate coverage; predict with --interval 80|90|95)",
+            calibration.windows(),
+            calibration.mean_half_width(90).unwrap_or(0.0)
+        );
+    }
     if report.val_mae < report.naive_val_mae {
         println!("model beats the naive baseline on held-out data");
     } else {
@@ -5917,8 +5965,30 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
 }
 
 fn cmd_predict_forecast(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["model", "input", "data", "column", "columns"])
-        .map_err(to_engine_error)?;
+    let options = parse_options(
+        args,
+        &[
+            "model",
+            "input",
+            "data",
+            "column",
+            "columns",
+            "interval",
+            "future-data",
+        ],
+    )
+    .map_err(to_engine_error)?;
+    let interval: Option<u8> = match options.get("interval") {
+        None => None,
+        Some(raw) => match raw.parse::<u8>() {
+            Ok(level @ (80 | 90 | 95)) => Some(level),
+            _ => {
+                return Err(to_engine_error(format!(
+                    "--interval {raw:?}: use 80, 90, or 95"
+                )))
+            }
+        },
+    };
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let file = match load_any_model(model_path)? {
         AnyModelFile::Forecast(file) => file,
@@ -5928,6 +5998,9 @@ fn cmd_predict_forecast(args: &[String]) -> Result<()> {
             )))
         }
     };
+    // Interval forecasts carry point+lower+upper per step; plain
+    // forecasts keep the historical one-line format.
+    let intervals: Option<Vec<mm_ai_train_engine::forecast::ForecastInterval>>;
     let forecast = if file.model.is_multivariate() {
         // Multivariate: --data CSV carrying the model's stored
         // columns (or --columns to name them in the file).
@@ -5954,8 +6027,61 @@ fn cmd_predict_forecast(args: &[String]) -> Result<()> {
         let text = std::fs::read_to_string(data_path)?;
         let refs: Vec<&str> = columns.iter().map(|s| s.as_str()).collect();
         let multi = mm_ai_train_engine::forecast::parse_series_csv_multi(&text, &refs)?;
-        file.model.predict_multi_columns(&multi)?
+        if file.model.future_exog() {
+            let future_path = options.get("future-data").ok_or_else(|| {
+                to_engine_error(format!(
+                    "this is a future-exog forecast model; predict with --future-data <future.csv> carrying the known future values of {} (header + {} rows)",
+                    file.model.exog_column_names().join(", "),
+                    file.model.horizon()
+                ))
+            })?;
+            let future_text = std::fs::read_to_string(future_path)?;
+            let future = mm_ai_train_engine::forecast::parse_future_exog_csv(
+                &future_text,
+                &file.model.exog_column_names(),
+                file.model.horizon(),
+            )?;
+            match interval {
+                Some(level) => {
+                    let rows = file
+                        .model
+                        .predict_future_exog_columns_with_interval(&multi, &future, level)?;
+                    let point = rows.iter().map(|r| r.point).collect();
+                    intervals = Some(rows);
+                    point
+                }
+                None => {
+                    intervals = None;
+                    file.model.predict_future_exog_columns(&multi, &future)?
+                }
+            }
+        } else {
+            if options.contains_key("future-data") {
+                return Err(to_engine_error(
+                    "--future-data is for future-exog models; this model was not trained with --future-exog".into(),
+                ));
+            }
+            match interval {
+                Some(level) => {
+                    let rows = file
+                        .model
+                        .predict_multi_columns_with_interval(&multi, level)?;
+                    let point = rows.iter().map(|r| r.point).collect();
+                    intervals = Some(rows);
+                    point
+                }
+                None => {
+                    intervals = None;
+                    file.model.predict_multi_columns(&multi)?
+                }
+            }
+        }
     } else {
+        if options.contains_key("future-data") {
+            return Err(to_engine_error(
+                "--future-data is for future-exog models; this model is univariate".into(),
+            ));
+        }
         if options.contains_key("columns") {
             return Err(to_engine_error(
                 "--columns is for multivariate models; this model is univariate                  (use --column or --input)"
@@ -5983,17 +6109,44 @@ fn cmd_predict_forecast(args: &[String]) -> Result<()> {
                 "predict-forecast needs --input \"v1,v2,...\" or --data <file.csv>".into(),
             ));
         };
-        file.model.predict(&recent)?
+        match interval {
+            Some(level) => {
+                let rows = file.model.predict_with_interval(&recent, level)?;
+                let point = rows.iter().map(|r| r.point).collect();
+                intervals = Some(rows);
+                point
+            }
+            None => {
+                intervals = None;
+                file.model.predict(&recent)?
+            }
+        }
     };
-    println!(
-        "forecast (next {} values): [{}]",
-        forecast.len(),
-        forecast
-            .iter()
-            .map(|v| format!("{v:.4}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    match (&intervals, interval) {
+        (Some(rows), Some(level)) => {
+            println!("forecast (next {} values, {level}% interval):", rows.len());
+            for (step, row) in rows.iter().enumerate() {
+                println!(
+                    "  step {}: {:.4} [{:.4}, {:.4}]",
+                    step + 1,
+                    row.point,
+                    row.lower,
+                    row.upper
+                );
+            }
+        }
+        _ => {
+            println!(
+                "forecast (next {} values): [{}]",
+                forecast.len(),
+                forecast
+                    .iter()
+                    .map(|v| format!("{v:.4}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
     Ok(())
 }
 

@@ -36,14 +36,16 @@ Train small models on your own data, on your own machine:
   `--augment` (noise/gain/stretch/pitch/shift, train split only)
 - **Time-series forecast** from a CSV series — window MLP or GRU (`--model gru`),
   univariate or multivariate (`--columns a,b,c --target a`, target-only
-  horizon), honest naive-baseline metrics (`train-forecast` / `predict-forecast`)
+  horizon), optional future exogenous inputs (`--future-exog`, MLP only),
+  split-conformal prediction intervals (`--interval 80|90|95`), honest
+  naive-baseline metrics (`train-forecast` / `predict-forecast`)
 - **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold added,
   device-unverified) with a Train page and a Bot page; models move freely
   between app and CLI
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
   in the browser, own JS glue, nothing uploaded
 
-Engine **v2.0.0** · App **1.17.0** · MIT license
+Engine **v2.1.0** · App **1.18.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -77,7 +79,9 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
 - **Audio** — `train-audio` WAV/FLAC folder-per-class log-mel classifier,
   `predict-audio` / `demo-audio` ပါပါတယ်။
 - **Forecast** — `train-forecast` CSV time-series MLP/GRU၊ multivariate
-  (`--columns a,b,c --target a`) လည်း ရပြီး naive baseline နဲ့
+  (`--columns a,b,c --target a`)၊ future exogenous input
+  (`--future-exog`, MLP ပဲ)၊ prediction interval (`--interval 80|90|95`)
+  လည်း ရပြီး naive baseline နဲ့
   နှိုင်းယှဉ်ပြပေးပါတယ်။
 - **Flutter app** — Train page နဲ့ Bot page ပါပါတယ်။ Device ပေါ်မှာပဲ တကယ်
   train လို့ရပြီး train ပြီးသား model ကို chat bot အနေနဲ့ စမ်းလို့ရပါတယ်။
@@ -186,6 +190,13 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 11. [Audio: log-mel classifier](docs/en/11-audio.md) · [Audio model](docs/my/11-audio.md)
 12. [Forecast: time series](docs/en/12-forecast.md) · [Forecast model](docs/my/12-forecast.md)
 13. [WASM demo, resume, iOS](docs/en/13-wasm-resume-ios.md) · [WASM demo](docs/my/13-wasm-resume-ios.md)
+14. [GRU forecast, FLAC, Pages](docs/en/14-gru-flac-pages.md) · [GRU forecast](docs/my/14-gru-flac-pages.md)
+15. [Tune, multivariate forecast, augmentation](docs/en/15-tune-multivariate-augment.md) · [Tune](docs/my/15-tune-multivariate-augment.md)
+16. [Audio augmentation, CV, ensembles](docs/en/16-audio-augment-cv-ensemble.md) · [Audio augmentation](docs/my/16-audio-augment-cv-ensemble.md)
+17. [Ensembles everywhere, explain](docs/en/17-ensemble-everywhere-explain.md) · [Ensemble](docs/my/17-ensemble-everywhere-explain.md)
+18. [Evaluate, prune](docs/en/18-evaluate-prune.md) · [Evaluate](docs/my/18-evaluate-prune.md)
+19. [Calibration, distill, active](docs/en/19-calibration-distill-active.md) · [Calibration](docs/my/19-calibration-distill-active.md)
+20. [Forecast intervals, future exogenous, app Evaluate](docs/en/20-forecast-intervals-exog-evaluate.md) · [Forecast interval](docs/my/20-forecast-intervals-exog-evaluate.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

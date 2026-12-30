@@ -4,6 +4,41 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.1.0 — 2026-12-30
+
+Forecast prediction intervals + future exogenous inputs + app
+Evaluate.
+Engine 2.1.0, app 1.18.0.
+
+- Forecast intervals: `predict-forecast --interval 80|90|95`
+  prints a split-conformal-style range around each horizon step.
+  Calibration residuals come from held-out last-20% validation
+  windows, one quantile per horizon step, stored in the model at
+  train time. Coverage is **approximate**, not guaranteed:
+  validation windows overlap and time series are dependent, so
+  the exchangeability conformal theory assumes does not hold
+  exactly. Models trained before v2.1 carry no calibration data —
+  retrain to get intervals. Other levels are a clear error.
+- Future exogenous inputs (MLP only): `train-forecast
+  --columns sales,temp --target sales --future-exog` trains a
+  multivariate model that also consumes the exogenous columns'
+  values *during* the horizon; `predict-forecast --future-data
+  future.csv` supplies them (header = exogenous column names,
+  exactly `horizon` rows). For known/planned future inputs only —
+  weather forecasts, price plans, holidays. Wrong future inputs
+  give a wrong forecast. GRU does not support `--future-exog`
+  and refuses it with a clear error.
+- App Evaluate: the Train page gains an **Evaluate** button
+  (FFI `mmte_evaluate_json`) reporting the full tabular metric
+  set — accuracy, per-class precision/recall/F1, confusion
+  matrix, log loss, ROC/PR AUC, Brier, calibration ECE
+  (regression MAE/RMSE/R²). It scores the loaded training data,
+  so it is **in-sample** and labeled as such in the app —
+  optimistic numbers; use CLI `evaluate` on held-out data for
+  an honest estimate. Explain was already in the app.
+- Docs EN+MY 20-forecast-intervals-exog-evaluate; forecast
+  chapters 12/15 updated (intervals no longer "not supported").
+
 ## v2.0.0 — 2026-12-28
 
 Calibration + distillation + active learning.

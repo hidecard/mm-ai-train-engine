@@ -92,8 +92,9 @@ honest answer is that the naive forecast is as good as it gets.
 - The model is a **windowed MLP**: it sees a fixed-length window,
   not the whole history, and has no explicit notion of trend or
   seasonality beyond what fits in the window.
-- It predicts point values only — no confidence intervals or
-  probability ranges.
+- Point forecasts by default; since v2.1 `--interval 80|90|95`
+  adds split-conformal prediction ranges — see
+  [20-forecast-intervals-exog-evaluate.md](20-forecast-intervals-exog-evaluate.md).
 - Sudden regime changes (a price change, a new shop, a broken
   sensor) break forecasts; retrain on recent data after such
   changes.

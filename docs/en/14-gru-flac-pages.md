@@ -14,7 +14,8 @@ window × hidden² ≤ 2,097,152. Saved in the same `mmte-forecast` GGUF
 (`mmte.forecast_kind`); pre-v1.5 forecast GGUFs load as MLP. Q8_0/Q4_0
 export works for GRU and is lossy (error compounds recurrently).
 App: Forecast mode has an MLP/GRU toggle. Univariate only, no state
-between windows, no prediction intervals.
+between windows, no prediction intervals. (Later: multivariate ch. 15,
+prediction intervals ch. 20.)
 
 Example (sine, period 24, 480 points): GRU val MAE 0.021 vs naive
 5.369.

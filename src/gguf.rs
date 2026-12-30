@@ -1341,9 +1341,12 @@ pub fn save_forecast_gguf_quantized(
 /// half-width per horizon step) plus `mmte.forecast_interval_windows`
 /// (calibration window count); a file without them loads with no
 /// calibration and interval prediction errors asking for a retrain.
-/// A future-exogenous model carries `mmte.forecast_future_exog = true`
-/// (absent/false = plain model); its `mmte.sizes[0]` includes the
-/// future exogenous inputs.
+/// A future-exogenous model (either kind) carries
+/// `mmte.forecast_future_exog = true` (absent/false = plain model).
+/// For the MLP its `mmte.sizes[0]` includes the future exogenous
+/// inputs; for the GRU `mmte.sizes` stays `[window, hidden, horizon]`
+/// (the sequence extends over the horizon at predict time, which the
+/// flag alone records).
 /// Tensors are the model's parameters under their own names
 /// (`layer{i}.*` for MLP, `gru.*` + `head.*` for GRU). Q8_0/Q4_0
 /// quantization applies to eligible tensors of either kind exactly as
@@ -1441,9 +1444,10 @@ pub fn forecast_gguf_bytes_quantized(
 /// weights, caps) are clear errors, never panics. Interval metadata
 /// (`mmte.forecast_interval_q80/q90/q95/windows`) is all-or-nothing
 /// and must match the horizon with ordered non-negative widths;
-/// `mmte.forecast_future_exog` must be a bool, and true requires an
-/// MLP with at least two columns whose input width includes the
-/// future exogenous inputs.
+/// `mmte.forecast_future_exog` must be a bool, and true requires at
+/// least two columns (either kind: an MLP whose input width includes
+/// the future exogenous inputs, or a GRU whose sequence extends over
+/// the horizon — its `mmte.sizes` stays `[window, hidden, horizon]`).
 pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
     use crate::forecast::{ForecastKind, ForecastModel};
 
@@ -1555,9 +1559,6 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
             Error::Checkpoint("gguf: metadata \"mmte.forecast_future_exog\" must be a bool".into())
         })?,
     };
-    if future_exog && kind != ForecastKind::Mlp {
-        return err("mmte.forecast_future_exog is true but the model kind is not mlp");
-    }
     if future_exog && means.len() < 2 {
         return err("mmte.forecast_future_exog is true but the model has fewer than 2 columns");
     }
@@ -1633,7 +1634,7 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
                      [window {window}, gru_hidden {hidden}, horizon {horizon}]"
                 ));
             }
-            ForecastModel::from_parts_gru_multi(
+            ForecastModel::from_parts_gru_multi_future_exog(
                 window,
                 horizon,
                 &means,
@@ -1642,6 +1643,7 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
                 column_names,
                 hidden,
                 file.tensors.clone(),
+                future_exog,
             )?
         }
     };

@@ -1286,7 +1286,10 @@ impl Gpt {
     /// `temperature <= 0` means greedy decoding; `top_k == 0` disables
     /// top-k filtering. Stops early on `<eos>` (not included in
     /// output). Returns only the newly generated tokens. Greedy output
-    /// is identical to [`Gpt::generate_uncached`].
+    /// is identical to [`Gpt::generate_uncached`]. For top-p /
+    /// repetition penalty see [`Gpt::generate_with_sampling`]; this
+    /// entry point keeps them off and produces exactly the output
+    /// (and RNG consumption) it always has.
     ///
     /// Context sliding matches the uncached path exactly: only the
     /// last `context` tokens are ever in the window, at positions
@@ -1306,6 +1309,46 @@ impl Gpt {
         top_k: usize,
         rng: &mut Rng,
     ) -> Result<Vec<usize>> {
+        // No validate(): the legacy entry point keeps its exact
+        // historical behaviour for every input.
+        self.generate_impl(
+            prompt,
+            max_tokens,
+            &SamplingConfig {
+                temperature,
+                top_k,
+                top_p: 1.0,
+                repetition_penalty: 1.0,
+            },
+            rng,
+        )
+    }
+
+    /// [`Gpt::generate`] with full [`SamplingConfig`] controls
+    /// (temperature, top-k, top-p nucleus, repetition penalty — see
+    /// [`sample_token_with_sampling`] for the order they apply in).
+    /// The config is validated first; an invalid one is an error
+    /// before any token is generated. The repetition penalty's seen
+    /// set is the whole prompt plus the tokens generated so far
+    /// (not just the live context window).
+    pub fn generate_with_sampling(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        sampling.validate()?;
+        self.generate_impl(prompt, max_tokens, sampling, rng)
+    }
+
+    fn generate_impl(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
         if prompt.is_empty() {
             return shape_err("gpt generate: prompt must be non-empty");
         }
@@ -1314,6 +1357,8 @@ impl Gpt {
         // path would slice them. Kept so a slide can re-prefill it.
         let start = prompt.len().saturating_sub(context);
         let mut window: Vec<usize> = prompt[start..].to_vec();
+        // Repetition-penalty seen set: full prompt + generated.
+        let mut seen: Vec<usize> = prompt.to_vec();
         let mut generated = Vec::new();
         if max_tokens == 0 {
             return Ok(generated);
@@ -1321,11 +1366,12 @@ impl Gpt {
         let mut cache = self.new_cache();
         let mut logits = self.prefill(&mut cache, &window)?;
         for step in 0..max_tokens {
-            let next = sample_token(&logits, temperature, top_k, rng);
+            let next = sample_token_with_sampling(&logits, &seen, sampling, rng);
             if next == EOS_ID {
                 break;
             }
             generated.push(next);
+            seen.push(next);
             if step + 1 == max_tokens {
                 break;
             }
@@ -1355,17 +1401,52 @@ impl Gpt {
         top_k: usize,
         rng: &mut Rng,
     ) -> Result<Vec<usize>> {
+        self.generate_uncached_impl(
+            prompt,
+            max_tokens,
+            &SamplingConfig {
+                temperature,
+                top_k,
+                top_p: 1.0,
+                repetition_penalty: 1.0,
+            },
+            rng,
+        )
+    }
+
+    /// [`Gpt::generate_with_sampling`] without the KV cache; the
+    /// reference path for the cached sampling decoder. Greedy output
+    /// (including with a repetition penalty) matches the cached path.
+    pub fn generate_uncached_with_sampling(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        sampling.validate()?;
+        self.generate_uncached_impl(prompt, max_tokens, sampling, rng)
+    }
+
+    fn generate_uncached_impl(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
         if prompt.is_empty() {
             return shape_err("gpt generate: prompt must be non-empty");
         }
         let vocab = self.config.vocab_size;
+        // `sequence` is prompt + generated: exactly the seen set.
         let mut sequence: Vec<usize> = prompt.to_vec();
         let mut generated = Vec::new();
         for _ in 0..max_tokens {
             let start = sequence.len().saturating_sub(self.config.context);
             let logits = self.logits(&sequence[start..])?;
             let last = &logits[logits.len() - vocab..];
-            let next = sample_token(last, temperature, top_k, rng);
+            let next = sample_token_with_sampling(last, &sequence, sampling, rng);
             if next == EOS_ID {
                 break;
             }
@@ -1415,9 +1496,168 @@ fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + (GELU_C * (x + 0.044715 * x * x * x)).tanh())
 }
 
+/// Sampling controls for text generation: temperature, top-k,
+/// top-p (nucleus) and repetition penalty.
+///
+/// The defaults are neutral apart from temperature/top-k, which
+/// match the CLI `generate` defaults: temperature 0.8, top-k 40,
+/// top-p 1.0 (off), repetition penalty 1.0 (off).
+///
+/// [`sample_token_with_sampling`] applies them in this order:
+/// 1. **Repetition penalty** on the raw logits (CTRL style): for
+///    each distinct token in the seen set (prompt + already
+///    generated), a positive logit is divided by the penalty and a
+///    negative logit is multiplied by it, so a penalty above 1.0
+///    pushes already-seen tokens down either way (below 1.0 rewards
+///    them). 1.0 is off. This step runs even under greedy decoding,
+///    so a penalty can break a greedy repetition loop.
+/// 2. **Temperature**: logits are divided by it. `temperature <= 0`
+///    is greedy (argmax of the penalized logits, no RNG draw).
+/// 3. **Top-k**: keep only the `top_k` highest logits (`0` = off).
+/// 4. **Top-p (nucleus)**: sort the survivors by probability,
+///    descending, and keep the smallest set whose cumulative
+///    probability (softmax over the top-k survivors) reaches
+///    `top_p`; the top token is always kept. 1.0 is off.
+/// 5. Sample from the renormalized survivors with one RNG draw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingConfig {
+    /// `<= 0` = greedy; higher = more random. Must be finite.
+    pub temperature: f32,
+    /// Keep only the top-k tokens; `0` disables top-k filtering.
+    pub top_k: usize,
+    /// Nucleus mass in `(0, 1]`; `1.0` disables top-p filtering.
+    pub top_p: f32,
+    /// CTRL repetition penalty, finite and `> 0`; `1.0` is off,
+    /// `> 1.0` discourages repeating seen tokens.
+    pub repetition_penalty: f32,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 1.0,
+            repetition_penalty: 1.0,
+        }
+    }
+}
+
+impl SamplingConfig {
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
+    pub fn with_top_k(mut self, top_k: usize) -> Self {
+        self.top_k = top_k;
+        self
+    }
+
+    pub fn with_top_p(mut self, top_p: f32) -> Self {
+        self.top_p = top_p;
+        self
+    }
+
+    pub fn with_repetition_penalty(mut self, repetition_penalty: f32) -> Self {
+        self.repetition_penalty = repetition_penalty;
+        self
+    }
+
+    /// Check every field, with a clear error naming the bad one:
+    /// temperature finite (`<= 0` stays greedy, the historical
+    /// meaning), top-p in `(0, 1]`, repetition penalty finite and
+    /// `> 0`. Top-k accepts any value (`0` = off).
+    pub fn validate(&self) -> Result<()> {
+        if !self.temperature.is_finite() {
+            return shape_err(format!(
+                "sampling config: temperature must be finite (<= 0 means greedy), got {}",
+                self.temperature
+            ));
+        }
+        if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
+            return shape_err(format!(
+                "sampling config: top_p must be in (0, 1] (1.0 = off), got {}",
+                self.top_p
+            ));
+        }
+        if !self.repetition_penalty.is_finite() || self.repetition_penalty <= 0.0 {
+            return shape_err(format!(
+                "sampling config: repetition_penalty must be finite and > 0 \
+                 (1.0 = off), got {}",
+                self.repetition_penalty
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Sample one token from logits with temperature + optional top-k.
+/// The historical entry point: exactly
+/// [`sample_token_with_sampling`] with top-p and repetition penalty
+/// off, so output and RNG consumption are unchanged.
 pub fn sample_token(logits: &[f32], temperature: f32, top_k: usize, rng: &mut Rng) -> usize {
-    if temperature <= 0.0 {
+    sample_token_with_sampling(
+        logits,
+        &[],
+        &SamplingConfig {
+            temperature,
+            top_k,
+            top_p: 1.0,
+            repetition_penalty: 1.0,
+        },
+        rng,
+    )
+}
+
+/// Sample one token from `logits` under `config`, with `seen` the
+/// tokens already in the sequence (prompt + generated so far) for
+/// the repetition penalty. See [`SamplingConfig`] for the order of
+/// operations. `config` should have passed
+/// [`SamplingConfig::validate`] (the `generate_with_sampling`
+/// entry points check it); this function itself never errors.
+///
+/// With `top_p == 1.0` and `repetition_penalty == 1.0` this is
+/// bit-identical to the historical temperature/top-k sampler,
+/// including candidate order and the single RNG draw (none when
+/// greedy).
+pub fn sample_token_with_sampling(
+    logits: &[f32],
+    seen: &[usize],
+    config: &SamplingConfig,
+    rng: &mut Rng,
+) -> usize {
+    if logits.is_empty() {
+        return 0;
+    }
+    // 1. Repetition penalty (CTRL style), once per distinct seen
+    // token. Skipped entirely at 1.0 so the legacy path is exact.
+    let penalized: Vec<f32>;
+    let logits: &[f32] = if config.repetition_penalty != 1.0 {
+        penalized = {
+            let mut adjusted = logits.to_vec();
+            let mut applied = vec![false; logits.len()];
+            for &token in seen {
+                if token < adjusted.len() && !applied[token] {
+                    applied[token] = true;
+                    let logit = adjusted[token];
+                    adjusted[token] = if logit > 0.0 {
+                        logit / config.repetition_penalty
+                    } else if logit < 0.0 {
+                        logit * config.repetition_penalty
+                    } else {
+                        logit
+                    };
+                }
+            }
+            adjusted
+        };
+        &penalized
+    } else {
+        logits
+    };
+    // 2. Temperature; <= 0 is greedy over the penalized logits.
+    if config.temperature <= 0.0 {
         return logits
             .iter()
             .enumerate()
@@ -1428,12 +1668,37 @@ pub fn sample_token(logits: &[f32], temperature: f32, top_k: usize, rng: &mut Rn
     let mut scored: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
-        .map(|(i, &v)| (i, v / temperature))
+        .map(|(i, &v)| (i, v / config.temperature))
         .collect();
-    if top_k > 0 && top_k < scored.len() {
+    // 3. Top-k.
+    if config.top_k > 0 && config.top_k < scored.len() {
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
+        scored.truncate(config.top_k);
     }
+    // 4. Top-p (nucleus). Skipped at 1.0 so candidate order — and
+    // therefore the RNG mapping — stays the legacy one.
+    if config.top_p < 1.0 {
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let max = scored
+            .iter()
+            .map(|(_, v)| *v)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scored.iter().map(|(_, v)| (v - max).exp()).collect();
+        let total: f32 = weights.iter().sum();
+        // Smallest prefix (always including the top token) whose
+        // cumulative probability reaches top_p.
+        let mut cumulative = 0.0f32;
+        let mut keep = scored.len();
+        for (i, w) in weights.iter().enumerate() {
+            cumulative += w / total;
+            if cumulative >= config.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        scored.truncate(keep);
+    }
+    // 5. Sample from the survivors, renormalized.
     let max = scored
         .iter()
         .map(|(_, v)| *v)

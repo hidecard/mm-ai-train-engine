@@ -13,7 +13,11 @@
 //! - `POST /api/chat` `{"message": "..."}` — text models only;
 //!   replies `{"reply": "..."}` using the same Q&A prompt + generation
 //!   defaults as the CLI `chat` command. Optional `max_tokens`,
-//!   `temperature` and `top_k` fields override the defaults (clamped).
+//!   `temperature` and `top_k` fields override the defaults
+//!   (clamped); optional `top_p` (in `(0, 1]`, default 1.0 = off)
+//!   and `repetition_penalty` (`> 0`, default 1.0 = off) are
+//!   validated instead — an out-of-range value is a `400`, never
+//!   silently clamped into a different sampling behaviour.
 //! - `POST /api/predict` `{"features": [..]}` — MLP and ensemble
 //!   models; classification replies with `prediction`, `class_index`,
 //!   `probabilities` (name -> probability) and `probability_list`;
@@ -51,7 +55,7 @@ use crate::checkpoint::{
 use crate::ensemble::{EnsembleModel, PreparedEnsemble};
 use crate::error::Result;
 use crate::formats::{self, Json};
-use crate::gpt::Gpt;
+use crate::gpt::{Gpt, SamplingConfig};
 use crate::llama::Llama;
 use crate::nn::Mlp;
 use crate::rng::Rng;
@@ -68,6 +72,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const CHAT_MAX_TOKENS: usize = 80;
 pub(crate) const CHAT_TEMPERATURE: f32 = 0.7;
 pub(crate) const CHAT_TOP_K: usize = 40;
+/// Top-p / repetition penalty chat defaults: both off, so the
+/// historical chat behaviour is unchanged unless a client opts in.
+pub(crate) const CHAT_TOP_P: f32 = 1.0;
+pub(crate) const CHAT_REPETITION_PENALTY: f32 = 1.0;
 
 /// Where to listen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,20 +282,19 @@ pub(crate) enum TextEngine {
 }
 
 impl TextEngine {
-    fn generate(
+    fn generate_with_sampling(
         &self,
         prompt: &[usize],
         max_tokens: usize,
-        temperature: f32,
-        top_k: usize,
+        sampling: &SamplingConfig,
         rng: &mut Rng,
     ) -> Result<Vec<usize>> {
         match self {
             TextEngine::Gpt { gpt, .. } => {
-                gpt.generate(prompt, max_tokens, temperature, top_k, rng)
+                gpt.generate_with_sampling(prompt, max_tokens, sampling, rng)
             }
             TextEngine::Llama { llama, .. } => {
-                llama.generate(prompt, max_tokens, temperature, top_k, rng)
+                llama.generate_with_sampling(prompt, max_tokens, sampling, rng)
             }
         }
     }
@@ -593,6 +600,30 @@ impl ModelRuntime {
         top_k: usize,
         seed: u64,
     ) -> std::result::Result<String, ReplyError> {
+        self.chat_with_sampling(
+            message,
+            max_tokens,
+            &SamplingConfig {
+                temperature,
+                top_k,
+                top_p: CHAT_TOP_P,
+                repetition_penalty: CHAT_REPETITION_PENALTY,
+            },
+            seed,
+        )
+    }
+
+    /// [`ModelRuntime::chat`] with full sampling controls (top-p /
+    /// repetition penalty included). The config is validated by the
+    /// model's `generate_with_sampling`; callers that accept user
+    /// input validate first so a bad value is a `400`, not a `500`.
+    pub(crate) fn chat_with_sampling(
+        &self,
+        message: &str,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        seed: u64,
+    ) -> std::result::Result<String, ReplyError> {
         let (engine, tokenizer) = match self {
             ModelRuntime::Text { engine, tokenizer } => (engine, tokenizer),
             ModelRuntime::Mlp { .. } => {
@@ -644,13 +675,7 @@ impl ModelRuntime {
         }
         let prompt_tokens = tokenizer.encode(&formats::qa_prompt(question));
         let generated = engine
-            .generate(
-                &prompt_tokens,
-                max_tokens,
-                temperature,
-                top_k,
-                &mut Rng::new(seed),
-            )
+            .generate_with_sampling(&prompt_tokens, max_tokens, sampling, &mut Rng::new(seed))
             .map_err(|e| (500, format!("generation failed: {e}")))?;
         let answer = tokenizer
             .decode(&generated)
@@ -938,13 +963,41 @@ fn chat_route(
     let top_k = optional_usize(&obj, "top_k")?
         .unwrap_or(CHAT_TOP_K)
         .min(1000);
+    // Top-p / repetition penalty are validated, not clamped (see
+    // the module docs): clamping 0 or 2.0 into range would silently
+    // sample differently from what the client asked for.
+    let top_p = optional_f32(&obj, "top_p")?.unwrap_or(CHAT_TOP_P);
+    if top_p <= 0.0 || top_p > 1.0 {
+        return Err((
+            400,
+            format!("\"top_p\" must be in (0, 1] (1.0 = off), got {top_p}"),
+        ));
+    }
+    let repetition_penalty =
+        optional_f32(&obj, "repetition_penalty")?.unwrap_or(CHAT_REPETITION_PENALTY);
+    if repetition_penalty <= 0.0 {
+        return Err((
+            400,
+            format!("\"repetition_penalty\" must be > 0 (1.0 = off), got {repetition_penalty}"),
+        ));
+    }
     // Vary sampling per request like the CLI's advancing RNG, seeded
     // deterministically from the request counter + message.
     let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(42)
         ^ message.bytes().fold(0u64, |acc, b| {
             acc.wrapping_mul(31).wrapping_add(u64::from(b))
         });
-    let reply = runtime.chat(&message, max_tokens, temperature, top_k, seed)?;
+    let reply = runtime.chat_with_sampling(
+        &message,
+        max_tokens,
+        &SamplingConfig {
+            temperature,
+            top_k,
+            top_p,
+            repetition_penalty,
+        },
+        seed,
+    )?;
     let reply = if reply.is_empty() {
         "(အဖြေ မထွက်ပါ — နောက်တစ်ခါ မေးကြည့်ပါ / no reply generated, please ask again)".to_string()
     } else {

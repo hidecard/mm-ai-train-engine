@@ -6,6 +6,7 @@
 //!   valid until the next `mmte_*` call on the same thread.
 //! - [`mmte_predict_json`], [`mmte_predict_ensemble_json`],
 //!   [`mmte_predict_ensemble_base64_json`], [`mmte_chat_json`],
+//!   [`mmte_chat_with_sampling_json`],
 //!   [`mmte_model_info_json`], [`mmte_train_text_json`],
 //!   [`mmte_train_image_json`], [`mmte_predict_image_json`],
 //!   [`mmte_train_audio_json`], [`mmte_predict_audio_json`],
@@ -47,11 +48,14 @@ use crate::gguf::{
     architecture, image_from_gguf, mlp_from_gguf, parse_gguf_bytes, text_from_gguf,
     write_gguf_bytes, MetaValue,
 };
-use crate::gpt::{Gpt, GptConfig, MaskedSequence};
+use crate::gpt::{Gpt, GptConfig, MaskedSequence, SamplingConfig};
 use crate::image::{parse_image, ImageDataset};
 use crate::llama::{Llama, LlamaConfig};
 use crate::rng::Rng;
-use crate::serve::{ModelRuntime, CHAT_MAX_TOKENS, CHAT_TEMPERATURE, CHAT_TOP_K};
+use crate::serve::{
+    ModelRuntime, CHAT_MAX_TOKENS, CHAT_REPETITION_PENALTY, CHAT_TEMPERATURE, CHAT_TOP_K,
+    CHAT_TOP_P,
+};
 use crate::tokenizer::{Tokenizer, BASE_VOCAB, EOS_ID};
 
 static VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
@@ -92,6 +96,7 @@ pub extern "C" fn mmte_last_error() -> *const c_char {
 
 /// Free a string returned by [`mmte_predict_json`],
 /// [`mmte_predict_ensemble_json`], [`mmte_chat_json`],
+/// [`mmte_chat_with_sampling_json`],
 /// [`mmte_model_info_json`], [`mmte_train_text_json`],
 /// [`mmte_train_image_json`] or [`mmte_predict_image_json`]. Null is a
 /// no-op. Freeing any other
@@ -427,7 +432,117 @@ pub extern "C" fn mmte_model_info_json(model_bytes: *const u8, model_len: usize)
     into_c_string(json)
 }
 
+/// Generation options for [`mmte_chat_with_sampling_json`], parsed
+/// from its `options_json` argument. The defaults are exactly the
+/// [`mmte_chat_json`] behaviour.
+struct ChatOptions {
+    max_tokens: usize,
+    sampling: SamplingConfig,
+    seed: u64,
+}
+
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            max_tokens: CHAT_MAX_TOKENS,
+            sampling: SamplingConfig {
+                temperature: CHAT_TEMPERATURE,
+                top_k: CHAT_TOP_K,
+                top_p: CHAT_TOP_P,
+                repetition_penalty: CHAT_REPETITION_PENALTY,
+            },
+            seed: CHAT_SEED,
+        }
+    }
+}
+
+/// Parse the optional `options_json` of
+/// [`mmte_chat_with_sampling_json`]: null/empty/`{}` = defaults.
+/// Recognized fields, all optional (JSON null = absent, as in the
+/// train requests): `temperature`, `top_k`, `top_p`,
+/// `repetition_penalty`, `tokens`, `seed`. A wrong type, an
+/// unknown field, or an out-of-range sampling value is a clear
+/// error — never silently clamped into different behaviour. The
+/// two count fields follow the web server's caps instead:
+/// `tokens` clamps to `1..=512`, `top_k` to at most 1000.
+fn parse_chat_options(options_json: Option<&str>) -> Result<ChatOptions, String> {
+    let mut options = ChatOptions::default();
+    let Some(text) = options_json.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(options);
+    };
+    let entries = match parse_json_document(text)
+        .map_err(|e| format!("mmte_chat_with_sampling_json: malformed options_json: {e}"))?
+    {
+        Json::Obj(entries) => entries,
+        _ => return Err("mmte_chat_with_sampling_json: options_json must be a JSON object".into()),
+    };
+    for (name, _) in &entries {
+        if !matches!(
+            name.as_str(),
+            "temperature" | "top_k" | "top_p" | "repetition_penalty" | "tokens" | "seed"
+        ) {
+            return Err(format!(
+                "mmte_chat_with_sampling_json: unknown options field {name:?} \
+                 (expected temperature/top_k/top_p/repetition_penalty/tokens/seed)"
+            ));
+        }
+    }
+    let number = |name: &str| -> Result<Option<f64>, String> {
+        match object_field(&entries, name) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Num(n)) if n.is_finite() => Ok(Some(*n)),
+            Some(_) => Err(format!(
+                "mmte_chat_with_sampling_json: options field {name:?} must be a number"
+            )),
+        }
+    };
+    let integer = |name: &str| -> Result<Option<f64>, String> {
+        match number(name)? {
+            Some(n) if n >= 0.0 && n.fract() == 0.0 => Ok(Some(n)),
+            Some(_) => Err(format!(
+                "mmte_chat_with_sampling_json: options field {name:?} \
+                 must be a non-negative integer"
+            )),
+            None => Ok(None),
+        }
+    };
+    if let Some(n) = number("temperature")? {
+        options.sampling.temperature = n as f32;
+    }
+    if let Some(n) = number("top_p")? {
+        options.sampling.top_p = n as f32;
+    }
+    if let Some(n) = number("repetition_penalty")? {
+        options.sampling.repetition_penalty = n as f32;
+    }
+    if let Some(n) = integer("top_k")? {
+        options.sampling.top_k = (n as usize).min(1000);
+    }
+    if let Some(n) = integer("tokens")? {
+        options.max_tokens = (n as usize).clamp(1, 512);
+    }
+    if let Some(n) = integer("seed")? {
+        options.seed = n as u64;
+    }
+    // Out-of-range sampling values (top_p outside (0, 1],
+    // repetition_penalty <= 0, non-finite temperature after the
+    // f32 cast) are errors naming the field, not clamps.
+    options
+        .sampling
+        .validate()
+        .map_err(|e| format!("mmte_chat_with_sampling_json: options {e}"))?;
+    Ok(options)
+}
+
 fn chat_inner(bytes: &[u8], question: &str) -> Result<String, String> {
+    chat_inner_with_options(bytes, question, &ChatOptions::default())
+}
+
+fn chat_inner_with_options(
+    bytes: &[u8],
+    question: &str,
+    options: &ChatOptions,
+) -> Result<String, String> {
     let question = question.trim();
     if question.is_empty() {
         return Err("question must be a non-empty string".into());
@@ -447,18 +562,18 @@ fn chat_inner(bytes: &[u8], question: &str) -> Result<String, String> {
             runtime.kind()
         ));
     }
-    // Same Q&A prompt + generation defaults as the CLI `chat`
-    // command and the web server (serve::ModelRuntime::chat). The
-    // model is re-parsed from bytes on every call — the FFI surface
-    // stays stateless and the app owns the bytes; fine for the tiny
-    // models this engine trains, and the honest limit to know.
+    // Same Q&A prompt as the CLI `chat` command and the web server
+    // (serve::ModelRuntime::chat_with_sampling); generation options
+    // default to the CLI `chat` defaults. The model is re-parsed
+    // from bytes on every call — the FFI surface stays stateless
+    // and the app owns the bytes; fine for the tiny models this
+    // engine trains, and the honest limit to know.
     let answer = runtime
-        .chat(
+        .chat_with_sampling(
             question,
-            CHAT_MAX_TOKENS,
-            CHAT_TEMPERATURE,
-            CHAT_TOP_K,
-            CHAT_SEED,
+            options.max_tokens,
+            &options.sampling,
+            options.seed,
         )
         .map_err(|(_status, message)| message)?;
     Ok(format!("{{\"answer\": {}}}", json_escape(&answer)))
@@ -514,6 +629,85 @@ pub extern "C" fn mmte_chat_json(
     let json = match result {
         Ok(json) => json,
         Err(_) => error_json("mmte_chat_json: internal panic caught"),
+    };
+    into_c_string(json)
+}
+
+/// [`mmte_chat_json`] with caller-chosen generation options — the
+/// app Bot page's sampling controls (top-p nucleus, repetition
+/// penalty) without giving up the stateless bytes-in/JSON-out
+/// shape.
+///
+/// - `model_bytes` / `model_len`, `question`: as in
+///   [`mmte_chat_json`].
+/// - `options_json`: NUL-terminated UTF-8 JSON object, or null /
+///   empty for the defaults. Every field is optional:
+///   `temperature` (default 0.7, `<= 0` = greedy), `top_k`
+///   (default 40, `0` = off, capped at 1000), `top_p` (default
+///   1.0 = off, must be in `(0, 1]`), `repetition_penalty`
+///   (default 1.0 = off, must be `> 0`), `tokens` (default 80,
+///   clamped to `1..=512`) and `seed` (default 42). Null field
+///   values count as absent. A wrong type, an unknown field, or an
+///   out-of-range sampling value is a `{"error": "..."}` reply
+///   naming the field — sampling values are never silently
+///   clamped.
+///
+/// Returns the same caller-owned JSON string as
+/// [`mmte_chat_json`]: `{"answer": "..."}` or
+/// `{"error": "..."}`. With null/empty options the answer is
+/// identical to [`mmte_chat_json`]'s.
+#[no_mangle]
+pub extern "C" fn mmte_chat_with_sampling_json(
+    model_bytes: *const u8,
+    model_len: usize,
+    question: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if question.is_null() {
+            return error_json("mmte_chat_with_sampling_json: question is null");
+        }
+        // SAFETY: non-null pointers must be valid for the call
+        // duration (documented contract), as in mmte_chat_json.
+        let bytes = match unsafe {
+            borrow_model_bytes(model_bytes, model_len, "mmte_chat_with_sampling_json")
+        } {
+            Ok(bytes) => bytes,
+            Err(message) => return error_json(&message),
+        };
+        let question_text = match unsafe { CStr::from_ptr(question) }.to_str() {
+            Ok(text) => text,
+            Err(_) => {
+                return error_json("mmte_chat_with_sampling_json: question is not valid UTF-8")
+            }
+        };
+        let options_text = if options_json.is_null() {
+            None
+        } else {
+            match unsafe { CStr::from_ptr(options_json) }.to_str() {
+                Ok(text) => Some(text),
+                Err(_) => {
+                    return error_json(
+                        "mmte_chat_with_sampling_json: options_json is not valid UTF-8",
+                    )
+                }
+            }
+        };
+        let options = match parse_chat_options(options_text) {
+            Ok(options) => options,
+            Err(message) => return error_json(&message),
+        };
+        match chat_inner_with_options(bytes, question_text, &options) {
+            Ok(json) => {
+                clear_last_error();
+                json
+            }
+            Err(message) => error_json(&message),
+        }
+    }));
+    let json = match result {
+        Ok(json) => json,
+        Err(_) => error_json("mmte_chat_with_sampling_json: internal panic caught"),
     };
     into_c_string(json)
 }
@@ -3285,6 +3479,28 @@ fn evaluate_inner(input_json: &str) -> Result<String, String> {
     if let Some(label) = label {
         config = config.with_label(label);
     }
+    // Optional drift reference (e.g. the training CSV when the
+    // eval CSV is held out). Absent/null/empty skips drift; a
+    // present non-string or an over-cap reference is a clear
+    // error, never silently ignored. Capped like `csv`.
+    match object_field(&entries, "reference_csv") {
+        None | Some(Json::Null) => {}
+        Some(Json::Str(text)) if text.trim().is_empty() => {}
+        Some(Json::Str(text)) => {
+            if text.len() > MAX_TUNE_CSV_BYTES {
+                let bytes = text.len();
+                return Err(format!(
+                    "evaluate request: reference_csv is {bytes} bytes, over the \
+                     {MAX_TUNE_CSV_BYTES}-byte limit; paste fewer rows or use \
+                     the CLI (mm-ai-train evaluate)"
+                ));
+            }
+            config = config.with_reference_csv(text.clone());
+        }
+        Some(_) => {
+            return Err("evaluate request: \"reference_csv\" must be the reference CSV text".into())
+        }
+    }
     // No label in the request: evaluate resolves the model's
     // stored label/output name(s) itself and errors clearly when
     // it carries none. Ensemble members are scored on their
@@ -3358,9 +3574,14 @@ pub extern "C" fn mmte_explain_ensemble_json(input_json: *const c_char) -> *mut 
 /// `"label"` may be omitted when the model stores its
 /// label/output name(s) (regression with several outputs names
 /// them comma-separated); optional `"calibration_bins"` (clamped
-/// 2..=50, default 10) sets the calibration bin count. Same caps
-/// as explain: 48 MB whole request, 2 MB `model_json`, 256 KB
-/// `csv`, decoded bundle at `MAX_ENSEMBLE_MODEL_BYTES`.
+/// 2..=50, default 10) sets the calibration bin count. Optional
+/// `"reference_csv"` (same feature columns, label column not
+/// required; e.g. the training CSV when `csv` is held out) turns
+/// on feature drift against that reference — absent/null/empty
+/// skips drift, a non-string or over-cap value is an error.
+/// Same caps as explain: 48 MB whole request, 2 MB
+/// `model_json`, 256 KB `csv` and 256 KB `reference_csv`,
+/// decoded bundle at `MAX_ENSEMBLE_MODEL_BYTES`.
 ///
 /// Returns `{"ok":true,"kind":"mlp"|"ensemble","members":n
 /// (ensemble only),"ece_reliable":bool|null,` plus the
@@ -3372,7 +3593,14 @@ pub extern "C" fn mmte_explain_ensemble_json(input_json: *const c_char) -> *mut 
 /// per_class:[{name,precision,recall,f1,support,predicted}],
 /// macro_avg,weighted_avg,confusion_matrix,…}|null,
 /// "regression":{outputs:[{name,mae,rmse,r2,…}],mae,rmse,r2}|null,
-/// "drift":null,"notes":[…]}`. Undefined metrics (AUC without
+/// "drift":{reference_rows,eval_rows,bins,max_psi,
+/// psi_thresholds,features:[{index,name,reference_mean,
+/// reference_std,eval_mean,eval_std,mean_shift,
+/// mean_shift_std_units,psi,level}]}|null,"notes":[…]}`.
+/// `"drift"` is null unless `"reference_csv"` was passed; its
+/// features are sorted by PSI descending and
+/// `mean_shift_std_units` is null when the reference column is
+/// constant but the eval mean moved. Undefined metrics (AUC without
 /// both sides, R² on constant actuals, empty calibration bins)
 /// are `null`, never NaN; `ece_reliable` is false below
 /// `ECE_RELIABLE_MIN_ROWS` classification rows and null for

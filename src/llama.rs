@@ -48,7 +48,9 @@
 //! longer on a laptop.
 
 use crate::error::{shape_err, Error, Result};
-use crate::gpt::{sample_token, GptTrainOptions, MaskedSequence, TextTrainState};
+use crate::gpt::{
+    sample_token_with_sampling, GptTrainOptions, MaskedSequence, SamplingConfig, TextTrainState,
+};
 use crate::nn::{check_param_total, Param};
 use crate::optim::{AdamW, Optimizer};
 use crate::rng::Rng;
@@ -1231,7 +1233,10 @@ impl Llama {
     /// ([`EOS_ID`], not included in output — so with
     /// `vocab_size <= EOS_ID` generation never stops early). Returns
     /// only the newly generated tokens. Greedy output is identical
-    /// to [`Llama::generate_uncached`].
+    /// to [`Llama::generate_uncached`]. For top-p / repetition
+    /// penalty see [`Llama::generate_with_sampling`]; this entry
+    /// point keeps them off and produces exactly the output (and
+    /// RNG consumption) it always has.
     ///
     /// Context sliding matches the uncached path exactly: only the
     /// last `context` tokens are ever in the window, at RoPE
@@ -1247,6 +1252,46 @@ impl Llama {
         top_k: usize,
         rng: &mut Rng,
     ) -> Result<Vec<usize>> {
+        // No validate(): the legacy entry point keeps its exact
+        // historical behaviour for every input.
+        self.generate_impl(
+            prompt,
+            max_tokens,
+            &SamplingConfig {
+                temperature,
+                top_k,
+                top_p: 1.0,
+                repetition_penalty: 1.0,
+            },
+            rng,
+        )
+    }
+
+    /// [`Llama::generate`] with full [`SamplingConfig`] controls
+    /// (temperature, top-k, top-p nucleus, repetition penalty — see
+    /// [`crate::gpt::sample_token_with_sampling`] for the order
+    /// they apply in). The config is validated first; an invalid
+    /// one is an error before any token is generated. The
+    /// repetition penalty's seen set is the whole prompt plus the
+    /// tokens generated so far (not just the live context window).
+    pub fn generate_with_sampling(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        sampling.validate()?;
+        self.generate_impl(prompt, max_tokens, sampling, rng)
+    }
+
+    fn generate_impl(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
         if prompt.is_empty() {
             return shape_err("llama generate: prompt must be non-empty");
         }
@@ -1256,6 +1301,8 @@ impl Llama {
         // re-prefill it.
         let start = prompt.len().saturating_sub(context);
         let mut window: Vec<usize> = prompt[start..].to_vec();
+        // Repetition-penalty seen set: full prompt + generated.
+        let mut seen: Vec<usize> = prompt.to_vec();
         let mut generated = Vec::new();
         if max_tokens == 0 {
             return Ok(generated);
@@ -1263,11 +1310,12 @@ impl Llama {
         let mut cache = self.new_cache();
         let mut logits = self.prefill(&mut cache, &window)?;
         for step in 0..max_tokens {
-            let next = sample_token(&logits, temperature, top_k, rng);
+            let next = sample_token_with_sampling(&logits, &seen, sampling, rng);
             if next == EOS_ID {
                 break;
             }
             generated.push(next);
+            seen.push(next);
             if step + 1 == max_tokens {
                 break;
             }
@@ -1297,17 +1345,53 @@ impl Llama {
         top_k: usize,
         rng: &mut Rng,
     ) -> Result<Vec<usize>> {
+        self.generate_uncached_impl(
+            prompt,
+            max_tokens,
+            &SamplingConfig {
+                temperature,
+                top_k,
+                top_p: 1.0,
+                repetition_penalty: 1.0,
+            },
+            rng,
+        )
+    }
+
+    /// [`Llama::generate_with_sampling`] without the KV cache; the
+    /// reference path for the cached sampling decoder. Greedy
+    /// output (including with a repetition penalty) matches the
+    /// cached path.
+    pub fn generate_uncached_with_sampling(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
+        sampling.validate()?;
+        self.generate_uncached_impl(prompt, max_tokens, sampling, rng)
+    }
+
+    fn generate_uncached_impl(
+        &self,
+        prompt: &[usize],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        rng: &mut Rng,
+    ) -> Result<Vec<usize>> {
         if prompt.is_empty() {
             return shape_err("llama generate: prompt must be non-empty");
         }
         let vocab = self.config.vocab_size;
+        // `sequence` is prompt + generated: exactly the seen set.
         let mut sequence: Vec<usize> = prompt.to_vec();
         let mut generated = Vec::new();
         for _ in 0..max_tokens {
             let start = sequence.len().saturating_sub(self.config.context);
             let logits = self.logits(&sequence[start..])?;
             let last = &logits[logits.len() - vocab..];
-            let next = sample_token(last, temperature, top_k, rng);
+            let next = sample_token_with_sampling(last, &sequence, sampling, rng);
             if next == EOS_ID {
                 break;
             }

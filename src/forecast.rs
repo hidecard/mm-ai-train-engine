@@ -60,12 +60,22 @@
 //! before intervals existed carry no calibration and interval prediction
 //! on them is an error asking for a retrain, never a fabricated width.
 //!
-//! Future exogenous inputs ([`ForecastModel::train_multi_future_exog`],
-//! MLP only): the model additionally reads the *known future* values of
-//! the non-target (exogenous) columns over the horizon — e.g. a planned
+//! Future exogenous inputs ([`ForecastModel::train_multi_future_exog`]
+//! for the MLP, [`ForecastModel::train_gru_multi_future_exog`] for the
+//! GRU): the model additionally reads the *known future* values of the
+//! non-target (exogenous) columns over the horizon — e.g. a planned
 //! promotion or a weather forecast — aligned step-for-step with the
-//! target horizon. Predicting such a model without those future values
-//! is an error, never a silent fallback.
+//! target horizon. The MLP takes them as extra flat inputs after the
+//! past window. The GRU instead extends its sequence: the `window`
+//! past steps (all columns) are followed by `horizon` future steps,
+//! each future step carrying the known exogenous values (normalized
+//! per column) in their column slots and `0.0` in the target slot —
+//! `0.0` normalized is the target's training mean, a placeholder for
+//! the unknown future target, so no target value leaks into the
+//! input. The linear head then maps the final hidden state (after the
+//! last future step) to the `horizon` outputs, as for a plain GRU.
+//! Predicting such a model without those future values is an error,
+//! never a silent fallback.
 
 use crate::data::{DataLoader, Dataset};
 use crate::error::{shape_err, Result};
@@ -104,13 +114,16 @@ pub const MAX_COLUMNS: usize = 64;
 pub const MAX_COLUMN_NAME_LEN: usize = 128;
 /// Largest GRU hidden-state width ([`ForecastKind::Gru`] is single-layer).
 pub const MAX_GRU_HIDDEN: usize = 256;
-/// Cap on `window * gru_hidden^2`. GRU training/prediction unrolls the
-/// window on the tape, copying the three `[hidden, hidden]` recurrent
-/// matrices into the tape at every step, so tape memory grows with this
-/// product; the cap keeps one unrolled batch's weight copies in the
-/// tens-of-MiB range instead of letting a long window with a wide hidden
-/// state demand unbounded memory. E.g. window 24 allows hidden up to 256,
-/// window 512 allows hidden up to 64.
+/// Cap on `steps * gru_hidden^2`, where `steps` is the unrolled
+/// sequence length: `window` for a plain GRU, `window + horizon` for a
+/// future-exogenous GRU (its sequence continues over the horizon).
+/// GRU training/prediction unrolls the sequence on the tape, copying
+/// the three `[hidden, hidden]` recurrent matrices into the tape at
+/// every step, so tape memory grows with this product; the cap keeps
+/// one unrolled batch's weight copies in the tens-of-MiB range instead
+/// of letting a long sequence with a wide hidden state demand
+/// unbounded memory. E.g. 24 steps allow hidden up to 256, 512 steps
+/// allow hidden up to 64.
 pub const MAX_GRU_UNROLL: usize = 2_097_152;
 /// Cap on one sample's total input elements: `window * columns`, plus
 /// `horizon * (columns - 1)` for a future-exogenous model. The existing
@@ -121,10 +134,12 @@ pub const MAX_FORECAST_INPUT_DIM: usize = 65_536;
 pub const INTERVAL_LEVELS: [u8; 3] = [80, 90, 95];
 
 const BATCH_SIZE: usize = 32;
-/// Cap on `batch * window * gru_hidden` for one unrolled GRU batch, so
-/// activation memory on the tape stays bounded at long windows / wide
-/// hidden states (the batch shrinks below [`BATCH_SIZE`] instead of the
-/// tape growing). Ordinary sizes (window 24, hidden 32) keep batch 32.
+/// Cap on `batch * steps * gru_hidden` for one unrolled GRU batch
+/// (`steps` = `window`, or `window + horizon` for a future-exogenous
+/// GRU), so activation memory on the tape stays bounded at long
+/// sequences / wide hidden states (the batch shrinks below
+/// [`BATCH_SIZE`] instead of the tape growing). Ordinary sizes
+/// (24 steps, hidden 32) keep batch 32.
 const GRU_BATCH_ELEMENTS: usize = 262_144;
 
 /// Which architecture a [`ForecastModel`] is. Stored in GGUF as
@@ -135,7 +150,8 @@ pub enum ForecastKind {
     /// Window MLP: whole window in at once, tanh hidden layers.
     #[default]
     Mlp,
-    /// Single-layer GRU over the window sequence + linear horizon head.
+    /// Single-layer GRU over the window sequence (extended over the
+    /// horizon for a future-exogenous model) + linear horizon head.
     Gru,
 }
 
@@ -501,8 +517,10 @@ impl GruForecaster {
     }
 
     /// Unrolled forward over normalized input rows (`rows[i]` is one
-    /// window flattened time-major: `window * input_dim` values, oldest
-    /// step first, columns in order within a step). Returns
+    /// sequence flattened time-major: `steps * input_dim` values, oldest
+    /// step first, columns in order within a step; `steps` is the
+    /// window, or window + horizon for a future-exogenous model).
+    /// Returns
     /// `(output_id, leaf_ids_by_param)` with output `[batch, horizon]`
     /// in normalized units.
     fn forward(
@@ -613,9 +631,11 @@ impl GruForecaster {
         Ok(())
     }
 
-    /// Batch size for one unrolled tape at this window/hidden size.
-    fn batch_size(&self, window: usize) -> usize {
-        let per_row = window.saturating_mul(self.hidden).max(1);
+    /// Batch size for one unrolled tape at this sequence length
+    /// (`steps` = window, or window + horizon with future exogenous
+    /// inputs) and hidden size.
+    fn batch_size(&self, steps: usize) -> usize {
+        let per_row = steps.saturating_mul(self.hidden).max(1);
         (GRU_BATCH_ELEMENTS / per_row).clamp(1, BATCH_SIZE)
     }
 }
@@ -648,8 +668,9 @@ pub struct ForecastModel {
     means: Vec<f32>,
     /// Per-column normalization stds, input order.
     stds: Vec<f32>,
-    /// True when the MLP also consumes known future exogenous values
-    /// over the horizon (see [`ForecastModel::train_multi_future_exog`]).
+    /// True when the model also consumes known future exogenous values
+    /// over the horizon (see [`ForecastModel::train_multi_future_exog`]
+    /// / [`ForecastModel::train_gru_multi_future_exog`]).
     future_exog: bool,
     /// Interval calibration from training validation residuals; `None`
     /// for models built from parts / loaded from pre-interval GGUF.
@@ -1221,6 +1242,46 @@ fn normalize_rows_multi(
         .collect()
 }
 
+/// Transform normalized flat rows (the `prepare_columns` /
+/// `predict_rows` layout: past `window * n_columns`, plus future
+/// `horizon * (n_columns - 1)` exogenous values when `future_exog`)
+/// into GRU sequence rows of `(window + horizon) * n_columns` values:
+/// the past steps unchanged, then one future step per horizon step
+/// holding the known exogenous values in their column slots and `0.0`
+/// in the target slot. `0.0` normalized is the target column's
+/// training mean — a placeholder for the unknown future target, never
+/// the true value, so nothing leaks. Without `future_exog` the rows
+/// already are the GRU sequence and pass through unchanged.
+fn gru_sequence_rows(
+    normalized: Vec<Vec<f32>>,
+    window: usize,
+    horizon: usize,
+    n_columns: usize,
+    target_idx: usize,
+    future_exog: bool,
+) -> Vec<Vec<f32>> {
+    if !future_exog {
+        return normalized;
+    }
+    let exog = exog_indices(n_columns, target_idx);
+    let past = window * n_columns;
+    normalized
+        .into_iter()
+        .map(|row| {
+            let mut seq = Vec::with_capacity((window + horizon) * n_columns);
+            seq.extend_from_slice(&row[..past]);
+            for step in 0..horizon {
+                let mut future_step = vec![0.0; n_columns];
+                for (j, &c) in exog.iter().enumerate() {
+                    future_step[c] = row[past + step * exog.len() + j];
+                }
+                seq.extend_from_slice(&future_step);
+            }
+            seq
+        })
+        .collect()
+}
+
 fn validate_mean_std(mean: f32, std: f32) -> Result<()> {
     if !mean.is_finite() {
         return shape_err(format!("forecast: mean must be finite, got {mean}"));
@@ -1272,9 +1333,11 @@ fn validate_columns_meta(
 }
 
 /// GRU shape caps: hidden width range plus the unroll-memory cap
-/// ([`MAX_GRU_UNROLL`]). Checked arithmetic throughout — a hostile
-/// window/hidden pair is an error, never an overflow or huge allocation.
-fn validate_gru_shape(window: usize, hidden: usize) -> Result<()> {
+/// ([`MAX_GRU_UNROLL`]) over `steps` unrolled steps (`window`, or
+/// `window + horizon` for a future-exogenous GRU). Checked arithmetic
+/// throughout — a hostile steps/hidden pair is an error, never an
+/// overflow or huge allocation.
+fn validate_gru_shape(steps: usize, hidden: usize) -> Result<()> {
     if hidden == 0 || hidden > MAX_GRU_HIDDEN {
         return shape_err(format!(
             "forecast gru: hidden width must be in 1..={MAX_GRU_HIDDEN}, got {hidden}"
@@ -1282,12 +1345,12 @@ fn validate_gru_shape(window: usize, hidden: usize) -> Result<()> {
     }
     let unroll = hidden
         .checked_mul(hidden)
-        .and_then(|sq| sq.checked_mul(window));
+        .and_then(|sq| sq.checked_mul(steps));
     match unroll {
         Some(n) if n <= MAX_GRU_UNROLL => Ok(()),
         _ => shape_err(format!(
-            "forecast gru: window {window} x hidden {hidden}^2 exceeds the \
-             {MAX_GRU_UNROLL} unroll cap; shorten the window or narrow the hidden state"
+            "forecast gru: {steps} steps x hidden {hidden}^2 exceeds the \
+             {MAX_GRU_UNROLL} unroll cap; shorten the window/horizon or narrow the hidden state"
         )),
     }
 }
@@ -1379,9 +1442,8 @@ impl ForecastModel {
     /// requires those values ([`ForecastModel::predict_future_exog`]);
     /// the plain predict paths error on such a model. Interval
     /// calibration uses the true future exogenous values on the
-    /// validation windows. MLP only — the GRU has no future-input path
-    /// ([`ForecastModel::train_multi_with_kind_future_exog`] errors for
-    /// [`ForecastKind::Gru`]).
+    /// validation windows. For the GRU equivalent see
+    /// [`ForecastModel::train_gru_multi_future_exog`].
     ///
     /// Errors: as [`ForecastModel::train_multi`], plus fewer than 2
     /// columns (no exogenous column) or an input dimension over
@@ -1413,8 +1475,11 @@ impl ForecastModel {
     }
 
     /// [`ForecastModel::train_multi_with_kind`] with future exogenous
-    /// inputs. MLP only: [`ForecastKind::Gru`] with future exogenous
-    /// inputs is a clear error, not a silent ignore.
+    /// inputs. Both kinds support them: the MLP reads the future
+    /// values as extra flat inputs, the GRU extends its sequence over
+    /// the horizon (see [`ForecastModel::train_gru_multi_future_exog`]).
+    /// `hidden` follows the same convention (MLP layer widths, or
+    /// exactly one GRU hidden-state width).
     #[allow(clippy::too_many_arguments)] // mirrors `train_multi_with_kind`
     pub fn train_multi_with_kind_future_exog(
         kind: ForecastKind,
@@ -1431,9 +1496,17 @@ impl ForecastModel {
             ForecastKind::Mlp => Self::train_multi_future_exog(
                 columns, target_idx, window, horizon, hidden, epochs, lr, seed,
             ),
-            ForecastKind::Gru => shape_err(
-                "forecast future-exog: GRU models do not support future exogenous inputs; use --model mlp (ForecastKind::Mlp) for --future-exog",
-            ),
+            ForecastKind::Gru => {
+                let [width] = hidden else {
+                    return shape_err(format!(
+                        "forecast gru: hidden must hold exactly one width \
+                         (single-layer GRU), got {hidden:?}"
+                    ));
+                };
+                Self::train_gru_multi_future_exog(
+                    columns, target_idx, window, horizon, *width, epochs, lr, seed,
+                )
+            }
         }
     }
 
@@ -1591,8 +1664,8 @@ impl ForecastModel {
     /// long windows / wide hidden states to bound tape memory.
     ///
     /// Errors: as [`ForecastModel::train`], plus `hidden` outside
-    /// `1..=`[`MAX_GRU_HIDDEN`] or `window * hidden^2` over
-    /// [`MAX_GRU_UNROLL`].
+    /// `1..=`[`MAX_GRU_HIDDEN`] or `steps * hidden^2` over
+    /// [`MAX_GRU_UNROLL`] (`steps` = `window` here).
     pub fn train_gru(
         series: &[f32],
         window: usize,
@@ -1612,6 +1685,7 @@ impl ForecastModel {
             lr,
             seed,
             Vec::new(),
+            false,
         )
     }
 
@@ -1642,6 +1716,56 @@ impl ForecastModel {
             lr,
             seed,
             generated_column_names(columns.len()),
+            false,
+        )
+    }
+
+    /// Train a multivariate GRU with **future exogenous** inputs: the
+    /// GRU sequence is the last `window` steps of every column
+    /// followed by `horizon` future steps. Each future step carries
+    /// the known future values of the non-target columns (normalized
+    /// per column) in their column slots and `0.0` in the target slot
+    /// — `0.0` normalized is the target's training mean, a placeholder
+    /// for the unknown future target, so the true future target never
+    /// enters the input (no leakage). The linear head maps the final
+    /// hidden state, after the last future step, to the `horizon`
+    /// target values, exactly as in [`ForecastModel::train_gru`].
+    /// Use when future exogenous values are genuinely known at predict
+    /// time (planned prices/promotions, calendar features, weather
+    /// forecasts); prediction requires them
+    /// ([`ForecastModel::predict_future_exog`]) and the plain predict
+    /// paths error on such a model. Interval calibration uses the true
+    /// future exogenous values on the validation windows. Otherwise as
+    /// [`ForecastModel::train_gru_multi`] /
+    /// [`ForecastModel::train_multi_future_exog`]; the unroll cap
+    /// ([`MAX_GRU_UNROLL`]) and the training batch size account for
+    /// all `window + horizon` steps.
+    ///
+    /// Errors: as [`ForecastModel::train_gru_multi`], plus fewer than
+    /// 2 columns (no exogenous column).
+    #[allow(clippy::too_many_arguments)] // mirrors `train_gru_multi`
+    pub fn train_gru_multi_future_exog(
+        columns: &[Vec<f32>],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: usize,
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        let refs: Vec<&[f32]> = columns.iter().map(|c| c.as_slice()).collect();
+        Self::train_gru_columns(
+            &refs,
+            target_idx,
+            window,
+            horizon,
+            hidden,
+            epochs,
+            lr,
+            seed,
+            generated_column_names(columns.len()),
+            true,
         )
     }
 
@@ -1656,20 +1780,43 @@ impl ForecastModel {
         lr: f32,
         seed: u64,
         column_names: Vec<String>,
+        future_exog: bool,
     ) -> Result<(Self, ForecastReport)> {
         validate_window_horizon(window, horizon)?;
-        validate_gru_shape(window, hidden)?;
-        let prepared = prepare_columns(columns, target_idx, window, horizon, epochs, lr, false)?;
-        let col_idx = input_column_indices(window, horizon, prepared.n_columns, target_idx, false);
-        let train_x =
-            normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds, &col_idx);
+        // A future-exogenous GRU unrolls over the horizon too, so the
+        // unroll cap and batch size see all window + horizon steps.
+        let steps = if future_exog {
+            window + horizon
+        } else {
+            window
+        };
+        validate_gru_shape(steps, hidden)?;
+        let prepared = prepare_columns(
+            columns,
+            target_idx,
+            window,
+            horizon,
+            epochs,
+            lr,
+            future_exog,
+        )?;
+        let col_idx =
+            input_column_indices(window, horizon, prepared.n_columns, target_idx, future_exog);
+        let train_x = gru_sequence_rows(
+            normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds, &col_idx),
+            window,
+            horizon,
+            prepared.n_columns,
+            target_idx,
+            future_exog,
+        );
         let train_y = normalize_rows(&prepared.train_y, prepared.mean(), prepared.std());
 
         let mut gru = GruForecaster::new(hidden, horizon, prepared.n_columns, &mut Rng::new(seed));
         let mut optimizer = AdamW::new(lr);
         let mut shuffle_rng = Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
         let mut order: Vec<usize> = (0..train_x.len()).collect();
-        let batch_size = gru.batch_size(window).min(train_x.len()).max(1);
+        let batch_size = gru.batch_size(steps).min(train_x.len()).max(1);
         let mut final_loss = f64::NAN;
         for _ in 0..epochs {
             shuffle_rng.shuffle(&mut order);
@@ -1896,8 +2043,9 @@ impl ForecastModel {
     /// [`ForecastModel::params`]). Parameters may be in any order; the
     /// set must match exactly — missing, extra, duplicated, mis-shaped,
     /// or non-finite tensors are errors, as are out-of-range
-    /// `window`/`horizon`/`hidden`, a `window * hidden^2` over
-    /// [`MAX_GRU_UNROLL`], and insane normalization stats.
+    /// `window`/`horizon`/`hidden`, a `steps * hidden^2` over
+    /// [`MAX_GRU_UNROLL`] (`steps` = `window` here), and insane
+    /// normalization stats.
     pub fn from_parts_gru(
         window: usize,
         horizon: usize,
@@ -1934,22 +2082,75 @@ impl ForecastModel {
         hidden: usize,
         params: Vec<Param>,
     ) -> Result<Self> {
+        Self::from_parts_gru_multi_future_exog(
+            window,
+            horizon,
+            means,
+            stds,
+            target_idx,
+            column_names,
+            hidden,
+            params,
+            false,
+        )
+    }
+
+    /// [`ForecastModel::from_parts_gru_multi`] with the
+    /// future-exogenous flag (GGUF import): when `future_exog` is true
+    /// the model needs at least 2 columns (one target plus at least one
+    /// exogenous column) and the unroll cap ([`MAX_GRU_UNROLL`])
+    /// covers all `window + horizon` sequence steps. The parameter
+    /// shapes are unchanged — a future-exogenous GRU differs only in
+    /// how prediction extends the sequence over the horizon (known
+    /// exogenous values, `0.0` normalized target placeholder; see
+    /// [`ForecastModel::train_gru_multi_future_exog`]). Interval
+    /// calibration is attached separately with
+    /// [`ForecastModel::set_interval_calibration`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_gru_multi_future_exog(
+        window: usize,
+        horizon: usize,
+        means: &[f32],
+        stds: &[f32],
+        target_idx: usize,
+        column_names: Vec<String>,
+        hidden: usize,
+        params: Vec<Param>,
+        future_exog: bool,
+    ) -> Result<Self> {
         validate_window_horizon(window, horizon)?;
-        validate_gru_shape(window, hidden)?;
+        let steps = if future_exog {
+            window + horizon
+        } else {
+            window
+        };
+        validate_gru_shape(steps, hidden)?;
         validate_columns_meta(means, stds, target_idx, &column_names)?;
-        let gru = GruForecaster::from_params(hidden, horizon, means.len(), params)?;
+        let n_columns = means.len();
+        if future_exog && n_columns < 2 {
+            return shape_err(
+                "forecast future-exog: need at least 2 columns (one target plus at least one exogenous column)",
+            );
+        }
+        let input_dim = forecast_input_dim(window, horizon, n_columns, future_exog);
+        if input_dim > MAX_FORECAST_INPUT_DIM {
+            return shape_err(format!(
+                "forecast: input dimension {input_dim} exceeds the {MAX_FORECAST_INPUT_DIM} cap"
+            ));
+        }
+        let gru = GruForecaster::from_params(hidden, horizon, n_columns, params)?;
         Ok(Self {
             inner: ForecastInner::Gru(gru),
             window,
             horizon,
             mean: means[target_idx],
             std: stds[target_idx],
-            n_columns: means.len(),
+            n_columns,
             target_idx,
             column_names,
             means: means.to_vec(),
             stds: stds.to_vec(),
-            future_exog: false,
+            future_exog,
             interval_calibration: None,
         })
     }
@@ -2050,8 +2251,10 @@ impl ForecastModel {
     /// [`ForecastModel::exog_column_names`]) at horizon step `step`,
     /// original units, all finite — any other shape is an error.
     /// Only valid on a model trained with
-    /// [`ForecastModel::train_multi_future_exog`]; on any other model
-    /// this is an error (the values would have nowhere to go).
+    /// [`ForecastModel::train_multi_future_exog`] (MLP) or
+    /// [`ForecastModel::train_gru_multi_future_exog`] (GRU); on any
+    /// other model this is an error (the values would have nowhere to
+    /// go).
     pub fn predict_future_exog(
         &self,
         recent_rows: &[Vec<f32>],
@@ -2076,7 +2279,7 @@ impl ForecastModel {
     fn future_flat(&self, recent_rows: &[Vec<f32>], future_exog: &[Vec<f32>]) -> Result<Vec<f32>> {
         if !self.future_exog {
             return shape_err(
-                "forecast predict_future_exog: this model was not trained with future exogenous inputs; use predict / predict_multi (retrain with train_multi_future_exog / --future-exog to use future values)",
+                "forecast predict_future_exog: this model was not trained with future exogenous inputs; use predict / predict_multi (retrain with train_multi_future_exog / train_gru_multi_future_exog / --future-exog to use future values)",
             );
         }
         let n_exog = self.n_columns - 1;
@@ -2263,10 +2466,26 @@ impl ForecastModel {
                 mlp.predict(&flat, rows.len())?
             }
             ForecastInner::Gru(gru) => {
+                // A future-exogenous GRU's sequence continues over the
+                // horizon: known exogenous values in their slots, 0.0
+                // normalized (training mean) in the target slot.
+                let steps = if self.future_exog {
+                    self.window + self.horizon
+                } else {
+                    self.window
+                };
+                let sequence = gru_sequence_rows(
+                    normalized,
+                    self.window,
+                    self.horizon,
+                    self.n_columns,
+                    self.target_idx,
+                    self.future_exog,
+                );
                 // Chunked so one unrolled tape stays memory-bounded
                 // however many rows are predicted at once.
                 let mut out = Vec::with_capacity(rows.len() * self.horizon);
-                for chunk in normalized.chunks(gru.batch_size(self.window).max(1)) {
+                for chunk in sequence.chunks(gru.batch_size(steps).max(1)) {
                     let mut tape = Tape::new();
                     let (out_id, _) = gru.forward(&mut tape, chunk)?;
                     out.extend_from_slice(tape.data(out_id)?);
@@ -2351,7 +2570,10 @@ impl ForecastModel {
     /// Flattened input width of one sample (`window * n_columns`, plus
     /// `horizon * (n_columns - 1)` future exogenous values for a
     /// future-exogenous model); the MLP's input dimension. (The GRU
-    /// consumes `n_columns` per step and never has future inputs.)
+    /// consumes `n_columns` per step over `window` steps — or
+    /// `window + horizon` steps for a future-exogenous model, whose
+    /// future steps add a `0.0` normalized target placeholder — so its
+    /// sequence row is wider than this flat layout.)
     pub fn input_dim(&self) -> usize {
         forecast_input_dim(self.window, self.horizon, self.n_columns, self.future_exog)
     }
@@ -2451,8 +2673,11 @@ impl ForecastModel {
 
     /// Architecture sizes. MLP: layer sizes, e.g. `[24, 64, 32, 6]`
     /// (window x columns, hidden..., horizon). GRU: `[window, hidden, horizon]`
-    /// (sequence length, hidden-state width, horizon) — not layer sizes,
-    /// since the GRU consumes the window one step at a time.
+    /// (past window, hidden-state width, horizon) — not layer sizes,
+    /// since the GRU consumes the sequence one step at a time. A
+    /// future-exogenous GRU keeps this same triple; its sequence runs
+    /// `window + horizon` steps, which the future-exogenous flag
+    /// records separately.
     pub fn sizes(&self) -> Vec<usize> {
         match &self.inner {
             ForecastInner::Mlp(mlp) => mlp.sizes(),
@@ -2513,7 +2738,8 @@ pub struct ForecastMultiConfig {
     /// Column names in input order; empty generates `col0`, `col1`, ...
     pub column_names: Vec<String>,
     /// Also read known future exogenous values over the horizon
-    /// ([`ForecastModel::train_multi_future_exog`]); MLP only.
+    /// ([`ForecastModel::train_multi_future_exog`] for the MLP,
+    /// [`ForecastModel::train_gru_multi_future_exog`] for the GRU).
     pub future_exog: bool,
 }
 

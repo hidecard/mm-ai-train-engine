@@ -43,6 +43,10 @@
 ///   char* mmte_explain_ensemble_json(const char* input_json);
 ///     // caller frees; same request/reply as mmte_explain_json,
 ///     // its presence marks ensemble-explain support
+///   char* mmte_evaluate_json(const char* input_json); // caller frees
+///     // explain-shaped request (model_json or model_gguf_base64
+///     // ensemble bundle + csv + label), metrics reply; its
+///     // presence marks evaluate support for both model kinds
 ///
 /// The GGUF export pair, the chat pair, the text-training entry
 /// point, the image train/predict pair, the audio train/predict
@@ -55,12 +59,13 @@
 /// training / image prediction / audio training / audio
 /// prediction / forecast training / forecast prediction / tune /
 /// cross-validation / ensemble training / ensemble prediction /
-/// explain / ensemble explain
+/// explain / ensemble explain / evaluate
 /// report
 /// unavailable so the UI can explain instead of failing
 /// silently. Text chat, text training, the image CNN, audio
 /// classification, forecast training/prediction, tune,
-/// cross-validation, ensemble training/prediction and explain
+/// cross-validation, ensemble training/prediction, explain and
+/// evaluate
 /// have no pure-Dart fallback — they only run in Rust —
 /// so the Bot page keeps its MLP flow and the Train page keeps
 /// its CSV flow, each showing a clear message when the Rust
@@ -137,6 +142,7 @@ typedef _PredictEnsembleDart =
 typedef _PredictEnsembleBase64Native =
     Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 typedef _ExplainNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
+typedef _EvaluateNative = Pointer<Utf8> Function(Pointer<Utf8> inputJson);
 
 /// Exports [modelJson] as GGUF bytes, or returns null when GGUF
 /// export is unavailable (no native library / older library without
@@ -2726,6 +2732,516 @@ Future<RustExplainResult> explainInIsolate(String inputJson) {
   });
 }
 
+/// Per-class precision / recall / F1 from `mmte_evaluate_json`
+/// (`zero_division = 0`: a class never predicted has precision
+/// 0, a class with no support has recall 0).
+class RustEvaluateClassMetrics {
+  const RustEvaluateClassMetrics({
+    required this.name,
+    required this.precision,
+    required this.recall,
+    required this.f1,
+    required this.support,
+    required this.predicted,
+  });
+
+  final String name;
+  final double precision;
+  final double recall;
+  final double f1;
+
+  /// True examples of this class in the evaluated data.
+  final int support;
+
+  /// Examples predicted as this class.
+  final int predicted;
+}
+
+/// One equal-width calibration bin from `mmte_evaluate_json`
+/// (top-label: predicted-class probability vs correctness).
+/// [meanPredicted] / [observedFrequency] are null for an empty
+/// bin — the engine reports JSON `null`, never NaN.
+class RustEvaluateCalibrationBin {
+  const RustEvaluateCalibrationBin({
+    required this.lower,
+    required this.upper,
+    required this.count,
+    this.meanPredicted,
+    this.observedFrequency,
+  });
+
+  final double lower;
+  final double upper;
+  final int count;
+  final double? meanPredicted;
+  final double? observedFrequency;
+}
+
+/// Per-output MAE / RMSE / R² from `mmte_evaluate_json`.
+/// [r2] is null when the actual values are constant (R²
+/// undefined there — the engine reports `null`, never NaN).
+class RustEvaluateOutputMetrics {
+  const RustEvaluateOutputMetrics({
+    required this.name,
+    required this.mae,
+    required this.rmse,
+    this.r2,
+  });
+
+  final String name;
+  final double mae;
+  final double rmse;
+  final double? r2;
+}
+
+/// Result of one evaluate run (`mmte_evaluate_json`): metrics
+/// for a trained tabular model on a labelled CSV. The metrics
+/// describe exactly the CSV that was passed in — whether that
+/// data is held out or the training data itself is the
+/// caller's to label honestly (the Train page passes its
+/// training CSV and says in-sample). On failure [error] says
+/// why (including no Rust engine / older build without the
+/// symbol). Undefined metrics are null, never NaN.
+class RustEvaluateResult {
+  const RustEvaluateResult({
+    required this.task,
+    required this.rows,
+    this.labelColumn,
+    this.kind,
+    this.members,
+    this.eceReliable,
+    this.notes = const [],
+    this.classNames = const [],
+    this.accuracy,
+    this.logLoss,
+    this.brierScore,
+    this.brierScoreBinary,
+    this.rocAucMacro,
+    this.prAucMacro,
+    this.calibrationEce,
+    this.calibrationMaxError,
+    this.calibrationBins = const [],
+    this.perClass = const [],
+    this.confusion = const [],
+    this.outputs = const [],
+    this.mae,
+    this.rmse,
+    this.r2,
+  }) : error = null;
+
+  const RustEvaluateResult.failure(String message)
+    : task = '',
+      rows = 0,
+      labelColumn = null,
+      kind = null,
+      members = null,
+      eceReliable = null,
+      notes = const [],
+      classNames = const [],
+      accuracy = null,
+      logLoss = null,
+      brierScore = null,
+      brierScoreBinary = null,
+      rocAucMacro = null,
+      prAucMacro = null,
+      calibrationEce = null,
+      calibrationMaxError = null,
+      calibrationBins = const [],
+      perClass = const [],
+      confusion = const [],
+      outputs = const [],
+      mae = null,
+      rmse = null,
+      r2 = null,
+      error = message;
+
+  /// `classification` or `regression`.
+  final String task;
+
+  /// Rows scored.
+  final int rows;
+
+  /// Label/target column the engine evaluated against.
+  final String? labelColumn;
+
+  /// Model kind evaluated: `mlp` (single model) or `ensemble`
+  /// (averaged bundle); null on older replies.
+  final String? kind;
+
+  /// Member count when [kind] is `ensemble`, else null.
+  final int? members;
+
+  /// Small-n calibration flag from the engine: false when the
+  /// classification rows are too few for ECE to mean much
+  /// (< 100), null for regression (no calibration).
+  final bool? eceReliable;
+
+  /// Honest caveats from the engine (absent classes, undefined
+  /// AUC/R², small-sample ECE, …), shown next to the numbers.
+  final List<String> notes;
+
+  // Classification (null/empty for regression).
+  final List<String> classNames;
+  final double? accuracy;
+  final double? logLoss;
+
+  /// Multiclass Brier score, range 0..2 (0 is perfect).
+  final double? brierScore;
+
+  /// Binary Brier score, range 0..1; two-class models only.
+  final double? brierScoreBinary;
+
+  /// Macro one-vs-rest ROC AUC; null when no class has both a
+  /// positive and a negative example (e.g. single-class data).
+  final double? rocAucMacro;
+
+  /// Macro one-vs-rest PR AUC (average precision); null when
+  /// no class has a positive example.
+  final double? prAucMacro;
+
+  /// Top-label expected calibration error and largest bin gap.
+  final double? calibrationEce;
+  final double? calibrationMaxError;
+  final List<RustEvaluateCalibrationBin> calibrationBins;
+  final List<RustEvaluateClassMetrics> perClass;
+
+  /// `confusion[true][predicted]` counts, in [classNames]
+  /// order.
+  final List<List<int>> confusion;
+
+  // Regression (null/empty for classification). Pooled over
+  // every target value; [r2] null when actuals are constant.
+  final List<RustEvaluateOutputMetrics> outputs;
+  final double? mae;
+  final double? rmse;
+  final double? r2;
+
+  final String? error;
+
+  bool get isEnsemble => kind == 'ensemble';
+  bool get isClassification => task == 'classification';
+  bool get ok => error == null;
+}
+
+/// Encode one `mmte_evaluate_json` request:
+/// `{"model_json":"...","csv":"x1,x2,label\n...",
+/// "label":"label"}` — explain's request shape minus
+/// repeats/seed, so payload building is shared. Pure,
+/// unit-testable.
+String encodeEvaluateRequest({
+  required String modelJson,
+  required String csv,
+  required String label,
+}) {
+  return jsonEncode({'model_json': modelJson, 'csv': csv, 'label': label});
+}
+
+/// Encode one ensemble evaluate request for
+/// `mmte_evaluate_json` (the same symbol scores both kinds):
+/// `{"model_gguf_base64":"...","csv":"...","label":"label"}`.
+/// The bundle is scored on its averaged predictions — mean
+/// class probabilities / mean outputs. Pure function so the
+/// request shape is unit-testable.
+String encodeEnsembleEvaluateRequest({
+  required Uint8List ggufBytes,
+  required String csv,
+  required String label,
+}) {
+  return jsonEncode({
+    'model_gguf_base64': base64Encode(ggufBytes),
+    'csv': csv,
+    'label': label,
+  });
+}
+
+double? _evaluateOptNumber(Object? value) =>
+    value is num && value.isFinite ? value.toDouble() : null;
+
+bool _evaluateIsOptNumber(Object? value) =>
+    value == null || (value is num && value.isFinite);
+
+/// Parse the JSON reply from `mmte_evaluate_json`:
+/// `{"ok":true,"kind":"mlp"|"ensemble","members":n,
+/// "ece_reliable":bool|null,"task":"classification",
+/// "rows":120,"label_column":"label","classification":
+/// {"accuracy":0.9,"log_loss":…,"brier_score":…,
+/// "roc_auc_macro_ovr":…|null,"calibration":{"ece":…,
+/// "bins":[…]},"per_class":[…],"confusion_matrix":[[…]]},
+/// "regression":null,"notes":[…]}` (regression swaps the two
+/// metric objects), or `{"ok":false,"error":"..."}` /
+/// `{"error":"..."}`. Undefined metrics arrive as `null` and
+/// stay null. Malformed replies become an error result, never
+/// a crash. Pure, unit-testable.
+RustEvaluateResult parseRustEvaluateReply(String jsonText) {
+  const malformed = RustEvaluateResult.failure(
+    'malformed reply from Rust engine',
+  );
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    return malformed;
+  }
+  if (decoded is! Map<String, dynamic>) return malformed;
+  final error = decoded['error'];
+  if (error is String) return RustEvaluateResult.failure(error);
+  if (decoded['ok'] == false) return malformed;
+  final task = decoded['task'];
+  final rows = decoded['rows'];
+  if ((task != 'classification' && task != 'regression') ||
+      rows is! num ||
+      rows < 1 ||
+      rows % 1 != 0) {
+    return malformed;
+  }
+  final kind = decoded['kind'];
+  final members = decoded['members'];
+  if ((kind != null && kind != 'mlp' && kind != 'ensemble') ||
+      (members != null &&
+          (members is! num || members < 1 || members % 1 != 0)) ||
+      (kind == 'ensemble' && members == null)) {
+    return malformed;
+  }
+  final eceReliable = decoded['ece_reliable'];
+  if (eceReliable != null && eceReliable is! bool) return malformed;
+  final notesRaw = decoded['notes'];
+  final notes = <String>[];
+  if (notesRaw != null) {
+    if (notesRaw is! List) return malformed;
+    for (final note in notesRaw) {
+      if (note is! String) return malformed;
+      notes.add(note);
+    }
+  }
+  final labelColumn = decoded['label_column'];
+
+  if (task == 'classification') {
+    final metrics = decoded['classification'];
+    if (metrics is! Map<String, dynamic>) return malformed;
+    final classNamesRaw = metrics['class_names'];
+    final accuracy = metrics['accuracy'];
+    if (classNamesRaw is! List ||
+        classNamesRaw.isEmpty ||
+        accuracy is! num ||
+        !accuracy.isFinite ||
+        !_evaluateIsOptNumber(metrics['log_loss']) ||
+        !_evaluateIsOptNumber(metrics['brier_score']) ||
+        !_evaluateIsOptNumber(metrics['brier_score_binary']) ||
+        !_evaluateIsOptNumber(metrics['roc_auc_macro_ovr']) ||
+        !_evaluateIsOptNumber(metrics['pr_auc_macro_ovr'])) {
+      return malformed;
+    }
+    final classNames = <String>[];
+    for (final name in classNamesRaw) {
+      if (name is! String || name.isEmpty) return malformed;
+      classNames.add(name);
+    }
+    final perClassRaw = metrics['per_class'];
+    if (perClassRaw is! List || perClassRaw.length != classNames.length) {
+      return malformed;
+    }
+    final perClass = <RustEvaluateClassMetrics>[];
+    for (final entry in perClassRaw) {
+      if (entry is! Map<String, dynamic>) return malformed;
+      final name = entry['name'];
+      final precision = entry['precision'];
+      final recall = entry['recall'];
+      final f1 = entry['f1'];
+      final support = entry['support'];
+      final predicted = entry['predicted'];
+      if (name is! String ||
+          precision is! num ||
+          !precision.isFinite ||
+          recall is! num ||
+          !recall.isFinite ||
+          f1 is! num ||
+          !f1.isFinite ||
+          support is! num ||
+          support < 0 ||
+          support % 1 != 0 ||
+          predicted is! num ||
+          predicted < 0 ||
+          predicted % 1 != 0) {
+        return malformed;
+      }
+      perClass.add(
+        RustEvaluateClassMetrics(
+          name: name,
+          precision: precision.toDouble(),
+          recall: recall.toDouble(),
+          f1: f1.toDouble(),
+          support: support.toInt(),
+          predicted: predicted.toInt(),
+        ),
+      );
+    }
+    final confusionRaw = metrics['confusion_matrix'];
+    if (confusionRaw is! List || confusionRaw.length != classNames.length) {
+      return malformed;
+    }
+    final confusion = <List<int>>[];
+    for (final rowRaw in confusionRaw) {
+      if (rowRaw is! List || rowRaw.length != classNames.length) {
+        return malformed;
+      }
+      final row = <int>[];
+      for (final count in rowRaw) {
+        if (count is! num || count < 0 || count % 1 != 0) {
+          return malformed;
+        }
+        row.add(count.toInt());
+      }
+      confusion.add(row);
+    }
+    // Calibration is present whenever probabilities are (model
+    // evaluation always has them); tolerate its absence.
+    double? calibrationEce;
+    double? calibrationMaxError;
+    final calibrationBins = <RustEvaluateCalibrationBin>[];
+    final calibration = metrics['calibration'];
+    if (calibration != null) {
+      if (calibration is! Map<String, dynamic> ||
+          !_evaluateIsOptNumber(calibration['ece']) ||
+          !_evaluateIsOptNumber(calibration['maximum_calibration_error'])) {
+        return malformed;
+      }
+      calibrationEce = _evaluateOptNumber(calibration['ece']);
+      calibrationMaxError = _evaluateOptNumber(
+        calibration['maximum_calibration_error'],
+      );
+      final binsRaw = calibration['bins'];
+      if (binsRaw != null) {
+        if (binsRaw is! List) return malformed;
+        for (final binRaw in binsRaw) {
+          if (binRaw is! Map<String, dynamic>) return malformed;
+          final lower = binRaw['lower'];
+          final upper = binRaw['upper'];
+          final count = binRaw['count'];
+          if (lower is! num ||
+              !lower.isFinite ||
+              upper is! num ||
+              !upper.isFinite ||
+              count is! num ||
+              count < 0 ||
+              count % 1 != 0 ||
+              !_evaluateIsOptNumber(binRaw['mean_predicted']) ||
+              !_evaluateIsOptNumber(binRaw['observed_frequency'])) {
+            return malformed;
+          }
+          calibrationBins.add(
+            RustEvaluateCalibrationBin(
+              lower: lower.toDouble(),
+              upper: upper.toDouble(),
+              count: count.toInt(),
+              meanPredicted: _evaluateOptNumber(binRaw['mean_predicted']),
+              observedFrequency: _evaluateOptNumber(
+                binRaw['observed_frequency'],
+              ),
+            ),
+          );
+        }
+      }
+    }
+    return RustEvaluateResult(
+      task: task as String,
+      rows: rows.toInt(),
+      labelColumn: labelColumn is String ? labelColumn : null,
+      kind: kind is String ? kind : null,
+      members: members is num ? members.toInt() : null,
+      eceReliable: eceReliable is bool ? eceReliable : null,
+      notes: notes,
+      classNames: classNames,
+      accuracy: accuracy.toDouble(),
+      logLoss: _evaluateOptNumber(metrics['log_loss']),
+      brierScore: _evaluateOptNumber(metrics['brier_score']),
+      brierScoreBinary: _evaluateOptNumber(metrics['brier_score_binary']),
+      rocAucMacro: _evaluateOptNumber(metrics['roc_auc_macro_ovr']),
+      prAucMacro: _evaluateOptNumber(metrics['pr_auc_macro_ovr']),
+      calibrationEce: calibrationEce,
+      calibrationMaxError: calibrationMaxError,
+      calibrationBins: calibrationBins,
+      perClass: perClass,
+      confusion: confusion,
+    );
+  }
+
+  final metrics = decoded['regression'];
+  if (metrics is! Map<String, dynamic>) return malformed;
+  final mae = metrics['mae'];
+  final rmse = metrics['rmse'];
+  if (mae is! num ||
+      !mae.isFinite ||
+      rmse is! num ||
+      !rmse.isFinite ||
+      !_evaluateIsOptNumber(metrics['r2'])) {
+    return malformed;
+  }
+  final outputsRaw = metrics['outputs'];
+  if (outputsRaw is! List || outputsRaw.isEmpty) return malformed;
+  final outputs = <RustEvaluateOutputMetrics>[];
+  for (final entry in outputsRaw) {
+    if (entry is! Map<String, dynamic>) return malformed;
+    final name = entry['name'];
+    final outMae = entry['mae'];
+    final outRmse = entry['rmse'];
+    if (name is! String ||
+        outMae is! num ||
+        !outMae.isFinite ||
+        outRmse is! num ||
+        !outRmse.isFinite ||
+        !_evaluateIsOptNumber(entry['r2'])) {
+      return malformed;
+    }
+    outputs.add(
+      RustEvaluateOutputMetrics(
+        name: name,
+        mae: outMae.toDouble(),
+        rmse: outRmse.toDouble(),
+        r2: _evaluateOptNumber(entry['r2']),
+      ),
+    );
+  }
+  return RustEvaluateResult(
+    task: task as String,
+    rows: rows.toInt(),
+    labelColumn: labelColumn is String ? labelColumn : null,
+    kind: kind is String ? kind : null,
+    members: members is num ? members.toInt() : null,
+    eceReliable: eceReliable is bool ? eceReliable : null,
+    notes: notes,
+    outputs: outputs,
+    mae: mae.toDouble(),
+    rmse: rmse.toDouble(),
+    r2: _evaluateOptNumber(metrics['r2']),
+  );
+}
+
+/// Runs one evaluate request and returns its result.
+/// Injectable so widget tests can fake evaluate without a
+/// native library; the default ([evaluateInIsolate]) runs the
+/// real Rust evaluate in a background isolate.
+typedef EvaluateRunner = Future<RustEvaluateResult> Function(String inputJson);
+
+/// Default [EvaluateRunner]: load the Rust engine *inside* a
+/// background isolate and evaluate there (scoring every row
+/// through the model can take a moment on a phone). One
+/// symbol scores both single models and ensemble bundles, so
+/// no separate ensemble check is needed. No native library /
+/// older build without `mmte_evaluate_json` = a failure
+/// result the UI explains — there is no fake Dart metrics
+/// fallback.
+Future<RustEvaluateResult> evaluateInIsolate(String inputJson) {
+  return Isolate.run(() {
+    final engine = RustEngine.tryLoad();
+    if (engine == null || !engine.canEvaluate) {
+      return const RustEvaluateResult.failure(
+        'evaluate is unavailable in this Rust engine build',
+      );
+    }
+    return engine.evaluate(inputJson);
+  });
+}
+
 /// Text Q&A engine for the Bot page. [RustEngine] is the real
 /// implementation (native library); widget tests inject a fake so
 /// chat mode is testable without the library.
@@ -2784,6 +3300,7 @@ class RustEngine
     this._predictEnsembleBase64,
     this._explain,
     this._explainEnsemble,
+    this._evaluate,
   ]);
 
   final _PredictNative _predict;
@@ -2874,6 +3391,12 @@ class RustEngine
   /// may still work then; the Train page says ensemble explain
   /// needs a newer build).
   final _ExplainNative? _explainEnsemble;
+
+  /// Evaluate entry point; null when the loaded library
+  /// predates `mmte_evaluate_json` (the Train page then
+  /// explains evaluate needs a newer build). One symbol
+  /// scores single models and ensemble bundles alike.
+  final _EvaluateNative? _evaluate;
 
   /// Native engine version string (e.g. "0.6.0").
   final String version;
@@ -3106,6 +3629,14 @@ class RustEngine
           } catch (_) {
             explainEnsembleFn = null;
           }
+          _EvaluateNative? evaluateFn;
+          try {
+            evaluateFn = lib.lookupFunction<_EvaluateNative, _EvaluateNative>(
+              'mmte_evaluate_json',
+            );
+          } catch (_) {
+            evaluateFn = null;
+          }
           _cached = RustEngine._(
             predictFn,
             freeFn,
@@ -3128,6 +3659,7 @@ class RustEngine
             predictEnsembleBase64Fn,
             explainFn,
             explainEnsembleFn,
+            evaluateFn,
           );
           return _cached;
         } catch (_) {
@@ -3809,5 +4341,32 @@ class RustEngine
       );
     }
     return parseRustExplainReply(reply);
+  }
+
+  /// True when this library build can evaluate tabular models
+  /// (single model and ensemble bundle alike).
+  bool get canEvaluate => _evaluate != null;
+
+  /// Metrics for a trained tabular model on labelled CSV via
+  /// Rust (`mmte_evaluate_json`, request from
+  /// [encodeEvaluateRequest] / [encodeEnsembleEvaluateRequest]).
+  /// Synchronous native call that scores every CSV row — call
+  /// it from a background isolate ([evaluateInIsolate]), never
+  /// on the UI isolate. Any failure is an error result with a
+  /// message the UI can show.
+  RustEvaluateResult evaluate(String inputJson) {
+    final evaluateFn = _evaluate;
+    if (evaluateFn == null) {
+      return const RustEvaluateResult.failure(
+        'evaluate is unavailable in this Rust engine build',
+      );
+    }
+    final reply = _callJson(evaluateFn, inputJson);
+    if (reply == null) {
+      return const RustEvaluateResult.failure(
+        'Rust engine evaluate call failed',
+      );
+    }
+    return parseRustEvaluateReply(reply);
   }
 }

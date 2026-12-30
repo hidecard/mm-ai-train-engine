@@ -2,11 +2,12 @@
 ///
 /// Train really trains on-device: CSV mode is a pure Dart MLP + Adam
 /// (see trainer.dart), with an optional Tune search, cross-validation
-/// ensemble training and permutation-importance explain (single
-/// model and averaged ensemble bundle)
+/// ensemble training, permutation-importance explain (single
+/// model and averaged ensemble bundle) and model evaluation
+/// on the loaded training CSV (labelled in-sample in the UI)
 /// through the Rust engine (`mmte_tune_json`, `mmte_cv_json`,
 /// `mmte_train_ensemble_json`, `mmte_explain_json`,
-/// `mmte_explain_ensemble_json`); Text Q&A mode trains a tiny GPT through the
+/// `mmte_explain_ensemble_json`, `mmte_evaluate_json`); Text Q&A mode trains a tiny GPT through the
 /// Rust engine (`mmte_train_text_json`, in a background isolate)
 /// Image mode trains a tiny CNN on labelled image classes
 /// (`mmte_train_image_json`), Audio mode trains a classifier on
@@ -183,6 +184,7 @@ class MmApp extends StatefulWidget {
     this.ensembleRunner,
     this.ensembleEngine,
     this.explainRunner,
+    this.evaluateRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.engineVersionLabel,
   });
@@ -249,6 +251,7 @@ class MmApp extends StatefulWidget {
   /// ensemble average or importance numbers.
   final EnsembleEngine? ensembleEngine;
   final ExplainRunner? explainRunner;
+  final EvaluateRunner? evaluateRunner;
 
   /// Model library + settings storage. Injectable so widget
   /// tests use a temp directory instead of the real device
@@ -327,6 +330,7 @@ class _MmAppState extends State<MmApp> {
         ensembleRunner: widget.ensembleRunner,
         ensembleEngine: widget.ensembleEngine,
         explainRunner: widget.explainRunner,
+        evaluateRunner: widget.evaluateRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
@@ -359,6 +363,7 @@ class HomePage extends StatefulWidget {
     this.ensembleRunner,
     this.ensembleEngine,
     this.explainRunner,
+    this.evaluateRunner,
     this.libraryStoreLoader = loadDefaultLibraryStore,
     this.themeMode = ThemeMode.system,
     this.onThemeModeChanged,
@@ -393,6 +398,7 @@ class HomePage extends StatefulWidget {
   final EnsembleRunner? ensembleRunner;
   final EnsembleEngine? ensembleEngine;
   final ExplainRunner? explainRunner;
+  final EvaluateRunner? evaluateRunner;
   final LibraryStoreLoader libraryStoreLoader;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
@@ -600,6 +606,7 @@ class _HomePageState extends State<HomePage> {
         cvRunner: widget.cvRunner,
         ensembleRunner: widget.ensembleRunner,
         explainRunner: widget.explainRunner,
+        evaluateRunner: widget.evaluateRunner,
         libraryStoreLoader: widget.libraryStoreLoader,
       ),
       BotPage(
@@ -751,7 +758,9 @@ class TrainPage extends StatefulWidget {
     this.ensembleRunner,
     this.ensembleAvailable,
     this.explainRunner,
+    this.evaluateRunner,
     this.explainAvailable,
+    this.evaluateAvailable,
     this.libraryStoreLoader = loadDefaultLibraryStore,
   });
   final void Function(MmModel model, String name) onUseInBot;
@@ -867,11 +876,18 @@ class TrainPage extends StatefulWidget {
   /// Explain runner; null = the Rust engine in a background
   /// isolate ([explainInIsolate]). Injectable for tests.
   final ExplainRunner? explainRunner;
+  final EvaluateRunner? evaluateRunner;
 
   /// Override for whether explain is available; null =
   /// available when a runner is injected or the Rust library
   /// loaded with `mmte_explain_json`.
   final bool? explainAvailable;
+
+  /// Override for whether evaluate is available; null =
+  /// available when a runner is injected or the Rust library
+  /// loaded with `mmte_evaluate_json` (one symbol scores
+  /// single models and ensemble bundles alike).
+  final bool? evaluateAvailable;
 
   /// Model library storage: "Save to library" and file saves
   /// (JSON/GGUF) add the trained model here. Injectable for tests.
@@ -930,6 +946,14 @@ class _TrainPageState extends State<TrainPage> {
   bool _explainBusy = false;
   RustExplainResult? _explainResult;
   String? _explainError;
+
+  // Evaluate state (Rust `mmte_evaluate_json`): metrics for
+  // the just-trained CSV model / ensemble on the current CSV
+  // text — the training data, so the panel labels the numbers
+  // in-sample/optimistic. No Dart fallback.
+  bool _evaluateBusy = false;
+  RustEvaluateResult? _evaluateResult;
+  String? _evaluateError;
 
   // Text Q&A mode state.
   _TrainMode _mode = _TrainMode.csv;
@@ -1052,6 +1076,14 @@ class _TrainPageState extends State<TrainPage> {
       (widget.explainRunner != null ||
           (RustEngine.tryLoad()?.canExplainEnsemble ?? false));
 
+  bool get _evaluateAvailable =>
+      widget.evaluateAvailable ??
+      (widget.evaluateRunner != null ||
+          (RustEngine.tryLoad()?.canEvaluate ?? false));
+
+  EvaluateRunner get _evaluateRunner =>
+      widget.evaluateRunner ?? evaluateInIsolate;
+
   /// Any CSV-mode work in flight (Dart train / tune / CV /
   /// ensemble): the CSV controls lock while one runs.
   bool get _csvBusy =>
@@ -1059,7 +1091,8 @@ class _TrainPageState extends State<TrainPage> {
       _tuneTraining ||
       _cvTraining ||
       _ensembleTraining ||
-      _explainBusy;
+      _explainBusy ||
+      _evaluateBusy;
 
   @override
   void dispose() {
@@ -1163,6 +1196,8 @@ class _TrainPageState extends State<TrainPage> {
       _ensembleError = null;
       _explainResult = null;
       _explainError = null;
+      _evaluateResult = null;
+      _evaluateError = null;
     });
     try {
       final trainer = Trainer.fromCsv(
@@ -1241,6 +1276,8 @@ class _TrainPageState extends State<TrainPage> {
       _ensembleError = null;
       _explainResult = null;
       _explainError = null;
+      _evaluateResult = null;
+      _evaluateError = null;
     });
     RustTuneResult result;
     try {
@@ -1493,6 +1530,8 @@ class _TrainPageState extends State<TrainPage> {
       _tuneError = null;
       _explainResult = null;
       _explainError = null;
+      _evaluateResult = null;
+      _evaluateError = null;
       _history.clear();
     });
     RustEnsembleResult result;
@@ -1709,6 +1748,98 @@ class _TrainPageState extends State<TrainPage> {
       } else {
         _explainError =
             'Explain မရပါ။ Could not explain features: '
+            '${result.error ?? 'unknown error'}';
+      }
+    });
+  }
+
+  /// Evaluate model (`mmte_evaluate_json`): metrics for the
+  /// just-trained single model (Dart-trained CSV model, or the
+  /// tune winner's model JSON) on the current CSV text + label,
+  /// in a background isolate. That CSV is the training data,
+  /// so the result panel labels the numbers in-sample /
+  /// optimistic — never held-out. No Dart fallback.
+  Future<void> _runEvaluate() async {
+    final modelJson = _trainedModel?.toJsonString() ?? _tuneResult?.modelJson;
+    if (_csvReadyForEvaluate() && modelJson == null) {
+      setState(
+        () => _evaluateError =
+            'အရင် Train လုပ်ပါ။ '
+            'Train a CSV model first, then evaluate it.',
+      );
+      return;
+    }
+    if (modelJson == null) return; // CSV error already shown
+    await _runEvaluateRequest(
+      encodeEvaluateRequest(
+        modelJson: modelJson,
+        csv: _csvController.text,
+        label: _labelColumn!,
+      ),
+    );
+  }
+
+  /// Evaluate the trained ensemble (`mmte_evaluate_json` with
+  /// the GGUF bundle): metrics of the bundle's averaged
+  /// predictions (mean class probabilities / mean outputs) on
+  /// the current CSV text + label — never one member's metrics
+  /// posing as the ensemble's. In-sample, like [_runEvaluate].
+  Future<void> _runEnsembleEvaluate() async {
+    final bytes = _ensembleResult?.ggufBytes;
+    if (_csvReadyForEvaluate() && bytes == null) {
+      setState(
+        () => _evaluateError =
+            'အရင် Ensemble train လုပ်ပါ။ '
+            'Train an ensemble first, then evaluate it.',
+      );
+      return;
+    }
+    if (bytes == null) return; // CSV error already shown
+    await _runEvaluateRequest(
+      encodeEnsembleEvaluateRequest(
+        ggufBytes: bytes,
+        csv: _csvController.text,
+        label: _labelColumn!,
+      ),
+    );
+  }
+
+  /// Shared evaluate preconditions: CSV text + label column
+  /// present. Shows the MY+EN error and returns false when not.
+  bool _csvReadyForEvaluate() {
+    if (_table != null &&
+        _labelColumn != null &&
+        _csvController.text.trim().isNotEmpty) {
+      return true;
+    }
+    setState(
+      () => _evaluateError =
+          'CSV data အရင် ထည့်ပါ။ '
+          'Paste CSV data (with a header row) first.',
+    );
+    return false;
+  }
+
+  Future<void> _runEvaluateRequest(String requestJson) async {
+    setState(() {
+      _evaluateBusy = true;
+      _evaluateResult = null;
+      _evaluateError = null;
+    });
+    RustEvaluateResult result;
+    try {
+      result = await _evaluateRunner(requestJson);
+    } catch (e) {
+      result = RustEvaluateResult.failure('$e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _evaluateBusy = false;
+      if (result.ok) {
+        _evaluateResult = result;
+      } else {
+        _evaluateError =
+            'Evaluate မရပါ။ Could not evaluate the model: '
             '${result.error ?? 'unknown error'}';
       }
     });
@@ -4131,6 +4262,13 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                       ),
                       OutlinedButton.icon(
+                        onPressed: _csvBusy ? null : _runEvaluate,
+                        icon: const Icon(Icons.fact_check),
+                        label: Text(
+                          _evaluateBusy ? 'Evaluating…' : 'Evaluate model',
+                        ),
+                      ),
+                      OutlinedButton.icon(
                         onPressed: _saveTuneGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
@@ -4248,6 +4386,13 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                       ),
                       OutlinedButton.icon(
+                        onPressed: _csvBusy ? null : _runEnsembleEvaluate,
+                        icon: const Icon(Icons.fact_check),
+                        label: Text(
+                          _evaluateBusy ? 'Evaluating…' : 'Evaluate model',
+                        ),
+                      ),
+                      OutlinedButton.icon(
                         onPressed: _saveEnsembleGguf,
                         icon: const Icon(Icons.archive),
                         label: const Text('Save GGUF file'),
@@ -4264,19 +4409,9 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
-        if (((_trainedModel != null || _tuneResult != null) &&
-                !_explainAvailable) ||
-            (_ensembleResult != null && !_ensembleExplainAvailable)) ...[
+        if (_explainEvaluateUnavailableCard() case final card?) ...[
           const SizedBox(height: 12),
-          _rustUnavailableCard(
-            'Explain features ရန် Rust engine build လိုပါတယ်။ '
-            'ဒီ install မှာ Rust engine မပါသေးလို့ feature '
-            'importance မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
-            'Explain features needs the Rust engine build, '
-            'which is not in this install yet. '
-            'Train and Bot still work.'
-            '${_ensembleResult != null && !_ensembleExplainAvailable ? ' Ensemble explain needs the newer ensemble-explain build.' : ''}',
-          ),
+          card,
         ],
         if (_explainBusy) ...[
           const SizedBox(height: 12),
@@ -4367,6 +4502,27 @@ class _TrainPageState extends State<TrainPage> {
             ),
           ),
         ],
+        if (_evaluateBusy) ...[
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(),
+          const SizedBox(height: 8),
+          const Text(
+            'Model ကို တိုင်းနေပါတယ်၊ စောင့်ပါ… '
+            'Evaluating the model — please wait.',
+          ),
+        ],
+        if (_evaluateError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              _evaluateError!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (_evaluateResult != null) ...[
+          const SizedBox(height: 16),
+          _evaluateResultCard(),
+        ],
         if (_history.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
@@ -4425,6 +4581,13 @@ class _TrainPageState extends State<TrainPage> {
                         ),
                       ),
                       OutlinedButton.icon(
+                        onPressed: _csvBusy ? null : _runEvaluate,
+                        icon: const Icon(Icons.fact_check),
+                        label: Text(
+                          _evaluateBusy ? 'Evaluating…' : 'Evaluate model',
+                        ),
+                      ),
+                      OutlinedButton.icon(
                         onPressed: _exportJson,
                         icon: const Icon(Icons.download),
                         label: const Text('Export model JSON'),
@@ -4452,6 +4615,201 @@ class _TrainPageState extends State<TrainPage> {
           ),
         ],
       ],
+    );
+  }
+
+  /// Honest MY+EN card when explain and/or evaluate cannot run
+  /// in this install (no Rust engine, or an older build
+  /// without the symbol): one card naming whichever feature is
+  /// missing, shown once a model exists to explain/evaluate.
+  /// Null when both can run (or no model yet).
+  Widget? _explainEvaluateUnavailableCard() {
+    final singlePresent = _trainedModel != null || _tuneResult != null;
+    final explainMissing =
+        (singlePresent && !_explainAvailable) ||
+        (_ensembleResult != null && !_ensembleExplainAvailable);
+    final evaluateMissing =
+        (singlePresent || _ensembleResult != null) && !_evaluateAvailable;
+    if (!explainMissing && !evaluateMissing) return null;
+    final parts = <String>[];
+    if (explainMissing) {
+      parts.add(
+        'Explain features ရန် Rust engine build လိုပါတယ်။ '
+        'ဒီ install မှာ Rust engine မပါသေးလို့ feature '
+        'importance မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+        'Explain features needs the Rust engine build, '
+        'which is not in this install yet. '
+        'Train and Bot still work.'
+        '${_ensembleResult != null && !_ensembleExplainAvailable ? ' Ensemble explain needs the newer ensemble-explain build.' : ''}',
+      );
+    }
+    if (evaluateMissing) {
+      parts.add(
+        'Evaluate model ရန် Rust engine build လိုပါတယ်။ '
+        'ဒီ install မှာ Rust engine မပါသေးလို့ metrics '
+        'မရသေးပါ — Train / Bot ကို ဆက်သုံးနိုင်ပါတယ်။\n'
+        'Evaluate model needs the Rust engine build, '
+        'which is not in this install yet. '
+        'Train and Bot still work.',
+      );
+    }
+    return _rustUnavailableCard(parts.join('\n'));
+  }
+
+  /// Metric value for the evaluate panel: 4 decimals, or `n/a`
+  /// for an undefined metric (the engine reports null, never
+  /// NaN — the notes say why).
+  String _fmtMetric(double? value) =>
+      value == null ? 'n/a' : value.toStringAsFixed(4);
+
+  /// Evaluate results panel. The numbers score the training
+  /// CSV currently loaded, so the in-sample/optimistic label
+  /// sits directly under the title, before any metric. Every
+  /// row wraps or ellipsizes — no overflow at phone width.
+  Widget _evaluateResultCard() {
+    final result = _evaluateResult!;
+    final theme = Theme.of(context);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Evaluation (training data)',
+              style: theme.textTheme.titleMedium,
+            ),
+            if (result.isEnsemble)
+              Text('Ensemble · ${result.members} members averaged'),
+            const SizedBox(height: 4),
+            const Text(
+              'Training data ပေါ်မှာပဲ တိုင်းထားတာပါ (in-sample) — '
+              'model က ဒီ data ကို မြင်ပြီးသားမို့ အမှတ်တွေ '
+              'ပိုကောင်းနေနိုင်ပါတယ်၊ held-out မဟုတ်ပါ။\n'
+              'In-sample: scored on the training data currently '
+              'loaded. The model has already seen this data, so '
+              'these numbers are optimistic — not held-out. '
+              'Cross-validation or new data gives an honest '
+              'estimate.',
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '${result.rows} rows'
+              '${result.labelColumn != null ? ' · label "${result.labelColumn}"' : ''}',
+            ),
+            const SizedBox(height: 4),
+            if (result.isClassification) ...[
+              Wrap(
+                spacing: 16,
+                runSpacing: 4,
+                children: [
+                  Text(
+                    'Accuracy ${_fmtMetric(result.accuracy)}'
+                    '${result.accuracy != null ? ' (${(result.accuracy! * 100).toStringAsFixed(1)}%)' : ''}',
+                  ),
+                  Text('Log loss ${_fmtMetric(result.logLoss)}'),
+                  Text('Brier ${_fmtMetric(result.brierScore)}'),
+                  if (result.brierScoreBinary != null)
+                    Text(
+                      'Brier (binary) '
+                      '${_fmtMetric(result.brierScoreBinary)}',
+                    ),
+                  Text('ROC AUC ${_fmtMetric(result.rocAucMacro)}'),
+                  Text('PR AUC ${_fmtMetric(result.prAucMacro)}'),
+                ],
+              ),
+              if (result.calibrationEce != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Calibration ECE '
+                  '${_fmtMetric(result.calibrationEce)} '
+                  '(max bin gap '
+                  '${_fmtMetric(result.calibrationMaxError)})'
+                  '${result.eceReliable == false ? ' — based on only ${result.rows} rows, unreliable at this sample size' : ''}',
+                ),
+                if (result.calibrationBins.any((bin) => bin.count > 0)) ...[
+                  const SizedBox(height: 4),
+                  const Text('Calibration bins (predicted vs observed):'),
+                  for (final bin in result.calibrationBins)
+                    if (bin.count > 0)
+                      Text(
+                        '${bin.lower.toStringAsFixed(1)}–'
+                        '${bin.upper.toStringAsFixed(1)}: '
+                        'n=${bin.count}, predicted '
+                        '${_fmtMetric(bin.meanPredicted)}, observed '
+                        '${_fmtMetric(bin.observedFrequency)}',
+                      ),
+                ],
+              ],
+              const SizedBox(height: 8),
+              Text(
+                'Per class (precision / recall / F1):',
+                style: theme.textTheme.titleSmall,
+              ),
+              for (final cls in result.perClass)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          cls.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'P ${_fmtMetric(cls.precision)} · '
+                          'R ${_fmtMetric(cls.recall)} · '
+                          'F1 ${_fmtMetric(cls.f1)} · '
+                          'n=${cls.support}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.right,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Text(
+                'Confusion (true → predicted):',
+                style: theme.textTheme.titleSmall,
+              ),
+              for (var i = 0; i < result.confusion.length; i++)
+                Text(
+                  '${result.classNames[i]} → '
+                  '${[for (var j = 0; j < result.confusion[i].length; j++) '${result.classNames[j]} ${result.confusion[i][j]}'].join(', ')}',
+                ),
+            ] else ...[
+              Wrap(
+                spacing: 16,
+                runSpacing: 4,
+                children: [
+                  Text('MAE ${_fmtMetric(result.mae)}'),
+                  Text('RMSE ${_fmtMetric(result.rmse)}'),
+                  Text('R² ${_fmtMetric(result.r2)}'),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text('Per output:', style: theme.textTheme.titleSmall),
+              for (final output in result.outputs)
+                Text(
+                  '${output.name}: MAE ${_fmtMetric(output.mae)} · '
+                  'RMSE ${_fmtMetric(output.rmse)} · '
+                  'R² ${_fmtMetric(output.r2)}',
+                ),
+            ],
+            if (result.notes.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              for (final note in result.notes)
+                Text('• $note', style: theme.textTheme.bodySmall),
+            ],
+          ],
+        ),
+      ),
     );
   }
 

@@ -65,7 +65,7 @@ one-column prediction.
 Honest limits: the other columns are inputs, **not forecast** — the
 horizon covers the target column only, and future values of the
 input columns are not needed or predicted. Since v2.1 a model
-trained with `--future-exog` (MLP only) instead *requires* known
+trained with `--future-exog` (MLP + GRU since v2.2) instead *requires* known
 future input values at predict time, and `--interval 80|90|95`
 adds split-conformal prediction ranges — see
 [20-forecast-intervals-exog-evaluate.md](20-forecast-intervals-exog-evaluate.md).

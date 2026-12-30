@@ -86,8 +86,8 @@ two modes never mix silently.
 
 Honest limits:
 
-- **MLP only.** `--future-exog` with `--model gru` is a clear
-  error; GRU future-exogenous support does not exist in v2.1.
+- **MLP only in v2.1.** `--future-exog` with `--model gru` was a
+  clear error in v2.1; GRU support arrived in v2.2 (chapter 21).
 - Future values must be **known or planned** inputs — a weather
   forecast, a price you set, a calendar. If you would have to
   forecast the input column itself first, this feature does not

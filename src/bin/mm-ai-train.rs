@@ -40,7 +40,7 @@ use mm_ai_train_engine::explain::{
 };
 use mm_ai_train_engine::formats;
 use mm_ai_train_engine::gguf::Quantization;
-use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence};
+use mm_ai_train_engine::gpt::{Gpt, GptConfig, MaskedSequence, SamplingConfig};
 use mm_ai_train_engine::gpt::{GptTrainOptions, TextTrainState};
 use mm_ai_train_engine::image::{self, ImageDataset};
 use mm_ai_train_engine::llama::{Llama, LlamaConfig};
@@ -638,6 +638,11 @@ OPTIONS:
     --tokens <n>         Max new tokens [default: 80]
     --temperature <t>    0 = greedy, higher = more random [default: 0.8]
     --top-k <n>          Sample from top-k tokens, 0 = off [default: 40]
+    --top-p <f>          Nucleus sampling mass in (0, 1], 1 = off
+                         [default: 1.0]
+    --repetition-penalty <f>
+                         Penalize repeating seen tokens, 1 = off,
+                         > 1 discourages repeats [default: 1.0]
     --seed <n>           Random seed [default: 42]
 
 EXAMPLE:
@@ -660,6 +665,11 @@ OPTIONS:
     --tokens <n>         Max answer tokens [default: 80]
     --temperature <t>    0 = greedy, higher = more random [default: 0.7]
     --top-k <n>          Sample from top-k tokens, 0 = off [default: 40]
+    --top-p <f>          Nucleus sampling mass in (0, 1], 1 = off
+                         [default: 1.0]
+    --repetition-penalty <f>
+                         Penalize repeating seen tokens, 1 = off,
+                         > 1 discourages repeats [default: 1.0]
     --seed <n>           Random seed [default: 42]
 
 EXAMPLE:
@@ -839,17 +849,20 @@ model sees the last --window steps of every column and predicts the
 next --horizon values of the target column ONLY (the other columns
 are inputs, not forecast). Column names are stored in the GGUF.
 
---future-exog (multivariate, --model mlp only): the model also reads
-the KNOWN future values of the non-target columns over the horizon
-(e.g. planned price, weather forecast). Predicting then requires
-those values: predict-forecast --future-data <future.csv>.
+--future-exog (multivariate; --model mlp or gru): the model also
+reads the KNOWN future values of the non-target columns over the
+horizon (e.g. planned price, weather forecast). The MLP takes them
+as extra inputs; the GRU sequence continues over the horizon with
+those values (target slot = training mean, unknown). Predicting
+then requires those values: predict-forecast --future-data
+<future.csv>.
 
 OPTIONS:
     --data <path>     CSV file [required]
     --column <name>   Numeric column name (multi-column CSV)
     --columns <names> Multivariate input columns, comma-separated
     --target <name>   Multivariate target column (one of --columns)
-    --future-exog     Also use known future non-target values (mlp)
+    --future-exog     Also use known future non-target values
     --out <path>      GGUF model file [default: forecast-model.gguf]
     --window <n>      Past values per input [default: 24]
     --horizon <n>     Future values to predict [default: 6]
@@ -864,6 +877,7 @@ EXAMPLE:
     mm-ai-train train-forecast --data sales.csv --model gru --out sales-gru.gguf
     mm-ai-train train-forecast --data sales.csv --columns sales,temp,rain --target sales --out sales-multi.gguf
     mm-ai-train train-forecast --data sales.csv --columns sales,temp --target sales --future-exog --out sales-future.gguf
+    mm-ai-train train-forecast --data sales.csv --columns sales,temp --target sales --future-exog --model gru --out sales-future-gru.gguf
     mm-ai-train predict-forecast --model sales.gguf --data sales.csv --column sales --interval 90
 ";
 
@@ -4464,20 +4478,19 @@ impl TextRuntime {
         }
     }
 
-    fn generate(
+    fn generate_with_sampling(
         &self,
         prompt: &[usize],
         max_tokens: usize,
-        temperature: f32,
-        top_k: usize,
+        sampling: &SamplingConfig,
         rng: &mut Rng,
     ) -> Result<Vec<usize>> {
         match self {
             TextRuntime::Mmte { model, .. } => {
-                model.generate(prompt, max_tokens, temperature, top_k, rng)
+                model.generate_with_sampling(prompt, max_tokens, sampling, rng)
             }
             TextRuntime::Llama { model, .. } => {
-                model.generate(prompt, max_tokens, temperature, top_k, rng)
+                model.generate_with_sampling(prompt, max_tokens, sampling, rng)
             }
         }
     }
@@ -5059,7 +5072,16 @@ fn cmd_train_text(args: &[String]) -> Result<()> {
 fn cmd_generate(args: &[String]) -> Result<()> {
     let options = parse_options(
         args,
-        &["model", "prompt", "tokens", "temperature", "top-k", "seed"],
+        &[
+            "model",
+            "prompt",
+            "tokens",
+            "temperature",
+            "top-k",
+            "top-p",
+            "repetition-penalty",
+            "seed",
+        ],
     )
     .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
@@ -5067,8 +5089,17 @@ fn cmd_generate(args: &[String]) -> Result<()> {
         .map_err(to_engine_error)?
         .to_string();
     let max_tokens: usize = parse_or(&options, "tokens", 80).map_err(to_engine_error)?;
-    let temperature: f32 = parse_or(&options, "temperature", 0.8).map_err(to_engine_error)?;
-    let top_k: usize = parse_or(&options, "top-k", 40).map_err(to_engine_error)?;
+    let sampling = SamplingConfig {
+        temperature: parse_or(&options, "temperature", 0.8).map_err(to_engine_error)?,
+        top_k: parse_or(&options, "top-k", 40).map_err(to_engine_error)?,
+        top_p: parse_or(&options, "top-p", 1.0).map_err(to_engine_error)?,
+        repetition_penalty: parse_or(&options, "repetition-penalty", 1.0)
+            .map_err(to_engine_error)?,
+    };
+    // Validate before loading the model: a bad flag value is a
+    // clear error (--top-p in (0, 1], --repetition-penalty > 0,
+    // --temperature finite), not a silent clamp.
+    sampling.validate()?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
 
     let runtime = load_text_model(model_path)?;
@@ -5077,11 +5108,10 @@ fn cmd_generate(args: &[String]) -> Result<()> {
     if prompt_tokens.is_empty() {
         return Err(to_engine_error("--prompt must be non-empty".into()));
     }
-    let generated = runtime.generate(
+    let generated = runtime.generate_with_sampling(
         &prompt_tokens,
         max_tokens,
-        temperature,
-        top_k,
+        &sampling,
         &mut Rng::new(seed),
     )?;
     let continuation = tokenizer.decode(&generated)?;
@@ -5092,12 +5122,30 @@ fn cmd_generate(args: &[String]) -> Result<()> {
 // -------------------------------------------------------------------- chat
 
 fn cmd_chat(args: &[String]) -> Result<()> {
-    let options = parse_options(args, &["model", "tokens", "temperature", "top-k", "seed"])
-        .map_err(to_engine_error)?;
+    let options = parse_options(
+        args,
+        &[
+            "model",
+            "tokens",
+            "temperature",
+            "top-k",
+            "top-p",
+            "repetition-penalty",
+            "seed",
+        ],
+    )
+    .map_err(to_engine_error)?;
     let model_path = required(&options, "model").map_err(to_engine_error)?;
     let max_tokens: usize = parse_or(&options, "tokens", 80).map_err(to_engine_error)?;
-    let temperature: f32 = parse_or(&options, "temperature", 0.7).map_err(to_engine_error)?;
-    let top_k: usize = parse_or(&options, "top-k", 40).map_err(to_engine_error)?;
+    let sampling = SamplingConfig {
+        temperature: parse_or(&options, "temperature", 0.7).map_err(to_engine_error)?,
+        top_k: parse_or(&options, "top-k", 40).map_err(to_engine_error)?,
+        top_p: parse_or(&options, "top-p", 1.0).map_err(to_engine_error)?,
+        repetition_penalty: parse_or(&options, "repetition-penalty", 1.0)
+            .map_err(to_engine_error)?,
+    };
+    // Validate before loading the model (see cmd_generate).
+    sampling.validate()?;
     let seed: u64 = parse_or(&options, "seed", 42).map_err(to_engine_error)?;
 
     let runtime = load_text_model(model_path)?;
@@ -5129,7 +5177,7 @@ fn cmd_chat(args: &[String]) -> Result<()> {
         let prompt = formats::qa_prompt(question);
         let prompt_tokens = tokenizer.encode(&prompt);
         let generated =
-            runtime.generate(&prompt_tokens, max_tokens, temperature, top_k, &mut rng)?;
+            runtime.generate_with_sampling(&prompt_tokens, max_tokens, &sampling, &mut rng)?;
         let answer = tokenizer.decode(&generated)?;
         // Cut anything after a hallucinated next question.
         let answer = answer
@@ -5895,7 +5943,7 @@ fn cmd_train_forecast(args: &[String]) -> Result<()> {
     } else {
         if future_exog {
             return Err(to_engine_error(
-                "--future-exog needs --columns a,b,c --target a (multivariate, mlp only)".into(),
+                "--future-exog needs --columns a,b,c --target a (multivariate)".into(),
             ));
         }
         if options.contains_key("target") {

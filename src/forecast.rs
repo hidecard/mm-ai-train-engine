@@ -47,6 +47,25 @@
 //! univariate model is exactly the `N = 1`, target 0 case, and GGUF files
 //! written before multivariate support (no `mmte.forecast_columns`
 //! metadata) load unchanged as one column.
+//!
+//! Prediction intervals ([`ForecastModel::predict_with_interval`] and
+//! friends) are split-conformal style: at train time the per-horizon-step
+//! absolute residuals on the held-out last-20% validation windows (never
+//! trained on) give a half-width per step for the 80/90/95% levels
+//! (rank `ceil((n+1) * level)`, capped at `n`). Honest limit: adjacent
+//! windows overlap and time-series residuals are dependent, so the
+//! exchangeability split-conformal coverage proof does **not** hold
+//! exactly here — coverage is approximate, not guaranteed, and degrades
+//! further if the series' behaviour drifts after training. Models saved
+//! before intervals existed carry no calibration and interval prediction
+//! on them is an error asking for a retrain, never a fabricated width.
+//!
+//! Future exogenous inputs ([`ForecastModel::train_multi_future_exog`],
+//! MLP only): the model additionally reads the *known future* values of
+//! the non-target (exogenous) columns over the horizon — e.g. a planned
+//! promotion or a weather forecast — aligned step-for-step with the
+//! target horizon. Predicting such a model without those future values
+//! is an error, never a silent fallback.
 
 use crate::data::{DataLoader, Dataset};
 use crate::error::{shape_err, Result};
@@ -93,6 +112,13 @@ pub const MAX_GRU_HIDDEN: usize = 256;
 /// state demand unbounded memory. E.g. window 24 allows hidden up to 256,
 /// window 512 allows hidden up to 64.
 pub const MAX_GRU_UNROLL: usize = 2_097_152;
+/// Cap on one sample's total input elements: `window * columns`, plus
+/// `horizon * (columns - 1)` for a future-exogenous model. The existing
+/// window/horizon/column caps already bound this to 40,832; the explicit
+/// cap keeps that bound if those caps ever grow.
+pub const MAX_FORECAST_INPUT_DIM: usize = 65_536;
+/// Prediction-interval levels (percent) calibrated at train time.
+pub const INTERVAL_LEVELS: [u8; 3] = [80, 90, 95];
 
 const BATCH_SIZE: usize = 32;
 /// Cap on `batch * window * gru_hidden` for one unrolled GRU batch, so
@@ -150,6 +176,162 @@ pub struct ForecastReport {
     pub naive_val_rmse: f32,
     /// Last epoch's mean training MSE in normalized units.
     pub final_loss: f32,
+}
+
+/// One horizon step of an interval forecast: point prediction plus the
+/// calibrated lower/upper bounds at the requested level, original units.
+/// `lower <= point <= upper` always (half-widths are non-negative).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForecastInterval {
+    /// Point forecast for this step.
+    pub point: f32,
+    /// Lower bound (`point - half_width`).
+    pub lower: f32,
+    /// Upper bound (`point + half_width`).
+    pub upper: f32,
+}
+
+/// Split-conformal-style interval calibration measured at train time on
+/// the held-out last-20% validation windows: one half-width per horizon
+/// step for each of the 80/90/95% levels, in the target's original
+/// units. See the module docs for why coverage is approximate (overlap
+/// + time dependence break exchangeability), not guaranteed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntervalCalibration {
+    windows: usize,
+    /// `[level_index][horizon_step]`, level order [`INTERVAL_LEVELS`].
+    half_widths: [Vec<f32>; 3],
+}
+
+impl IntervalCalibration {
+    /// Build from stored parts (GGUF import / tests). `q80`/`q90`/`q95`
+    /// must share one non-zero length (the horizon), hold finite
+    /// non-negative half-widths, and be ordered `q80 <= q90 <= q95` per
+    /// step; `windows` (calibration window count) must be at least 1.
+    pub fn new(windows: usize, q80: Vec<f32>, q90: Vec<f32>, q95: Vec<f32>) -> Result<Self> {
+        if windows == 0 {
+            return shape_err("forecast interval: calibration windows must be at least 1");
+        }
+        if q80.is_empty() || q90.len() != q80.len() || q95.len() != q80.len() {
+            return shape_err(format!(
+                "forecast interval: half-width arrays must share one non-zero length, got {}/{}/{}",
+                q80.len(),
+                q90.len(),
+                q95.len()
+            ));
+        }
+        for (step, ((&a, &b), &c)) in q80.iter().zip(&q90).zip(&q95).enumerate() {
+            if ![a, b, c].iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return shape_err(format!(
+                    "forecast interval: half-widths at step {step} must be finite and non-negative, got {a}/{b}/{c}"
+                ));
+            }
+            if !(a <= b && b <= c) {
+                return shape_err(format!(
+                    "forecast interval: half-widths at step {step} must satisfy q80 <= q90 <= q95, got {a}/{b}/{c}"
+                ));
+            }
+        }
+        Ok(Self {
+            windows,
+            half_widths: [q80, q90, q95],
+        })
+    }
+
+    /// Number of held-out validation windows the calibration residuals
+    /// came from. Small counts make the quantiles coarse (with fewer
+    /// than ~20 windows the 95% width is simply the largest residual).
+    pub fn windows(&self) -> usize {
+        self.windows
+    }
+
+    /// Horizon steps calibrated (one half-width per step).
+    pub fn horizon(&self) -> usize {
+        self.half_widths[0].len()
+    }
+
+    /// Per-step half-widths at `level` (80, 90, or 95). Any other level
+    /// is an error — widths are only calibrated at those three levels.
+    pub fn half_widths(&self, level: u8) -> Result<&[f32]> {
+        Ok(&self.half_widths[interval_level_index(level)?])
+    }
+
+    /// Mean half-width over horizon steps at `level` (80/90/95).
+    pub fn mean_half_width(&self, level: u8) -> Result<f32> {
+        let widths = self.half_widths(level)?;
+        Ok(widths.iter().sum::<f32>() / widths.len() as f32)
+    }
+}
+
+/// Index into [`INTERVAL_LEVELS`] for `level`, or a clear error.
+fn interval_level_index(level: u8) -> Result<usize> {
+    INTERVAL_LEVELS
+        .iter()
+        .position(|&l| l == level)
+        .ok_or_else(|| {
+            crate::error::Error::ShapeMismatch(format!(
+                "forecast interval: level must be 80, 90, or 95 (percent), got {level}"
+            ))
+        })
+}
+
+/// Split-conformal half-width from absolute residuals at `level`
+/// (80/90/95): sort the residuals and take rank
+/// `ceil((n + 1) * level / 100)`, capped at `n` (so a small calibration
+/// set yields its largest residual rather than an infinite width).
+/// Residuals must be finite and non-negative; empty is an error.
+pub fn conformal_half_width(abs_residuals: &[f32], level: u8) -> Result<f32> {
+    interval_level_index(level)?;
+    if abs_residuals.is_empty() {
+        return shape_err("forecast interval: no calibration residuals");
+    }
+    if let Some(&v) = abs_residuals.iter().find(|v| !v.is_finite() || **v < 0.0) {
+        return shape_err(format!(
+            "forecast interval: residuals must be finite and non-negative, got {v}"
+        ));
+    }
+    let mut sorted = abs_residuals.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).expect("finite checked above"));
+    let n = sorted.len();
+    let rank = (((n + 1) as f64 * level as f64 / 100.0).ceil() as usize).clamp(1, n);
+    Ok(sorted[rank - 1])
+}
+
+/// Calibrate [`IntervalCalibration`] from held-out `predictions` vs
+/// `targets` (one row per calibration window, one value per horizon
+/// step, original units): per-step absolute residuals feed
+/// [`conformal_half_width`] at 80/90/95.
+pub fn calibrate_intervals(
+    predictions: &[Vec<f32>],
+    targets: &[Vec<f32>],
+) -> Result<IntervalCalibration> {
+    if predictions.is_empty() || predictions.len() != targets.len() {
+        return shape_err(format!(
+            "forecast interval: {} prediction rows for {} target rows (need equal, non-zero)",
+            predictions.len(),
+            targets.len()
+        ));
+    }
+    let horizon = predictions[0].len();
+    if horizon == 0
+        || predictions.iter().any(|r| r.len() != horizon)
+        || targets.iter().any(|r| r.len() != horizon)
+    {
+        return shape_err("forecast interval: rows must share one non-zero horizon length");
+    }
+    let mut widths: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for step in 0..horizon {
+        let residuals: Vec<f32> = predictions
+            .iter()
+            .zip(targets)
+            .map(|(p, t)| (p[step] - t[step]).abs())
+            .collect();
+        for (i, &level) in INTERVAL_LEVELS.iter().enumerate() {
+            widths[i].push(conformal_half_width(&residuals, level)?);
+        }
+    }
+    let [q80, q90, q95] = widths;
+    IntervalCalibration::new(predictions.len(), q80, q90, q95)
 }
 
 /// Parameter specs of a GRU forecaster, in stored order: gate input
@@ -466,6 +648,12 @@ pub struct ForecastModel {
     means: Vec<f32>,
     /// Per-column normalization stds, input order.
     stds: Vec<f32>,
+    /// True when the MLP also consumes known future exogenous values
+    /// over the horizon (see [`ForecastModel::train_multi_future_exog`]).
+    future_exog: bool,
+    /// Interval calibration from training validation residuals; `None`
+    /// for models built from parts / loaded from pre-interval GGUF.
+    interval_calibration: Option<IntervalCalibration>,
 }
 
 fn validate_window_horizon(window: usize, horizon: usize) -> Result<()> {
@@ -704,6 +892,61 @@ pub fn parse_series_csv_multi(text: &str, columns: &[&str]) -> Result<Vec<Vec<f3
     Ok(out)
 }
 
+/// Parse known future exogenous values from CSV text: a header row
+/// naming exactly `exog_names` (any order; missing, extra, or duplicate
+/// names are errors) and exactly `horizon` data rows of finite values.
+/// Returns rows in step order, `result[step][j]` = future value of
+/// `exog_names[j]` at horizon step `step` — the shape
+/// [`ForecastModel::predict_future_exog`] takes. This is the
+/// `predict-forecast --future-data` file format.
+pub fn parse_future_exog_csv(
+    text: &str,
+    exog_names: &[String],
+    horizon: usize,
+) -> Result<Vec<Vec<f32>>> {
+    if exog_names.is_empty() {
+        return shape_err("forecast future-exog csv: no exogenous column names");
+    }
+    let header = csv_columns(text)?;
+    let header: Vec<String> = header.iter().map(|h| h.trim().to_string()).collect();
+    for name in &header {
+        if !exog_names.contains(name) {
+            return shape_err(format!(
+                "forecast future-exog csv: unexpected column {name:?}; expected exactly the exogenous columns {exog_names:?}"
+            ));
+        }
+        if header.iter().filter(|h| *h == name).count() > 1 {
+            return shape_err(format!(
+                "forecast future-exog csv: duplicate column {name:?}"
+            ));
+        }
+    }
+    for name in exog_names {
+        if !header.contains(name) {
+            return shape_err(format!(
+                "forecast future-exog csv: missing exogenous column {name:?} (header {header:?})"
+            ));
+        }
+    }
+    let refs: Vec<&str> = exog_names.iter().map(|n| n.as_str()).collect();
+    let rows = csv_feature_rows(text, &refs)?;
+    if rows.len() != horizon {
+        return shape_err(format!(
+            "forecast future-exog csv: {} data rows, expected exactly {horizon} (one per horizon step)",
+            rows.len()
+        ));
+    }
+    for (step, row) in rows.iter().enumerate() {
+        if let Some((j, v)) = row.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return shape_err(format!(
+                "forecast future-exog csv: value at step {step} column {:?} is not finite ({v})",
+                exog_names[j]
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 /// Validate multivariate column names: non-empty after trimming, at most
 /// [`MAX_COLUMN_NAME_LEN`] chars, no duplicates (a duplicate would make
 /// `--target name` ambiguous).
@@ -746,6 +989,8 @@ struct Prepared {
     stds: Vec<f32>,
     n_columns: usize,
     target_idx: usize,
+    /// Input rows carry future exogenous values after the past window.
+    future_exog: bool,
 }
 
 impl Prepared {
@@ -767,6 +1012,7 @@ fn prepare_columns(
     horizon: usize,
     epochs: usize,
     lr: f32,
+    future_exog: bool,
 ) -> Result<Prepared> {
     validate_window_horizon(window, horizon)?;
     if columns.is_empty() || columns.len() > MAX_COLUMNS {
@@ -816,8 +1062,24 @@ fn prepare_columns(
         ));
     }
     let n_columns = columns.len();
+    if future_exog && n_columns < 2 {
+        return shape_err(
+            "forecast future-exog: need at least 2 columns (one target plus at least one exogenous column)",
+        );
+    }
+    let input_dim = forecast_input_dim(window, horizon, n_columns, future_exog);
+    if input_dim > MAX_FORECAST_INPUT_DIM {
+        return shape_err(format!(
+            "forecast: input dimension {input_dim} (window {window} x {n_columns} columns{}) exceeds the {MAX_FORECAST_INPUT_DIM} cap",
+            if future_exog {
+                format!(" + horizon {horizon} x {} future exogenous", n_columns - 1)
+            } else {
+                String::new()
+            }
+        ));
+    }
     let n_windows = series.len() - window - horizon + 1;
-    let row_len = window * n_columns + horizon;
+    let row_len = input_dim + horizon;
     if n_windows
         .checked_mul(row_len)
         .is_none_or(|n| n > MAX_WINDOW_ELEMENTS)
@@ -828,14 +1090,25 @@ fn prepare_columns(
         ));
     }
 
-    // Flat time-major input rows; targets are the target column only.
+    // Flat input rows: past window time-major (all columns), then — for
+    // a future-exogenous model — the known future values of the
+    // non-target columns aligned with the horizon (step-major, exogenous
+    // columns in input order). Targets are the target column only.
+    let exog_idx = exog_indices(n_columns, target_idx);
     let mut inputs = Vec::with_capacity(n_windows);
     let mut targets = Vec::with_capacity(n_windows);
     for i in 0..n_windows {
-        let mut row = Vec::with_capacity(window * n_columns);
+        let mut row = Vec::with_capacity(input_dim);
         for t in 0..window {
             for column in columns {
                 row.push(column[i + t]);
+            }
+        }
+        if future_exog {
+            for step in 0..horizon {
+                for &c in &exog_idx {
+                    row.push(columns[c][i + window + step]);
+                }
             }
         }
         inputs.push(row);
@@ -879,7 +1152,44 @@ fn prepare_columns(
         stds,
         n_columns,
         target_idx,
+        future_exog,
     })
+}
+
+/// Non-target column indices in input order.
+fn exog_indices(n_columns: usize, target_idx: usize) -> Vec<usize> {
+    (0..n_columns).filter(|&c| c != target_idx).collect()
+}
+
+/// One sample's input width: past `window * n_columns`, plus future
+/// `horizon * (n_columns - 1)` exogenous values when `future_exog`.
+fn forecast_input_dim(window: usize, horizon: usize, n_columns: usize, future_exog: bool) -> usize {
+    let past = window * n_columns;
+    if future_exog {
+        past + horizon * n_columns.saturating_sub(1)
+    } else {
+        past
+    }
+}
+
+/// Column index owning each position of a flat input row (past window
+/// time-major, then future exogenous step-major). Drives per-column
+/// normalization for both layouts.
+fn input_column_indices(
+    window: usize,
+    horizon: usize,
+    n_columns: usize,
+    target_idx: usize,
+    future_exog: bool,
+) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..window).flat_map(|_| 0..n_columns).collect();
+    if future_exog {
+        let exog = exog_indices(n_columns, target_idx);
+        for _ in 0..horizon {
+            idx.extend_from_slice(&exog);
+        }
+    }
+    idx
 }
 
 fn normalize_rows(rows: &[Vec<f32>], mean: f32, std: f32) -> Vec<Vec<f32>> {
@@ -888,15 +1198,24 @@ fn normalize_rows(rows: &[Vec<f32>], mean: f32, std: f32) -> Vec<Vec<f32>> {
         .collect()
 }
 
-/// Normalize flat time-major rows per column (`means`/`stds` in column
-/// order; element `j` belongs to column `j % means.len()`).
-fn normalize_rows_multi(rows: &[Vec<f32>], means: &[f32], stds: &[f32]) -> Vec<Vec<f32>> {
-    let n = means.len();
+/// Normalize flat input rows per column: `col_idx[j]` is the column
+/// owning position `j` (see `input_column_indices` — past window
+/// time-major, then future exogenous step-major), `means`/`stds` are
+/// in column order.
+fn normalize_rows_multi(
+    rows: &[Vec<f32>],
+    means: &[f32],
+    stds: &[f32],
+    col_idx: &[usize],
+) -> Vec<Vec<f32>> {
     rows.iter()
         .map(|row| {
             row.iter()
                 .enumerate()
-                .map(|(j, &v)| (v - means[j % n]) / stds[j % n])
+                .map(|(j, &v)| {
+                    let c = col_idx[j];
+                    (v - means[c]) / stds[c]
+                })
                 .collect()
         })
         .collect()
@@ -1004,6 +1323,7 @@ impl ForecastModel {
             lr,
             seed,
             Vec::new(),
+            false,
         )
     }
 
@@ -1043,7 +1363,78 @@ impl ForecastModel {
             lr,
             seed,
             generated_column_names(columns.len()),
+            false,
         )
+    }
+
+    /// Train a multivariate window MLP with **future exogenous** inputs:
+    /// besides the last `window` steps of every column, the model reads
+    /// the known future values of the non-target columns over the
+    /// horizon (`horizon * (columns - 1)` extra inputs, step-major,
+    /// exogenous columns in input order), aligned step-for-step with
+    /// the target values it predicts. Use when future exogenous values
+    /// are genuinely known at predict time (planned prices/promotions,
+    /// calendar features, weather forecasts); feeding guessed values
+    /// later makes the forecast only as good as the guess. Prediction
+    /// requires those values ([`ForecastModel::predict_future_exog`]);
+    /// the plain predict paths error on such a model. Interval
+    /// calibration uses the true future exogenous values on the
+    /// validation windows. MLP only — the GRU has no future-input path
+    /// ([`ForecastModel::train_multi_with_kind_future_exog`] errors for
+    /// [`ForecastKind::Gru`]).
+    ///
+    /// Errors: as [`ForecastModel::train_multi`], plus fewer than 2
+    /// columns (no exogenous column) or an input dimension over
+    /// [`MAX_FORECAST_INPUT_DIM`].
+    #[allow(clippy::too_many_arguments)] // mirrors `train_multi`
+    pub fn train_multi_future_exog(
+        columns: &[Vec<f32>],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: &[usize],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        let refs: Vec<&[f32]> = columns.iter().map(|c| c.as_slice()).collect();
+        Self::train_mlp_columns(
+            &refs,
+            target_idx,
+            window,
+            horizon,
+            hidden,
+            epochs,
+            lr,
+            seed,
+            generated_column_names(columns.len()),
+            true,
+        )
+    }
+
+    /// [`ForecastModel::train_multi_with_kind`] with future exogenous
+    /// inputs. MLP only: [`ForecastKind::Gru`] with future exogenous
+    /// inputs is a clear error, not a silent ignore.
+    #[allow(clippy::too_many_arguments)] // mirrors `train_multi_with_kind`
+    pub fn train_multi_with_kind_future_exog(
+        kind: ForecastKind,
+        columns: &[Vec<f32>],
+        target_idx: usize,
+        window: usize,
+        horizon: usize,
+        hidden: &[usize],
+        epochs: usize,
+        lr: f32,
+        seed: u64,
+    ) -> Result<(Self, ForecastReport)> {
+        match kind {
+            ForecastKind::Mlp => Self::train_multi_future_exog(
+                columns, target_idx, window, horizon, hidden, epochs, lr, seed,
+            ),
+            ForecastKind::Gru => shape_err(
+                "forecast future-exog: GRU models do not support future exogenous inputs; use --model mlp (ForecastKind::Mlp) for --future-exog",
+            ),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1057,6 +1448,7 @@ impl ForecastModel {
         lr: f32,
         seed: u64,
         column_names: Vec<String>,
+        future_exog: bool,
     ) -> Result<(Self, ForecastReport)> {
         validate_window_horizon(window, horizon)?;
         if hidden.len() > MAX_HIDDEN_LAYERS {
@@ -1070,15 +1462,30 @@ impl ForecastModel {
                 "forecast: hidden width must be in 1..={MAX_HIDDEN}, got {h}"
             ));
         }
-        let prepared = prepare_columns(columns, target_idx, window, horizon, epochs, lr)?;
+        let prepared = prepare_columns(
+            columns,
+            target_idx,
+            window,
+            horizon,
+            epochs,
+            lr,
+            future_exog,
+        )?;
 
-        let mut sizes = vec![window * prepared.n_columns];
+        let mut sizes = vec![forecast_input_dim(
+            window,
+            horizon,
+            prepared.n_columns,
+            future_exog,
+        )];
         sizes.extend_from_slice(hidden);
         sizes.push(horizon);
         let mut mlp = Mlp::new(&sizes, Activation::Tanh, &mut Rng::new(seed))?;
 
+        let col_idx =
+            input_column_indices(window, horizon, prepared.n_columns, target_idx, future_exog);
         let dataset = Dataset::regression(
-            normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds),
+            normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds, &col_idx),
             normalize_rows(&prepared.train_y, prepared.mean(), prepared.std()),
         )?;
         let batch = BATCH_SIZE.min(dataset.len());
@@ -1252,8 +1659,10 @@ impl ForecastModel {
     ) -> Result<(Self, ForecastReport)> {
         validate_window_horizon(window, horizon)?;
         validate_gru_shape(window, hidden)?;
-        let prepared = prepare_columns(columns, target_idx, window, horizon, epochs, lr)?;
-        let train_x = normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds);
+        let prepared = prepare_columns(columns, target_idx, window, horizon, epochs, lr, false)?;
+        let col_idx = input_column_indices(window, horizon, prepared.n_columns, target_idx, false);
+        let train_x =
+            normalize_rows_multi(&prepared.train_x, &prepared.means, &prepared.stds, &col_idx);
         let train_y = normalize_rows(&prepared.train_y, prepared.mean(), prepared.std());
 
         let mut gru = GruForecaster::new(hidden, horizon, prepared.n_columns, &mut Rng::new(seed));
@@ -1330,15 +1739,21 @@ impl ForecastModel {
             column_names,
             means: prepared.means.clone(),
             stds: prepared.stds.clone(),
+            future_exog: prepared.future_exog,
+            interval_calibration: None,
         }
     }
 
     /// Shared report: train/val metrics plus the naive last-value
     /// baseline (target column's last window value, repeated) on the
     /// same validation windows, original units.
-    fn finish(self, prepared: &Prepared, final_loss: f64) -> Result<(Self, ForecastReport)> {
+    fn finish(mut self, prepared: &Prepared, final_loss: f64) -> Result<(Self, ForecastReport)> {
         let train_pred = self.predict_rows(&prepared.train_x)?;
         let val_pred = self.predict_rows(&prepared.val_x)?;
+        // Split-conformal-style calibration on the held-out validation
+        // windows (never trained on; for a future-exogenous model the
+        // validation rows carry the true future exogenous values).
+        self.interval_calibration = Some(calibrate_intervals(&val_pred, &prepared.val_y)?);
         let last = (self.window - 1) * self.n_columns + self.target_idx;
         let naive: Vec<Vec<f32>> = prepared
             .val_x
@@ -1384,15 +1799,61 @@ impl ForecastModel {
         column_names: Vec<String>,
         mlp: Mlp,
     ) -> Result<Self> {
+        Self::from_parts_multi_future_exog(
+            window,
+            horizon,
+            means,
+            stds,
+            target_idx,
+            column_names,
+            mlp,
+            false,
+        )
+    }
+
+    /// [`ForecastModel::from_parts_multi`] with the future-exogenous
+    /// flag (GGUF import): when `future_exog` is true the MLP must map
+    /// `window * N + horizon * (N - 1) -> horizon` and `N >= 2`.
+    /// Interval calibration is attached separately with
+    /// [`ForecastModel::set_interval_calibration`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_multi_future_exog(
+        window: usize,
+        horizon: usize,
+        means: &[f32],
+        stds: &[f32],
+        target_idx: usize,
+        column_names: Vec<String>,
+        mlp: Mlp,
+        future_exog: bool,
+    ) -> Result<Self> {
         validate_window_horizon(window, horizon)?;
         validate_columns_meta(means, stds, target_idx, &column_names)?;
         let n_columns = means.len();
-        let input_dim = window * n_columns;
+        if future_exog && n_columns < 2 {
+            return shape_err(
+                "forecast future-exog: need at least 2 columns (one target plus at least one exogenous column)",
+            );
+        }
+        let input_dim = forecast_input_dim(window, horizon, n_columns, future_exog);
+        if input_dim > MAX_FORECAST_INPUT_DIM {
+            return shape_err(format!(
+                "forecast: input dimension {input_dim} exceeds the {MAX_FORECAST_INPUT_DIM} cap"
+            ));
+        }
         if mlp.input_dim() != input_dim || mlp.output_dim() != horizon {
             return shape_err(format!(
-                "forecast: mlp maps {} -> {}, expected window {window} x {n_columns} columns = {input_dim} -> horizon {horizon}",
+                "forecast: mlp maps {} -> {}, expected {} = {input_dim} -> horizon {horizon}",
                 mlp.input_dim(),
-                mlp.output_dim()
+                mlp.output_dim(),
+                if future_exog {
+                    format!(
+                        "window {window} x {n_columns} columns + horizon {horizon} x {} future exogenous",
+                        n_columns - 1
+                    )
+                } else {
+                    format!("window {window} x {n_columns} columns")
+                }
             ));
         }
         Ok(Self {
@@ -1406,7 +1867,23 @@ impl ForecastModel {
             column_names,
             means: means.to_vec(),
             stds: stds.to_vec(),
+            future_exog,
+            interval_calibration: None,
         })
+    }
+
+    /// Attach interval calibration (GGUF import). The calibration
+    /// horizon must match the model's horizon.
+    pub fn set_interval_calibration(&mut self, calibration: IntervalCalibration) -> Result<()> {
+        if calibration.horizon() != self.horizon {
+            return shape_err(format!(
+                "forecast interval: calibration covers {} steps, model horizon is {}",
+                calibration.horizon(),
+                self.horizon
+            ));
+        }
+        self.interval_calibration = Some(calibration);
+        Ok(())
     }
 
     /// Rebuild a GRU model from stored parts (e.g. GGUF import).
@@ -1472,6 +1949,8 @@ impl ForecastModel {
             column_names,
             means: means.to_vec(),
             stds: stds.to_vec(),
+            future_exog: false,
+            interval_calibration: None,
         })
     }
 
@@ -1479,6 +1958,7 @@ impl ForecastModel {
     /// `recent` (extra older values are ignored). Output is denormalized
     /// to the series' original units.
     pub fn predict(&self, recent: &[f32]) -> Result<Vec<f32>> {
+        self.reject_future_exog("predict")?;
         if self.n_columns != 1 {
             return shape_err(format!(
                 "forecast predict: model takes {} input columns {:?} (target {:?}); \
@@ -1512,6 +1992,14 @@ impl ForecastModel {
     /// width is an error naming the expected columns, never a silent
     /// truncation. Also works for a univariate model (rows of width 1).
     pub fn predict_multi(&self, recent_rows: &[Vec<f32>]) -> Result<Vec<f32>> {
+        self.reject_future_exog("predict_multi")?;
+        let flat = self.recent_flat(recent_rows)?;
+        Ok(self.predict_rows(&[flat])?.remove(0))
+    }
+
+    /// Validate recent rows and flatten the last `window` of them
+    /// time-major (shared by the plain and future-exogenous paths).
+    fn recent_flat(&self, recent_rows: &[Vec<f32>]) -> Result<Vec<f32>> {
         if recent_rows.len() < self.window {
             return shape_err(format!(
                 "forecast predict: need at least {} recent rows (the window), got {}",
@@ -1537,7 +2025,162 @@ impl ForecastModel {
             }
             flat.extend_from_slice(row);
         }
+        Ok(flat)
+    }
+
+    /// Error when a plain predict path is used on a future-exogenous
+    /// model: those inputs are required, never silently ignored.
+    fn reject_future_exog(&self, what: &str) -> Result<()> {
+        if self.future_exog {
+            return shape_err(format!(
+                "forecast {what}: this model was trained with future exogenous inputs and needs the known future values of {:?} over the {}-step horizon; use predict_future_exog / predict_future_exog_with_interval (CLI: --future-data <future.csv>)",
+                self.exog_column_names(),
+                self.horizon
+            ));
+        }
+        Ok(())
+    }
+
+    /// Forecast with known future exogenous values.
+    ///
+    /// `recent_rows` is as in [`ForecastModel::predict_multi`] (last
+    /// `window` steps, all columns). `future_exog` holds exactly
+    /// `horizon` rows, `future_exog[step][j]` = known future value of
+    /// exogenous column `j` (non-target columns in input order, see
+    /// [`ForecastModel::exog_column_names`]) at horizon step `step`,
+    /// original units, all finite — any other shape is an error.
+    /// Only valid on a model trained with
+    /// [`ForecastModel::train_multi_future_exog`]; on any other model
+    /// this is an error (the values would have nowhere to go).
+    pub fn predict_future_exog(
+        &self,
+        recent_rows: &[Vec<f32>],
+        future_exog: &[Vec<f32>],
+    ) -> Result<Vec<f32>> {
+        let flat = self.future_flat(recent_rows, future_exog)?;
         Ok(self.predict_rows(&[flat])?.remove(0))
+    }
+
+    /// [`ForecastModel::predict_future_exog`] over column-major recent
+    /// data (`recent_columns[c]` = column `c`, as in
+    /// [`ForecastModel::predict_multi_columns`]).
+    pub fn predict_future_exog_columns(
+        &self,
+        recent_columns: &[Vec<f32>],
+        future_exog: &[Vec<f32>],
+    ) -> Result<Vec<f32>> {
+        let rows = self.columns_to_rows(recent_columns)?;
+        self.predict_future_exog(&rows, future_exog)
+    }
+
+    fn future_flat(&self, recent_rows: &[Vec<f32>], future_exog: &[Vec<f32>]) -> Result<Vec<f32>> {
+        if !self.future_exog {
+            return shape_err(
+                "forecast predict_future_exog: this model was not trained with future exogenous inputs; use predict / predict_multi (retrain with train_multi_future_exog / --future-exog to use future values)",
+            );
+        }
+        let n_exog = self.n_columns - 1;
+        if future_exog.len() != self.horizon {
+            return shape_err(format!(
+                "forecast predict_future_exog: {} future rows, expected exactly {} (one per horizon step)",
+                future_exog.len(),
+                self.horizon
+            ));
+        }
+        let mut flat = self.recent_flat(recent_rows)?;
+        for (step, row) in future_exog.iter().enumerate() {
+            if row.len() != n_exog {
+                return shape_err(format!(
+                    "forecast predict_future_exog: future row {step} has {} values, expected {n_exog} exogenous columns {:?}",
+                    row.len(),
+                    self.exog_column_names()
+                ));
+            }
+            if let Some((j, v)) = row.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                return shape_err(format!(
+                    "forecast predict_future_exog: future value at step {step} column {:?} is not finite ({v})",
+                    self.exog_column_names()[j]
+                ));
+            }
+            flat.extend_from_slice(row);
+        }
+        Ok(flat)
+    }
+
+    /// Interval forecast from recent univariate values:
+    /// [`ForecastModel::predict`] plus calibrated bounds at `level`
+    /// (80, 90, or 95 percent; anything else is an error). One
+    /// [`ForecastInterval`] per horizon step. A model without interval
+    /// calibration (saved before intervals existed, or built from
+    /// parts) is an error asking for a retrain. Coverage is
+    /// approximate, not guaranteed — see the module docs.
+    pub fn predict_with_interval(
+        &self,
+        recent: &[f32],
+        level: u8,
+    ) -> Result<Vec<ForecastInterval>> {
+        let point = self.predict(recent)?;
+        self.with_interval(point, level)
+    }
+
+    /// [`ForecastModel::predict_multi`] with calibrated interval bounds
+    /// at `level` (80/90/95). Same errors as
+    /// [`ForecastModel::predict_with_interval`]; a future-exogenous
+    /// model needs [`ForecastModel::predict_future_exog_with_interval`].
+    pub fn predict_multi_with_interval(
+        &self,
+        recent_rows: &[Vec<f32>],
+        level: u8,
+    ) -> Result<Vec<ForecastInterval>> {
+        let point = self.predict_multi(recent_rows)?;
+        self.with_interval(point, level)
+    }
+
+    /// [`ForecastModel::predict_multi_columns`] with interval bounds.
+    pub fn predict_multi_columns_with_interval(
+        &self,
+        recent_columns: &[Vec<f32>],
+        level: u8,
+    ) -> Result<Vec<ForecastInterval>> {
+        let point = self.predict_multi_columns(recent_columns)?;
+        self.with_interval(point, level)
+    }
+
+    /// [`ForecastModel::predict_future_exog`] with calibrated interval
+    /// bounds at `level` (80/90/95).
+    pub fn predict_future_exog_with_interval(
+        &self,
+        recent_rows: &[Vec<f32>],
+        future_exog: &[Vec<f32>],
+        level: u8,
+    ) -> Result<Vec<ForecastInterval>> {
+        let point = self.predict_future_exog(recent_rows, future_exog)?;
+        self.with_interval(point, level)
+    }
+
+    /// [`ForecastModel::predict_future_exog_columns`] with intervals.
+    pub fn predict_future_exog_columns_with_interval(
+        &self,
+        recent_columns: &[Vec<f32>],
+        future_exog: &[Vec<f32>],
+        level: u8,
+    ) -> Result<Vec<ForecastInterval>> {
+        let point = self.predict_future_exog_columns(recent_columns, future_exog)?;
+        self.with_interval(point, level)
+    }
+
+    fn with_interval(&self, point: Vec<f32>, level: u8) -> Result<Vec<ForecastInterval>> {
+        interval_level_index(level)?;
+        let widths = self.interval_half_widths(level)?;
+        Ok(point
+            .iter()
+            .zip(widths)
+            .map(|(&point, &w)| ForecastInterval {
+                point,
+                lower: point - w,
+                upper: point + w,
+            })
+            .collect())
     }
 
     /// [`ForecastModel::predict_multi`] over a flat time-major buffer:
@@ -1564,6 +2207,11 @@ impl ForecastModel {
     /// input shape). The column count must match the model exactly and
     /// all columns must share one length of at least `window`.
     pub fn predict_multi_columns(&self, recent_columns: &[Vec<f32>]) -> Result<Vec<f32>> {
+        let rows = self.columns_to_rows(recent_columns)?;
+        self.predict_multi(&rows)
+    }
+
+    fn columns_to_rows(&self, recent_columns: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         if recent_columns.len() != self.n_columns {
             return shape_err(format!(
                 "forecast predict: got {} columns, expected {} columns {:?}",
@@ -1576,22 +2224,38 @@ impl ForecastModel {
         if recent_columns.iter().any(|c| c.len() != len) {
             return shape_err("forecast predict: recent columns must share one length");
         }
-        let rows: Vec<Vec<f32>> = (0..len)
+        Ok((0..len)
             .map(|t| recent_columns.iter().map(|c| c[t]).collect())
-            .collect();
-        self.predict_multi(&rows)
+            .collect())
     }
 
     fn predict_rows(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
-        let flat_len = self.window * self.n_columns;
+        let flat_len = self.input_dim();
         if rows.iter().any(|row| row.len() != flat_len) {
             return shape_err(format!(
                 "forecast predict: rows must hold exactly {flat_len} values \
-                 (window {} x {} columns)",
-                self.window, self.n_columns
+                 (window {} x {} columns{})",
+                self.window,
+                self.n_columns,
+                if self.future_exog {
+                    format!(
+                        " + horizon {} x {} future exogenous",
+                        self.horizon,
+                        self.n_columns - 1
+                    )
+                } else {
+                    String::new()
+                }
             ));
         }
-        let normalized = normalize_rows_multi(rows, &self.means, &self.stds);
+        let col_idx = input_column_indices(
+            self.window,
+            self.horizon,
+            self.n_columns,
+            self.target_idx,
+            self.future_exog,
+        );
+        let normalized = normalize_rows_multi(rows, &self.means, &self.stds, &col_idx);
         // Flat normalized outputs, `rows.len() * horizon` values.
         let out: Vec<f32> = match &self.inner {
             ForecastInner::Mlp(mlp) => {
@@ -1684,10 +2348,64 @@ impl ForecastModel {
         self.n_columns > 1
     }
 
-    /// Flattened input width of one window (`window * n_columns`); the
-    /// MLP's input dimension. (The GRU consumes `n_columns` per step.)
+    /// Flattened input width of one sample (`window * n_columns`, plus
+    /// `horizon * (n_columns - 1)` future exogenous values for a
+    /// future-exogenous model); the MLP's input dimension. (The GRU
+    /// consumes `n_columns` per step and never has future inputs.)
     pub fn input_dim(&self) -> usize {
-        self.window * self.n_columns
+        forecast_input_dim(self.window, self.horizon, self.n_columns, self.future_exog)
+    }
+
+    /// True when the model requires known future exogenous values at
+    /// predict time ([`ForecastModel::predict_future_exog`]).
+    pub fn future_exog(&self) -> bool {
+        self.future_exog
+    }
+
+    /// Exogenous (non-target) column indices, input order.
+    pub fn exog_indices(&self) -> Vec<usize> {
+        exog_indices(self.n_columns, self.target_idx)
+    }
+
+    /// Exogenous column names in input order (generated `col{i}` names
+    /// when the model carries no names). Empty for a univariate model.
+    pub fn exog_column_names(&self) -> Vec<String> {
+        self.exog_indices()
+            .iter()
+            .map(|&c| {
+                self.column_names
+                    .get(c)
+                    .cloned()
+                    .unwrap_or_else(|| format!("col{c}"))
+            })
+            .collect()
+    }
+
+    /// Interval calibration measured at train time, if present.
+    /// `None` for a model loaded from a pre-interval GGUF or built
+    /// from parts — interval prediction then errors (retrain to get
+    /// calibrated widths).
+    pub fn interval_calibration(&self) -> Option<&IntervalCalibration> {
+        self.interval_calibration.as_ref()
+    }
+
+    /// Number of held-out validation windows behind the interval
+    /// calibration, if calibrated.
+    pub fn calibration_windows(&self) -> Option<usize> {
+        self.interval_calibration.as_ref().map(|c| c.windows())
+    }
+
+    /// Per-horizon-step interval half-widths at `level` (80/90/95),
+    /// original units. Errors on an unsupported level or when the
+    /// model carries no calibration.
+    pub fn interval_half_widths(&self, level: u8) -> Result<&[f32]> {
+        interval_level_index(level)?;
+        match &self.interval_calibration {
+            Some(calibration) => calibration.half_widths(level),
+            None => shape_err(
+                "forecast interval: this model has no interval calibration (it was saved before prediction intervals existed, or built from parts); retrain it to get calibrated 80/90/95 intervals",
+            ),
+        }
     }
 
     /// Replace the column names (e.g. real CSV headers after
@@ -1794,6 +2512,9 @@ pub struct ForecastMultiConfig {
     pub seed: u64,
     /// Column names in input order; empty generates `col0`, `col1`, ...
     pub column_names: Vec<String>,
+    /// Also read known future exogenous values over the horizon
+    /// ([`ForecastModel::train_multi_future_exog`]); MLP only.
+    pub future_exog: bool,
 }
 
 impl Default for ForecastMultiConfig {
@@ -1807,6 +2528,7 @@ impl Default for ForecastMultiConfig {
             lr: 0.01,
             seed: 42,
             column_names: Vec::new(),
+            future_exog: false,
         }
     }
 }
@@ -1838,17 +2560,31 @@ pub fn train_forecast_multi(
         }
         converted.push(out);
     }
-    let (mut model, report) = ForecastModel::train_multi_with_kind(
-        config.kind,
-        &converted,
-        target_idx,
-        config.window,
-        config.horizon,
-        &config.hidden,
-        config.epochs,
-        config.lr,
-        config.seed,
-    )?;
+    let (mut model, report) = if config.future_exog {
+        ForecastModel::train_multi_with_kind_future_exog(
+            config.kind,
+            &converted,
+            target_idx,
+            config.window,
+            config.horizon,
+            &config.hidden,
+            config.epochs,
+            config.lr,
+            config.seed,
+        )?
+    } else {
+        ForecastModel::train_multi_with_kind(
+            config.kind,
+            &converted,
+            target_idx,
+            config.window,
+            config.horizon,
+            &config.hidden,
+            config.epochs,
+            config.lr,
+            config.seed,
+        )?
+    };
     if !config.column_names.is_empty() {
         model.set_column_names(config.column_names.clone())?;
     }

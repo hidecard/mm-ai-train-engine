@@ -12,7 +12,8 @@
 //!   [`mmte_train_forecast_json`],
 //!   [`mmte_predict_forecast_json`], [`mmte_tune_json`],
 //!   [`mmte_cv_json`], [`mmte_train_ensemble_json`],
-//!   [`mmte_explain_json`] and [`mmte_explain_ensemble_json`] return
+//!   [`mmte_explain_json`], [`mmte_explain_ensemble_json`] and
+//!   [`mmte_evaluate_json`] return
 //!   heap-allocated C strings owned by the caller; free each exactly
 //!   once with [`mmte_free_string`].
 //! - [`mmte_export_gguf`] returns a heap-allocated byte buffer owned
@@ -2986,50 +2987,59 @@ pub extern "C" fn mmte_cv_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_cv_json", cv_inner)
 }
 
-/// Largest whole input JSON accepted by [`mmte_explain_json`] /
-/// [`mmte_explain_ensemble_json`]: an ensemble explain request
-/// carries the base64 GGUF bundle, so this matches the ensemble
-/// predict ceiling; the `csv` field (256 KB) and a `model_json`
-/// field (2 MB, the old whole-request cap) are capped separately,
-/// and the decoded bundle at `MAX_ENSEMBLE_MODEL_BYTES`.
-const MAX_EXPLAIN_INPUT_BYTES: usize = 48 * 1024 * 1024;
-/// Largest `model_json` text accepted by the explain entry points
-/// (the pre-ensemble whole-request cap, kept for single models).
-const MAX_EXPLAIN_MODEL_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Largest whole input JSON accepted by the tabular explain /
+/// evaluate entry points ([`mmte_explain_json`],
+/// [`mmte_explain_ensemble_json`], [`mmte_evaluate_json`]): an
+/// ensemble request carries the base64 GGUF bundle, so this
+/// matches the ensemble predict ceiling; the `csv` field
+/// (256 KB) and a `model_json` field (2 MB, the old
+/// whole-request cap) are capped separately, and the decoded
+/// bundle at `MAX_ENSEMBLE_MODEL_BYTES`.
+const MAX_TABULAR_INPUT_BYTES: usize = 48 * 1024 * 1024;
+/// Largest `model_json` text accepted by the explain / evaluate
+/// entry points (the pre-ensemble whole-request cap, kept for
+/// single models).
+const MAX_TABULAR_MODEL_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Eval rows at/above which the reply's `ece_reliable` flag is
+/// true. Mirrors the small-sample calibration caveat in
+/// [`crate::evaluate`] (below ~100 rows most of the default 10
+/// calibration bins hold a handful of examples, so ECE is noisy);
+/// a heuristic flag for the UI, not a statistical guarantee.
+const ECE_RELIABLE_MIN_ROWS: usize = 100;
 
-/// The model one explain request names: a single tabular model
-/// (`model_json`) or an ensemble GGUF bundle
+/// The model one explain / evaluate request names: a single
+/// tabular model (`model_json`) or an ensemble GGUF bundle
 /// (`model_gguf_base64`, scored on its averaged predictions).
-enum ExplainModel {
+enum TabularModel {
     Single(crate::checkpoint::ModelFile),
     Ensemble(crate::ensemble::EnsembleModel),
 }
 
-impl ExplainModel {
+impl TabularModel {
     fn classification(&self) -> bool {
         match self {
-            ExplainModel::Single(model) => model.classification,
+            TabularModel::Single(model) => model.classification,
             // load_ensemble_gguf_bytes validated the members, so a
             // first member always exists.
-            ExplainModel::Ensemble(model) => model.classification().unwrap_or(true),
+            TabularModel::Ensemble(model) => model.classification().unwrap_or(true),
         }
     }
     fn feature_names(&self) -> &[String] {
         match self {
-            ExplainModel::Single(model) => &model.feature_names,
-            ExplainModel::Ensemble(model) => &model.members[0].feature_names,
+            TabularModel::Single(model) => &model.feature_names,
+            TabularModel::Ensemble(model) => &model.members[0].feature_names,
         }
     }
     fn class_names(&self) -> &[String] {
         match self {
-            ExplainModel::Single(model) => &model.class_names,
-            ExplainModel::Ensemble(model) => &model.members[0].class_names,
+            TabularModel::Single(model) => &model.class_names,
+            TabularModel::Ensemble(model) => &model.members[0].class_names,
         }
     }
     fn label_name(&self) -> &str {
         match self {
-            ExplainModel::Single(model) => &model.label_name,
-            ExplainModel::Ensemble(model) => &model.members[0].label_name,
+            TabularModel::Single(model) => &model.label_name,
+            TabularModel::Ensemble(model) => &model.members[0].label_name,
         }
     }
 }
@@ -3038,7 +3048,7 @@ impl ExplainModel {
 /// model's feature names, classification labels remapped onto the
 /// model's class order (an unknown class is a clear error).
 fn explain_dataset(
-    model: &ExplainModel,
+    model: &TabularModel,
     csv: &str,
     label: &str,
 ) -> Result<crate::data::Dataset, String> {
@@ -3070,29 +3080,38 @@ fn explain_dataset(
     }
 }
 
-fn explain_inner(input_json: &str) -> Result<String, String> {
-    if input_json.len() > MAX_EXPLAIN_INPUT_BYTES {
+/// Parse one tabular explain / evaluate request object, enforcing
+/// the shared whole-input cap. `who` is `"explain"` or
+/// `"evaluate"` and prefixes every error (`"explain request: …"`),
+/// matching the CLI twin named in the size-cap hints.
+fn tabular_request_entries(input_json: &str, who: &str) -> Result<Vec<(String, Json)>, String> {
+    if input_json.len() > MAX_TABULAR_INPUT_BYTES {
         return Err(format!(
-            "explain request is {} bytes, over the {MAX_EXPLAIN_INPUT_BYTES}-byte limit; \
-             explain bigger bundles with the CLI (mm-ai-train explain)",
+            "{who} request is {} bytes, over the {MAX_TABULAR_INPUT_BYTES}-byte limit; \
+             {who} bigger bundles with the CLI (mm-ai-train {who})",
             input_json.len()
         ));
     }
-    let value =
-        parse_json_document(input_json).map_err(|e| format!("explain request json: {e}"))?;
-    let entries = match &value {
-        Json::Obj(entries) => entries,
-        _ => return Err("explain request: expected a JSON object".into()),
-    };
-    // Exactly one model source: "model_json" (single tabular model,
-    // the original v1.8 shape) or "model_gguf_base64" (an
-    // mmte-ensemble GGUF bundle, averaged-probability explain;
-    // gguf_base64 / gguf_b64 aliases match ensemble predict).
+    let value = parse_json_document(input_json).map_err(|e| format!("{who} request json: {e}"))?;
+    match value {
+        Json::Obj(entries) => Ok(entries),
+        _ => Err(format!("{who} request: expected a JSON object")),
+    }
+}
+
+/// The model one tabular request names. Exactly one model source:
+/// `"model_json"` (single tabular model, the original v1.8 explain
+/// shape) or `"model_gguf_base64"` (an mmte-ensemble GGUF bundle,
+/// scored on its averaged predictions; gguf_base64 / gguf_b64
+/// aliases match ensemble predict).
+fn parse_tabular_model(entries: &[(String, Json)], who: &str) -> Result<TabularModel, String> {
     let model_json = match object_field(entries, "model_json") {
         Some(Json::Str(text)) if !text.trim().is_empty() => Some(text.clone()),
         Some(Json::Null) | None => None,
         Some(_) => {
-            return Err("explain request: \"model_json\" must be the model JSON text".into())
+            return Err(format!(
+                "{who} request: \"model_json\" must be the model JSON text"
+            ))
         }
     };
     let mut model_b64: Option<&str> = None;
@@ -3105,28 +3124,27 @@ fn explain_inner(input_json: &str) -> Result<String, String> {
             Some(Json::Null) | None => {}
             Some(_) => {
                 return Err(format!(
-                    "explain request: \"{field}\" must be a base64 string"
+                    "{who} request: \"{field}\" must be a base64 string"
                 ))
             }
         }
     }
-    let model = match (model_json, model_b64) {
-        (Some(_), Some(_)) => {
-            return Err(
-                "explain request: pass exactly one of \"model_json\" (single model) \
-                 or \"model_gguf_base64\" (ensemble GGUF bundle), not both"
-                    .into(),
-            )
-        }
+    match (model_json, model_b64) {
+        (Some(_), Some(_)) => Err(format!(
+            "{who} request: pass exactly one of \"model_json\" (single model) \
+             or \"model_gguf_base64\" (ensemble GGUF bundle), not both"
+        )),
         (Some(text), None) => {
-            if text.len() > MAX_EXPLAIN_MODEL_JSON_BYTES {
+            if text.len() > MAX_TABULAR_MODEL_JSON_BYTES {
                 return Err(format!(
-                    "explain request: model_json is {} bytes, over the \
-                     {MAX_EXPLAIN_MODEL_JSON_BYTES}-byte limit",
+                    "{who} request: model_json is {} bytes, over the \
+                     {MAX_TABULAR_MODEL_JSON_BYTES}-byte limit",
                     text.len()
                 ));
             }
-            ExplainModel::Single(parse_model_json(&text).map_err(|e| e.to_string())?)
+            Ok(TabularModel::Single(
+                parse_model_json(&text).map_err(|e| e.to_string())?,
+            ))
         }
         (None, Some(b64)) => {
             let bytes = base64_decode(b64, "model", MAX_ENSEMBLE_MODEL_BYTES)?;
@@ -3136,46 +3154,87 @@ fn explain_inner(input_json: &str) -> Result<String, String> {
                     if let Ok(file) = parse_gguf_bytes(&bytes) {
                         if let Some(arch) = architecture(&file) {
                             return Err(format!(
-                                "explain request: expected an mmte-ensemble GGUF bundle, \
-                                 got architecture {arch:?}; single MLP models explain \
+                                "{who} request: expected an mmte-ensemble GGUF bundle, \
+                                 got architecture {arch:?}; single MLP models {who} \
                                  with \"model_json\""
                             ));
                         }
                     }
                 }
-                return Err(
-                    "explain request: model is not an mmte-ensemble GGUF bundle \
+                return Err(format!(
+                    "{who} request: model is not an mmte-ensemble GGUF bundle \
                      (train --ensemble / mmte_train_ensemble_json output)"
-                        .into(),
-                );
+                ));
             }
-            ExplainModel::Ensemble(
+            Ok(TabularModel::Ensemble(
                 crate::ensemble::load_ensemble_gguf_bytes(&bytes).map_err(|e| e.to_string())?,
-            )
+            ))
         }
-        (None, None) => {
-            return Err("explain request: \"model_json\" (single model) or \
-                 \"model_gguf_base64\" (ensemble GGUF bundle) is required"
-                .into())
-        }
-    };
+        (None, None) => Err(format!(
+            "{who} request: \"model_json\" (single model) or \
+             \"model_gguf_base64\" (ensemble GGUF bundle) is required"
+        )),
+    }
+}
+
+/// The request's labelled CSV text, capped like tune/explain
+/// (256 KB; bigger data goes through the CLI twin).
+fn tabular_csv(entries: &[(String, Json)], who: &str) -> Result<String, String> {
     let csv = match object_field(entries, "csv") {
         Some(Json::Str(text)) if !text.trim().is_empty() => text.clone(),
-        _ => return Err("explain request: \"csv\" must be the pasted CSV text".into()),
+        _ => {
+            return Err(format!(
+                "{who} request: \"csv\" must be the pasted CSV text"
+            ))
+        }
     };
     if csv.len() > MAX_TUNE_CSV_BYTES {
         return Err(format!(
-            "explain request: csv is {} bytes, over the {MAX_TUNE_CSV_BYTES}-byte limit; paste fewer rows or use the CLI (mm-ai-train explain)",
+            "{who} request: csv is {} bytes, over the {MAX_TUNE_CSV_BYTES}-byte limit; paste fewer rows or use the CLI (mm-ai-train {who})",
             csv.len()
         ));
     }
-    let label = match object_field(entries, "label") {
-        Some(Json::Str(text)) if !text.trim().is_empty() => text.trim().to_string(),
-        _ if !model.label_name().is_empty() => model.label_name().to_string(),
-        _ => return Err("explain request: \"label\" must name the label column".into()),
+    Ok(csv)
+}
+
+/// The request's explicit label/target column, or `None` when
+/// absent/empty (the caller then falls back to the model's stored
+/// label/output names). A non-string label is a clear error, not
+/// silently ignored.
+fn tabular_label(entries: &[(String, Json)], who: &str) -> Result<Option<String>, String> {
+    match object_field(entries, "label") {
+        Some(Json::Str(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
+        Some(Json::Str(_)) | Some(Json::Null) | None => Ok(None),
+        Some(_) => Err(format!(
+            "{who} request: \"label\" must name the label column"
+        )),
+    }
+}
+
+/// `"kind":…` reply fields naming what was scored, spliced after
+/// `"ok":true` so the app checks one shape for every tabular
+/// entry point.
+fn tabular_kind_fields(model: &TabularModel) -> String {
+    match model {
+        TabularModel::Single(_) => "\"kind\":\"mlp\",".to_string(),
+        TabularModel::Ensemble(model) => format!(
+            "\"kind\":\"ensemble\",\"architecture\":\"mmte-ensemble\",\"members\":{},",
+            model.len()
+        ),
+    }
+}
+
+fn explain_inner(input_json: &str) -> Result<String, String> {
+    let entries = tabular_request_entries(input_json, "explain")?;
+    let model = parse_tabular_model(&entries, "explain")?;
+    let csv = tabular_csv(&entries, "explain")?;
+    let label = match tabular_label(&entries, "explain")? {
+        Some(label) => label,
+        None if !model.label_name().is_empty() => model.label_name().to_string(),
+        None => return Err("explain request: \"label\" must name the label column".into()),
     };
-    let repeats = train_int_field(entries, "repeats", 10, 1, crate::explain::MAX_REPEATS)?;
-    let seed = match object_field(entries, "seed") {
+    let repeats = train_int_field(&entries, "repeats", 10, 1, crate::explain::MAX_REPEATS)?;
+    let seed = match object_field(&entries, "seed") {
         None | Some(Json::Null) => 42u64,
         Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as u64,
         Some(_) => return Err("explain request: \"seed\" must be a non-negative integer".into()),
@@ -3184,28 +3243,81 @@ fn explain_inner(input_json: &str) -> Result<String, String> {
     let config = crate::explain::ExplainConfig::default()
         .with_repeats(repeats)
         .with_seed(seed);
-    let (result, kind_fields) = match &model {
-        ExplainModel::Single(model) => (
+    let result = match &model {
+        TabularModel::Single(model) => {
             crate::explain::permutation_importance_model_file(model, &dataset, &config)
-                .map_err(|e| e.to_string())?,
-            "\"kind\":\"mlp\",".to_string(),
-        ),
-        ExplainModel::Ensemble(model) => (
+                .map_err(|e| e.to_string())?
+        }
+        TabularModel::Ensemble(model) => {
             // Averaged predictions: mean class probabilities /
             // mean outputs, exactly what Bot ensemble predict runs.
             crate::explain::permutation_importance_ensemble(model, &dataset, &config)
-                .map_err(|e| e.to_string())?,
-            format!(
-                "\"kind\":\"ensemble\",\"architecture\":\"mmte-ensemble\",\"members\":{},",
-                model.len()
-            ),
-        ),
+                .map_err(|e| e.to_string())?
+        }
     };
     // ExplainResult::to_json has no "ok" field; splice it (plus the
     // model kind / member count) in so the app checks one shape for
     // every tabular entry point.
     let body = result.to_json();
-    Ok(format!("{{\"ok\":true,{kind_fields}{}", &body[1..]))
+    Ok(format!(
+        "{{\"ok\":true,{}{}",
+        tabular_kind_fields(&model),
+        &body[1..]
+    ))
+}
+
+fn evaluate_inner(input_json: &str) -> Result<String, String> {
+    let entries = tabular_request_entries(input_json, "evaluate")?;
+    let model = parse_tabular_model(&entries, "evaluate")?;
+    let csv = tabular_csv(&entries, "evaluate")?;
+    let label = tabular_label(&entries, "evaluate")?;
+    // Clamped like explain's repeats; EvaluateConfig::validate
+    // re-checks the range inside the evaluate entry points.
+    let calibration_bins = train_int_field(
+        &entries,
+        "calibration_bins",
+        crate::evaluate::DEFAULT_CALIBRATION_BINS,
+        2,
+        crate::evaluate::MAX_CALIBRATION_BINS,
+    )?;
+    let mut config =
+        crate::evaluate::EvaluateConfig::default().with_calibration_bins(calibration_bins);
+    if let Some(label) = label {
+        config = config.with_label(label);
+    }
+    // No label in the request: evaluate resolves the model's
+    // stored label/output name(s) itself and errors clearly when
+    // it carries none. Ensemble members are scored on their
+    // averaged predictions (mean probabilities / mean outputs).
+    let report = match &model {
+        TabularModel::Single(model) => crate::evaluate::evaluate_model_file(model, &csv, &config),
+        TabularModel::Ensemble(model) => crate::evaluate::evaluate_ensemble(model, &csv, &config),
+    }
+    .map_err(|e| e.to_string())?;
+    // Small-n ECE reliability flag for the UI (see
+    // ECE_RELIABLE_MIN_ROWS); null for regression, where there is
+    // no calibration to judge. The report notes carry the same
+    // caveat in words.
+    let ece_reliable = if report.classification.is_some() {
+        if report.rows >= ECE_RELIABLE_MIN_ROWS {
+            "true"
+        } else {
+            "false"
+        }
+    } else {
+        "null"
+    };
+    // EvaluateReport::to_json has no "ok" field; splice it (plus
+    // the model kind / member count and the ECE flag) in, exactly
+    // like explain. Undefined metrics inside are already null,
+    // never NaN, by evaluate's construction.
+    let body = report.to_json();
+    Ok(format!(
+        "{{\"ok\":true,{} \"ece_reliable\":{},{}",
+        tabular_kind_fields(&model),
+        ece_reliable,
+        &body[1..]
+    ))
 }
 
 /// Permutation feature importance for a trained tabular model (app
@@ -3234,6 +3346,44 @@ pub extern "C" fn mmte_explain_json(input_json: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn mmte_explain_ensemble_json(input_json: *const c_char) -> *mut c_char {
     json_ffi_entry(input_json, "mmte_explain_ensemble_json", explain_inner)
+}
+
+/// Held-out-style metrics for a trained tabular model on labelled
+/// CSV (app Train page "Evaluate model"; FFI twin of CLI
+/// `evaluate`). Input mirrors explain's request so the app reuses
+/// its payload building: `{"model_json":"...","csv":"...",
+/// "label":"label"}` for a single model, or the same with
+/// `"model_gguf_base64":"..."` (an `mmte-ensemble` GGUF bundle,
+/// scored on its averaged predictions) instead of `model_json`.
+/// `"label"` may be omitted when the model stores its
+/// label/output name(s) (regression with several outputs names
+/// them comma-separated); optional `"calibration_bins"` (clamped
+/// 2..=50, default 10) sets the calibration bin count. Same caps
+/// as explain: 48 MB whole request, 2 MB `model_json`, 256 KB
+/// `csv`, decoded bundle at `MAX_ENSEMBLE_MODEL_BYTES`.
+///
+/// Returns `{"ok":true,"kind":"mlp"|"ensemble","members":n
+/// (ensemble only),"ece_reliable":bool|null,` plus the
+/// [`crate::evaluate::EvaluateReport::to_json`] body:
+/// `"task":"classification"|"regression","model","rows",
+/// "label_column","feature_names","classification":{class_names,
+/// accuracy,log_loss,brier_score,brier_score_binary,
+/// roc_auc_macro_ovr,pr_auc_macro_ovr,calibration:{ece,bins[…]},
+/// per_class:[{name,precision,recall,f1,support,predicted}],
+/// macro_avg,weighted_avg,confusion_matrix,…}|null,
+/// "regression":{outputs:[{name,mae,rmse,r2,…}],mae,rmse,r2}|null,
+/// "drift":null,"notes":[…]}`. Undefined metrics (AUC without
+/// both sides, R² on constant actuals, empty calibration bins)
+/// are `null`, never NaN; `ece_reliable` is false below
+/// `ECE_RELIABLE_MIN_ROWS` classification rows and null for
+/// regression. The metrics describe exactly the CSV passed in —
+/// whether that data is held out or the training data itself is
+/// the caller's to label honestly. Errors are
+/// `{"ok":false,"error":"..."}`. Caller frees with
+/// [`mmte_free_string`]. Null-safe and panic-safe.
+#[no_mangle]
+pub extern "C" fn mmte_evaluate_json(input_json: *const c_char) -> *mut c_char {
+    json_ffi_entry(input_json, "mmte_evaluate_json", evaluate_inner)
 }
 
 fn train_ensemble_inner(input_json: &str) -> Result<String, String> {

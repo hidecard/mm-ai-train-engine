@@ -1333,8 +1333,17 @@ pub fn save_forecast_gguf_quantized(
 /// (target column index), `mmte.forecast_target_name`, and per-column
 /// `mmte.forecast_means` / `mmte.forecast_stds` (f32 arrays);
 /// `mmte.mean` / `mmte.std` remain the target column's stats. A plain
-/// univariate model writes none of these keys, byte-for-byte the old
-/// metadata set, and a file without them loads as one column.
+/// univariate model writes none of these keys, and a file without them
+/// loads as one column.
+///
+/// Interval calibration, when present, is written as
+/// `mmte.forecast_interval_q80` / `_q90` / `_q95` (f32 arrays, one
+/// half-width per horizon step) plus `mmte.forecast_interval_windows`
+/// (calibration window count); a file without them loads with no
+/// calibration and interval prediction errors asking for a retrain.
+/// A future-exogenous model carries `mmte.forecast_future_exog = true`
+/// (absent/false = plain model); its `mmte.sizes[0]` includes the
+/// future exogenous inputs.
 /// Tensors are the model's parameters under their own names
 /// (`layer{i}.*` for MLP, `gru.*` + `head.*` for GRU). Q8_0/Q4_0
 /// quantization applies to eligible tensors of either kind exactly as
@@ -1375,6 +1384,27 @@ pub fn forecast_gguf_bytes_quantized(
     if let Some(hidden) = m.gru_hidden() {
         metadata.push(meta_u32("mmte.gru_hidden", hidden));
     }
+    if m.future_exog() {
+        metadata.push(("mmte.forecast_future_exog".into(), MetaValue::Bool(true)));
+    }
+    if let Some(calibration) = m.interval_calibration() {
+        metadata.push(meta_f32s(
+            "mmte.forecast_interval_q80",
+            calibration.half_widths(80)?,
+        ));
+        metadata.push(meta_f32s(
+            "mmte.forecast_interval_q90",
+            calibration.half_widths(90)?,
+        ));
+        metadata.push(meta_f32s(
+            "mmte.forecast_interval_q95",
+            calibration.half_widths(95)?,
+        ));
+        metadata.push(meta_u32(
+            "mmte.forecast_interval_windows",
+            calibration.windows(),
+        ));
+    }
     if m.n_columns() > 1 || !m.column_names().is_empty() {
         let names: Vec<String> = if m.column_names().is_empty() {
             (0..m.n_columns()).map(|i| format!("col{i}")).collect()
@@ -1408,7 +1438,12 @@ pub fn forecast_gguf_bytes_quantized(
 /// An unknown or non-string kind, a GRU file whose `mmte.sizes` /
 /// `mmte.gru_hidden` disagree, or tensors that do not match the
 /// declared architecture (count, names, shapes, non-finite GRU
-/// weights, caps) are clear errors, never panics.
+/// weights, caps) are clear errors, never panics. Interval metadata
+/// (`mmte.forecast_interval_q80/q90/q95/windows`) is all-or-nothing
+/// and must match the horizon with ordered non-negative widths;
+/// `mmte.forecast_future_exog` must be a bool, and true requires an
+/// MLP with at least two columns whose input width includes the
+/// future exogenous inputs.
 pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
     use crate::forecast::{ForecastKind, ForecastModel};
 
@@ -1514,7 +1549,50 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
             (vec![mean], vec![std], 0, Vec::new())
         };
 
-    let model = match kind {
+    let future_exog = match file.metadata.get("mmte.forecast_future_exog") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            Error::Checkpoint("gguf: metadata \"mmte.forecast_future_exog\" must be a bool".into())
+        })?,
+    };
+    if future_exog && kind != ForecastKind::Mlp {
+        return err("mmte.forecast_future_exog is true but the model kind is not mlp");
+    }
+    if future_exog && means.len() < 2 {
+        return err("mmte.forecast_future_exog is true but the model has fewer than 2 columns");
+    }
+    let interval_keys = [
+        "mmte.forecast_interval_q80",
+        "mmte.forecast_interval_q90",
+        "mmte.forecast_interval_q95",
+        "mmte.forecast_interval_windows",
+    ];
+    let calibration = if interval_keys.iter().any(|k| file.metadata.contains_key(*k)) {
+        let widths = |key: &str| -> Result<Vec<f32>> {
+            require(file, key)?
+                .as_f32_array()
+                .map(|v| v.to_vec())
+                .ok_or_else(|| Error::Checkpoint(format!("gguf: {key} must be an f32 array")))
+        };
+        let calibration = crate::forecast::IntervalCalibration::new(
+            require_u32(file, "mmte.forecast_interval_windows")?,
+            widths("mmte.forecast_interval_q80")?,
+            widths("mmte.forecast_interval_q90")?,
+            widths("mmte.forecast_interval_q95")?,
+        )
+        .map_err(|e| Error::Checkpoint(format!("gguf: {e}")))?;
+        if calibration.horizon() != horizon {
+            return err(format!(
+                "mmte.forecast_interval_* cover {} steps, mmte.horizon is {horizon}",
+                calibration.horizon()
+            ));
+        }
+        Some(calibration)
+    } else {
+        None
+    };
+
+    let mut model = match kind {
         ForecastKind::Mlp => {
             let activation_name = require_str(file, "mmte.activation")?;
             let activation = Activation::from_name(&activation_name).ok_or_else(|| {
@@ -1536,7 +1614,7 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
                 }
                 dst.data.copy_from_slice(&src.data);
             }
-            ForecastModel::from_parts_multi(
+            ForecastModel::from_parts_multi_future_exog(
                 window,
                 horizon,
                 &means,
@@ -1544,6 +1622,7 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
                 target_idx,
                 column_names,
                 mlp,
+                future_exog,
             )?
         }
         ForecastKind::Gru => {
@@ -1566,6 +1645,9 @@ pub fn forecast_from_gguf(file: &GgufFile) -> Result<ForecastModelFile> {
             )?
         }
     };
+    if let Some(calibration) = calibration {
+        model.set_interval_calibration(calibration)?;
+    }
     Ok(ForecastModelFile {
         model,
         val_mae: require(file, "mmte.val_mae")?.as_f64().unwrap_or(0.0),

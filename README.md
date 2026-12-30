@@ -36,7 +36,7 @@ Train small models on your own data, on your own machine:
   `--augment` (noise/gain/stretch/pitch/shift, train split only)
 - **Time-series forecast** from a CSV series — window MLP or GRU (`--model gru`),
   univariate or multivariate (`--columns a,b,c --target a`, target-only
-  horizon), optional future exogenous inputs (`--future-exog`, MLP only),
+  horizon), optional future exogenous inputs (`--future-exog`, MLP + GRU),
   split-conformal prediction intervals (`--interval 80|90|95`), honest
   naive-baseline metrics (`train-forecast` / `predict-forecast`)
 - **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold added,
@@ -45,7 +45,7 @@ Train small models on your own data, on your own machine:
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
   in the browser, own JS glue, nothing uploaded
 
-Engine **v2.1.0** · App **1.18.0** · MIT license
+Engine **v2.2.0** · App **1.19.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -80,7 +80,7 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
   `predict-audio` / `demo-audio` ပါပါတယ်။
 - **Forecast** — `train-forecast` CSV time-series MLP/GRU၊ multivariate
   (`--columns a,b,c --target a`)၊ future exogenous input
-  (`--future-exog`, MLP ပဲ)၊ prediction interval (`--interval 80|90|95`)
+  (`--future-exog`, MLP + GRU)၊ prediction interval (`--interval 80|90|95`)
   လည်း ရပြီး naive baseline နဲ့
   နှိုင်းယှဉ်ပြပေးပါတယ်။
 - **Flutter app** — Train page နဲ့ Bot page ပါပါတယ်။ Device ပေါ်မှာပဲ တကယ်
@@ -158,7 +158,8 @@ flag (English + Myanmar).
   (constant/cosine/warmup-cosine/step), gradient clipping, early stopping,
   checkpoint `--resume`
 - Tiny GPT: causal multi-head attention, pre-LN, GELU, byte-level BPE,
-  Q&A loss masking (`--mask-prompt`), KV-cache generation, temperature/top-k
+  Q&A loss masking (`--mask-prompt`), KV-cache generation,
+  temperature/top-k/top-p/repetition-penalty sampling
 - Small CNN: conv3x3 → relu → maxpool ×2 + linear head, held-out accuracy
 - Audio: own WAV decoder (PCM/float), FFT + 40-bin log-mel mean/std
   features, MLP classifier; forecast: window MLP, MAE/RMSE vs naive
@@ -197,6 +198,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 18. [Evaluate, prune](docs/en/18-evaluate-prune.md) · [Evaluate](docs/my/18-evaluate-prune.md)
 19. [Calibration, distill, active](docs/en/19-calibration-distill-active.md) · [Calibration](docs/my/19-calibration-distill-active.md)
 20. [Forecast intervals, future exogenous, app Evaluate](docs/en/20-forecast-intervals-exog-evaluate.md) · [Forecast interval](docs/my/20-forecast-intervals-exog-evaluate.md)
+21. [GRU future exogenous, held-out Evaluate, sampling controls, UI polish](docs/en/21-gru-exog-heldout-sampling-ui.md) · [GRU exog, held-out Evaluate](docs/my/21-gru-exog-heldout-sampling-ui.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

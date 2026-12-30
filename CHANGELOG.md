@@ -4,6 +4,41 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.2.0 — 2026-12-31
+
+GRU future exogenous + held-out app Evaluate with drift + text
+sampling controls + app UI/UX polish.
+Engine 2.2.0, app 1.19.0.
+
+- GRU future exogenous: `--future-exog` now works with
+  `--model gru` (was MLP only). The GRU reads the past window, then
+  one future step per horizon step carrying the known exogenous
+  values; the target slot holds the target training mean as a
+  placeholder (no leakage). Intervals, GGUF round-trip, and
+  `--future-data` prediction work as for MLP. Library:
+  `train_gru_multi_future_exog`.
+- App held-out Evaluate: Train page **Model evaluation** section —
+  training-data (in-sample, optimistic) or a picked held-out CSV
+  (honest estimate), single model or ensemble. With the training
+  CSV loaded it also shows a data-drift view (per-feature PSI +
+  mean shift vs the training data; PSI bands are a heuristic).
+  FFI `mmte_evaluate_json` accepts optional `reference_csv`.
+- Sampling controls: `generate`/`chat` gain `--top-p` (nucleus,
+  default 1.0 = off) and `--repetition-penalty` (default 1.0 =
+  off, applies under greedy too); order penalty -> temperature ->
+  top-k -> top-p. Both off = v2.1 output identical per seed.
+  `serve` chat JSON and app Bot **Reply controls** sliders expose
+  the same controls (FFI `mmte_chat_with_sampling_json`; older
+  engines fall back honestly). Library: `SamplingConfig`,
+  `generate_with_sampling` (GPT + llama).
+- App UI/UX polish: icon section headers, decluttered Train/Bot,
+  48dp touch targets, desktop max content width, phone wrapping,
+  light/dark colour-scheme themes, Bot composer stays visible.
+  No feature removed.
+- No MP3/OGG decoding added (audio stays WAV/FLAC) — honest skip,
+  no fake support.
+- Docs EN+MY 21-gru-exog-heldout-sampling-ui.
+
 ## v2.1.0 — 2026-12-30
 
 Forecast prediction intervals + future exogenous inputs + app

@@ -430,6 +430,16 @@ pub const COMMANDS: &[CommandSpec] = &[
                 "Sample from top-k tokens, 0 = off",
                 ValueKind::Free,
             ),
+            flag(
+                "top-p",
+                "Nucleus sampling mass in (0, 1], 1 = off",
+                ValueKind::Free,
+            ),
+            flag(
+                "repetition-penalty",
+                "Penalize repeating seen tokens, 1 = off",
+                ValueKind::Free,
+            ),
             flag("seed", "Random seed", ValueKind::Free),
         ],
     },
@@ -448,6 +458,16 @@ pub const COMMANDS: &[CommandSpec] = &[
             flag(
                 "top-k",
                 "Sample from top-k tokens, 0 = off",
+                ValueKind::Free,
+            ),
+            flag(
+                "top-p",
+                "Nucleus sampling mass in (0, 1], 1 = off",
+                ValueKind::Free,
+            ),
+            flag(
+                "repetition-penalty",
+                "Penalize repeating seen tokens, 1 = off",
                 ValueKind::Free,
             ),
             flag("seed", "Random seed", ValueKind::Free),

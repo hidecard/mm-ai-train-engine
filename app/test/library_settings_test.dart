@@ -241,6 +241,13 @@ void main() {
     await tester.tap(find.text('Fruit MLP'));
     await tester.pumpAndSettle();
     expect(find.text('Fruit MLP'), findsOneWidget); // Bot header
+    await tester.drag(
+      find
+          .descendant(of: find.byType(BotPage), matching: find.byType(ListView))
+          .last,
+      const Offset(0, -300),
+    );
+    await tester.pumpAndSettle();
     expect(find.textContaining('x1 = ?'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

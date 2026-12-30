@@ -418,8 +418,10 @@ void main() {
         matching: find.byType(TextField),
       );
       await tester.enterText(nameFields.at(0), 'cat');
+      await scrollTrainTo(tester, find.text('Add images').last);
       await tester.enterText(nameFields.at(1), 'dog');
       await tester.pumpAndSettle();
+      await scrollTrainTo(tester, find.text('Add images').first);
 
       // Pick 3 images per class (multi-pick).
       await tester.tap(find.text('Add images').first);

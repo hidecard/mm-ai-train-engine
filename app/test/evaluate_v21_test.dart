@@ -379,8 +379,8 @@ void main() {
         );
         await trainSampleCsv(tester);
 
-        await scrollTrainTo(tester, find.text('Evaluate model'));
-        await tester.tap(find.text('Evaluate model'));
+        await scrollTrainTo(tester, find.text('Evaluate on training data'));
+        await tester.tap(find.text('Evaluate on training data'));
         await tester.pumpAndSettle();
 
         expect(evaluate.requests, hasLength(1));
@@ -441,8 +441,11 @@ void main() {
     await tester.tap(find.text('Train ensemble'));
     await tester.pumpAndSettle();
 
-    await scrollTrainTo(tester, find.text('Evaluate model'));
-    await tester.tap(find.text('Evaluate model'));
+    await scrollTrainTo(
+      tester,
+      find.text('Evaluate ensemble on training data'),
+    );
+    await tester.tap(find.text('Evaluate ensemble on training data'));
     await tester.pumpAndSettle();
 
     expect(evaluate.requests, hasLength(1));
@@ -472,8 +475,8 @@ void main() {
       );
     await pumpApp(tester, evaluateRunner: evaluate.call);
     await trainSampleCsv(tester);
-    await scrollTrainTo(tester, find.text('Evaluate model'));
-    await tester.tap(find.text('Evaluate model'));
+    await scrollTrainTo(tester, find.text('Evaluate on training data'));
+    await tester.tap(find.text('Evaluate on training data'));
     await tester.pumpAndSettle();
     await scrollTrainTo(
       tester,
@@ -491,17 +494,22 @@ void main() {
     RustEngine.resetForTest();
     await pumpApp(tester);
     await trainSampleCsv(tester);
+    // Explain's honest message rides in its card above; the
+    // evaluate note lives in the Model evaluation section.
+    await scrollTrainTo(
+      tester,
+      find.textContaining('Explain features needs the Rust engine build'),
+    );
+    expect(
+      find.textContaining('Explain features needs the Rust engine build'),
+      findsOneWidget,
+    );
     await scrollTrainTo(
       tester,
       find.textContaining('Evaluate model needs the Rust engine build'),
     );
     expect(
       find.textContaining('Evaluate model needs the Rust engine build'),
-      findsOneWidget,
-    );
-    // Explain's honest message rides in the same card.
-    expect(
-      find.textContaining('Explain features needs the Rust engine build'),
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);

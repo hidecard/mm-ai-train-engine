@@ -140,16 +140,13 @@ void main() {
     expect(find.textContaining('classes: cat, dog'), findsWidgets);
     // The bot now asks for the imported model's first feature (the
     // greeting bubble may push it below the fold at phone height).
-    await tester.scrollUntilVisible(
-      find.textContaining('weight = ?'),
-      100,
-      scrollable: find
-          .descendant(
-            of: find.byType(BotPage),
-            matching: find.byType(Scrollable),
-          )
-          .first,
+    await tester.drag(
+      find
+          .descendant(of: find.byType(BotPage), matching: find.byType(ListView))
+          .last,
+      const Offset(0, -300),
     );
+    await tester.pumpAndSettle();
     expect(find.textContaining('weight = ?'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

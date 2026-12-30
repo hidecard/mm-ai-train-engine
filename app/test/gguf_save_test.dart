@@ -162,7 +162,10 @@ void main() {
 
     expect(saves, 0);
     expect(find.byType(SnackBar), findsOneWidget);
-    expect(find.textContaining('Rust engine build'), findsOneWidget);
+    expect(
+      find.textContaining('GGUF save needs the Rust engine build'),
+      findsOneWidget,
+    );
     expect(find.textContaining('JSON save still works'), findsOneWidget);
     expect(find.textContaining('GGUF သိမ်းရန်'), findsOneWidget);
     // Both buttons remain usable afterwards.
@@ -185,7 +188,10 @@ void main() {
     await tester.tap(find.text('Save GGUF file'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('Rust engine build'), findsOneWidget);
+    expect(
+      find.textContaining('GGUF save needs the Rust engine build'),
+      findsOneWidget,
+    );
     await tester.pump(const Duration(seconds: 7));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

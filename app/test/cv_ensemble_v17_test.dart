@@ -508,6 +508,7 @@ void main() {
     await tester.tap(find.text('Ensemble (many models)'));
     await tester.pumpAndSettle();
     expect(find.widgetWithText(TextField, 'Trials'), findsNothing);
+    await scrollTrainTo(tester, find.text('5 members'));
     expect(find.text('5 members'), findsOneWidget);
 
     await scrollTrainTo(tester, find.text('Tune (search best)'));

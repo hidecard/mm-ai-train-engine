@@ -68,7 +68,7 @@ column အလိုက် stats တွေကို `mmte-forecast` GGUF ထဲ�
 ကန့်သတ်ချက်များ: ကျန် column တွေက input ပဲ ဖြစ်ပြီး
 **ခန့်မှန်းမပေးပါဘူး** — horizon က target column အတွက်ပဲ ဖြစ်ပြီး
 input column တွေရဲ့ အနာဂတ်တန်ဖိုး မလိုပါ၊ မခန့်မှန်းပါ။
-v2.1 ကစပြီး `--future-exog` (MLP ပဲ) နဲ့ train ထားတဲ့ model ကတော့
+v2.1 ကစပြီး `--future-exog` (v2.2 ကစပြီး MLP + GRU) နဲ့ train ထားတဲ့ model ကတော့
 predict လုပ်ချိန်မှာ သိပြီးသား future input တန်ဖိုးတွေ
 **လိုအပ်ပါတယ်**၊ `--interval 80|90|95` နဲ့ split-conformal
 prediction အပိုင်းအခြားလည်း ထည့်လို့ရပါတယ် —

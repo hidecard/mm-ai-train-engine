@@ -214,8 +214,10 @@ fn future_exog_validation_errors() {
         .predict_future_exog(&recent, &vec![vec![1.0]; 3])
         .unwrap_err();
     assert!(err.to_string().contains("not trained with future"), "{err}");
-    // GRU + future-exog is a clear error; single column too.
-    let err = ForecastModel::train_multi_with_kind_future_exog(
+    // GRU + future-exog trains (sequence extends over the horizon);
+    // a wrong hidden-width count is still a clear error, as is a
+    // single column.
+    let (gru, _) = ForecastModel::train_multi_with_kind_future_exog(
         ForecastKind::Gru,
         &columns,
         1,
@@ -226,8 +228,21 @@ fn future_exog_validation_errors() {
         0.01,
         3,
     )
+    .unwrap();
+    assert!(gru.future_exog());
+    let err = ForecastModel::train_multi_with_kind_future_exog(
+        ForecastKind::Gru,
+        &columns,
+        1,
+        4,
+        3,
+        &[8, 8],
+        5,
+        0.01,
+        3,
+    )
     .unwrap_err();
-    assert!(err.to_string().contains("GRU"), "{err}");
+    assert!(err.to_string().contains("exactly one width"), "{err}");
     assert!(
         ForecastModel::train_multi_future_exog(&[y.clone()], 0, 4, 3, &[8], 5, 0.01, 3).is_err()
     );
@@ -428,7 +443,7 @@ fn cli_future_exog_and_interval_end_to_end() {
     ]);
     assert!(!ok && out.contains("--interval"), "{out}");
 
-    // GRU + --future-exog and univariate + --future-exog error.
+    // GRU + --future-exog trains; univariate + --future-exog errors.
     let (ok, out) = run(&[
         "train-forecast",
         "--data",
@@ -444,12 +459,14 @@ fn cli_future_exog_and_interval_end_to_end() {
         "4",
         "--horizon",
         "3",
+        "--hidden",
+        "8",
         "--epochs",
         "2",
         "--out",
         dir.join("gru.gguf").to_str().unwrap(),
     ]);
-    assert!(!ok && out.contains("GRU"), "{out}");
+    assert!(ok && out.contains("future-exog model"), "{out}");
     let (ok, out) = run(&[
         "train-forecast",
         "--data",

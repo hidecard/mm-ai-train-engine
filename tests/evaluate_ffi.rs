@@ -387,3 +387,70 @@ fn ffi_evaluate_bad_input_is_error_json_not_crash() {
     mmte_free_string(ptr);
     assert!(text.contains("\"error\""), "{text}");
 }
+
+#[test]
+fn ffi_evaluate_reference_csv_turns_on_drift() {
+    // Held-out eval rows shifted in x vs the training reference:
+    // drift is present, sorted, and names both row counts.
+    let model_json = json_escape(&model_to_json_string(&class_member(2.0)).unwrap());
+    let reference = "x,y,label\\n-2,1,neg\\n-2,-1,neg\\n2,1,pos\\n2,-1,pos\\n-3,0,neg\\n3,0,pos\\n-1,2,neg\\n1,-2,pos";
+    let request = format!(
+        "{{\"model_json\":\"{model_json}\",\"csv\":\"{CLASS_CSV}\",\
+         \"label\":\"label\",\"reference_csv\":\"{reference}\"}}"
+    );
+    let reply = call(&request);
+    for needle in [
+        "\"ok\":true",
+        "\"drift\":{\"reference_rows\":8,\"eval_rows\":8",
+        "\"max_psi\":",
+        "\"psi_thresholds\":\"heuristic rule of thumb:",
+        "\"name\":\"x\"",
+        "\"reference_mean\":",
+        "\"mean_shift_std_units\":",
+        "\"psi\":",
+        "\"level\":",
+    ] {
+        assert!(reply.contains(needle), "missing {needle}: {reply}");
+    }
+    assert!(!reply.contains("\"drift\":null"), "{reply}");
+    assert!(!reply.contains("NaN"), "{reply}");
+
+    // Empty / null reference skips drift (back-compat), it is
+    // not an error.
+    for reference_field in ["\"reference_csv\":\"\"", "\"reference_csv\":null"] {
+        let request = format!(
+            "{{\"model_json\":\"{model_json}\",\"csv\":\"{CLASS_CSV}\",\
+             \"label\":\"label\",{reference_field}}}"
+        );
+        let reply = call(&request);
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        assert!(reply.contains("\"drift\":null"), "{reply}");
+    }
+}
+
+#[test]
+fn ffi_evaluate_reference_csv_bad_type_and_over_cap_are_errors() {
+    let model_json = json_escape(&model_to_json_string(&class_member(2.0)).unwrap());
+    // Non-string reference is a clear error, not silently ignored.
+    let reply = call(&format!(
+        "{{\"model_json\":\"{model_json}\",\"csv\":\"{CLASS_CSV}\",\
+         \"label\":\"label\",\"reference_csv\":3}}"
+    ));
+    assert!(reply.contains("\"ok\":false"), "{reply}");
+    assert!(reply.contains("reference_csv\\\" must be"), "{reply}");
+
+    // Over the 256 KB cap, like csv.
+    let big = "x,y,label\\n".to_string() + &"1,2,pos\\n".repeat(40_000);
+    assert!(big.len() > 256 * 1024);
+    let reply = call(&format!(
+        "{{\"model_json\":\"{model_json}\",\"csv\":\"{CLASS_CSV}\",\
+         \"label\":\"label\",\"reference_csv\":\"{big}\"}}"
+    ));
+    assert!(
+        reply.contains("\"ok\":false"),
+        "{}",
+        &reply[..reply.len().min(300)]
+    );
+    assert!(reply.contains("reference_csv is"), "{reply}");
+    assert!(reply.contains("262144-byte limit"), "{reply}");
+}

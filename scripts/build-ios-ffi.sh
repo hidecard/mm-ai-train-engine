@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Build the Rust engine static library for iOS (device + simulator).
 #
-#   scripts/build-ios-ffi.sh          # build + stage (default)
-#   scripts/build-ios-ffi.sh verify   # check the staged libraries
+#   scripts/build-ios-ffi.sh            # build + stage (default)
+#   scripts/build-ios-ffi.sh verify     # check staged libs + symbols
+#   scripts/build-ios-ffi.sh xcframework
+#       # build + stage + also create
+#       # app/native/ios/MmAiTrainEngine.xcframework (device +
+#       # simulator) for embedding in other Xcode projects
 #
 # Stages (gitignored via /app/native/ in .gitignore):
 #   app/native/ios/device/libmm_ai_train_engine.a     aarch64-apple-ios
@@ -13,13 +17,21 @@
 #   rustup target add aarch64-apple-ios aarch64-apple-ios-sim \
 #                     x86_64-apple-ios-sim
 #
-# NOTE: written and syntax-checked on Linux -- NOT yet run on a Mac,
-# so treat the first real run as unverified. Also, staging alone does
-# not link the library into the Flutter iOS app: app/ios has no
-# build phase / linker flag referencing app/native/ios yet (unlike
-# macOS, which bundles its dylib from app/native/macos). Until that
-# wiring lands, the app uses its pure-Dart engine fallback, so a
-# missing library degrades gracefully instead of crashing.
+# Linking (v2.3): app/ios Runner has a "Stage Rust engine (iOS)"
+# script phase that copies the staged slice for the current SDK
+# into $(DERIVED_FILE_DIR)/mmte/, and OTHER_LDFLAGS -force_loads
+# it, so the mmte_* symbols are in the process image where Dart
+# looks them up (DynamicLibrary.process() in
+# app/lib/rust_engine.dart). If nothing is staged, the phase
+# generates a stub archive instead: the app still builds and uses
+# its pure-Dart engine fallback, so a missing library degrades
+# gracefully instead of crashing or breaking the build.
+#
+# NOTE: written and syntax-checked on Linux -- NOT yet run on a
+# Mac or an iOS device/simulator, so treat the first real run as
+# unverified. CI has an `ios` job (continue-on-error until first
+# green) that runs this script, builds the simulator app, and
+# checks the mmte_* symbols landed in the Runner binary.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -54,6 +66,12 @@ check_toolchain() {
     fi
 }
 
+# Symbols Dart looks up first / optionally. If these are missing
+# the archive is not the engine (or dead-stripped), and the app
+# would silently fall back to pure Dart.
+REQUIRED_SYMBOLS=(mmte_version mmte_predict_json mmte_free_string
+                  mmte_evaluate_json mmte_chat_with_sampling_json)
+
 verify_lib() {
     local lib="$1" want="$2"
     [ -f "$lib" ] || fail "MISSING: $lib (run scripts/build-ios-ffi.sh first)"
@@ -66,6 +84,13 @@ verify_lib() {
         grep -qw "$arch" <<<"$archs" || fail \
             "$lib lacks expected arch $arch (has: $archs)"
     done
+    local symbols symbol
+    symbols="$(xcrun nm -gU "$lib" 2>/dev/null || true)"
+    for symbol in "${REQUIRED_SYMBOLS[@]}"; do
+        grep -qw "_$symbol" <<<"$symbols" || fail \
+            "$lib is missing required symbol _$symbol"
+    done
+    echo "  symbols: ${REQUIRED_SYMBOLS[*]} present"
 }
 
 verify() {
@@ -95,11 +120,26 @@ build() {
 
     verify
     echo "Staged iOS static libraries under $STAGE/ (device + simulator)."
-    echo "Reminder: app/ios does not link these yet -- see header note."
+    echo "Next: flutter build ios (the Runner script phase links the"
+    echo "staged slice; see header note)."
+}
+
+xcframework() {
+    build
+    local out="$STAGE/MmAiTrainEngine.xcframework"
+    rm -rf "$out"
+    xcrun xcodebuild -create-xcframework \
+        -library "$STAGE/device/$LIB" \
+        -library "$STAGE/simulator/$LIB" \
+        -output "$out" || fail "xcodebuild -create-xcframework failed"
+    echo "Created $out (device + simulator)."
+    echo "Note: the Flutter app links the staged .a directly; the"
+    echo "XCFramework is for embedding in other Xcode projects."
 }
 
 case "${1:-build}" in
     build) build ;;
     verify) verify ;;
-    *) echo "usage: $0 [build|verify]" >&2; exit 2 ;;
+    xcframework) xcframework ;;
+    *) echo "usage: $0 [build|verify|xcframework]" >&2; exit 2 ;;
 esac

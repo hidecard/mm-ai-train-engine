@@ -4,6 +4,45 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.6.0 — 2026-12-31
+
+iOS CI arm64-simulator rust-std target fix + missing-labels list
+prep / issue-label sweep (files only) + full version sweep.
+Engine 2.6.0, app 1.23.0.
+
+- iOS CI: the rust-toolchain step named an x86_64 simulator
+  rust-std target that cannot be installed on the arm64
+  `macos-26` runner, failing before any build. Targets are now
+  `aarch64-apple-ios` (device) + `aarch64-apple-ios-sim` (arm64
+  simulator) only, everywhere: `ci.yml`,
+  `scripts/build-ios-ffi.sh` (single `SIM_TARGET`; simulator
+  archive is the arm64 slice, no lipo fat library, `verify`
+  expects arm64 only), docs ch. 22 corrected + ch. 25.
+  `check-ffi-symbols.py` gate fails if an x86_64 iOS target
+  returns in CI/script. Honest limit: no Intel-Mac x86_64
+  simulator slice is built; still **unverified on Apple
+  hardware** until the `ios` job's first green (`continue-on-
+  error` stays); `Podfile.lock` awaits a Mac.
+- Missing-labels prep, **files only — nothing created/posted**:
+  canonical label list `.github/labels.yml` + owner checklist
+  `docs/community/labels.md` (7 labels: `bug`, `enhancement`,
+  `documentation`, `translation`, `good first issue`,
+  `help wanted`, `tests` — Issue 4 draft now uses `tests`) and
+  `scripts/check-labels.py` sweep gate (every label referenced
+  by issue templates + good-first drafts must be canonical;
+  runs in the Linux `wasm` CI job). Owner still creates the
+  labels in the GitHub web UI; missing labels are silently
+  dropped until then.
+- Community pack refreshed to v2.6.0/25 chapters (welcome,
+  seed announcement, owner checklist pointing at labels.md).
+- Version sweep: engine 2.6.0 / app 1.23.0+25 / docs 25
+  chapters across Cargo, pubspec, About, README + docs index,
+  app README, SUPPORT, bug/Q&A templates, community pack.
+  Historical chapters/changelog keep their own versions.
+- App 1.23.0+25: About Docs row says 25 chapters; widget-tested
+  phone/desktop × light/dark (`app/test/v26_about_docs_test.dart`).
+- Docs EN+MY 25-ios-arm64-simulator-labels.
+
 ## v2.5.0 — 2026-12-31
 
 iOS CI default-Xcode simplification + post-ready community pack

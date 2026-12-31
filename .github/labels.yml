@@ -1,0 +1,57 @@
+# Canonical GitHub labels for Mm AI Train Engine.
+#
+# IMPORTANT: GitHub does NOT create or sync labels from this file.
+# There is no repo-file mechanism that makes these labels exist.
+# The repository owner must create each label once in the GitHub
+# web UI (Issues -> Labels -> New label), or with the GitHub CLI
+# (`gh label create ...`). Until a label exists on GitHub, any
+# issue-template reference to it is silently dropped when an issue
+# is opened -- no error is shown to the reporter or the maintainer.
+#
+# This file is the single machine-readable source of truth for the
+# exact name / color / description of each label. The owner
+# checklist with creation and verification steps is
+# docs/community/labels.md. Keep the two in sync, and run:
+#
+#     python3 scripts/check-labels.py
+#
+# That check fails if an issue template or a good-first-issue draft
+# references a label that is not listed here, if a name is
+# duplicated, if a color is not exactly 6 hex digits (no '#'), or
+# if a description is empty.
+#
+# Refreshed for v2.6.0 (app 1.23.0+25, docs 25 chapters). The label
+# set itself is version-independent; re-check this file whenever an
+# issue template or a community draft starts using a new label.
+#
+# Note the exact spelling of "good first issue" (lowercase, spaces,
+# singular "issue"): GitHub's good-first-issues discovery keys on
+# that exact name.
+
+- name: "bug"
+  color: "d73a4a"
+  description: "Something does not work as documented"
+
+- name: "enhancement"
+  color: "a2eeef"
+  description: "New capability or improvement"
+
+- name: "documentation"
+  color: "0075ca"
+  description: "Documentation is wrong, unclear, or missing"
+
+- name: "translation"
+  color: "d876e3"
+  description: "English/Myanmar parity or translation work"
+
+- name: "good first issue"
+  color: "7057ff"
+  description: "Small, well-scoped, good for newcomers"
+
+- name: "help wanted"
+  color: "008672"
+  description: "Maintainer would welcome a pull request"
+
+- name: "tests"
+  color: "fbca04"
+  description: "Tests are missing, wrong, or need coverage"

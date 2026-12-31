@@ -101,6 +101,14 @@ jobs:
     # v2.4 hardens every known failure mode (committed Podfile,
     # declared script-phase output, no nm-pipe SIGPIPE race,
     # pinned runner, diagnostics + log artifact on failure).
+    # v2.5: the next run died ~15s in, at the Xcode
+    # select/diagnostics step, before any build ran. Simplified:
+    # use the runner's DEFAULT Xcode — no newest-Xcode select
+    # script, no `xcode-select -s`, no DEVELOPER_DIR override,
+    # nothing that can exit 1 before the build. Diagnostics are
+    # non-fatal (`continue-on-error` + `|| true` on every line);
+    # if Xcode is truly broken the real build step below still
+    # fails loudly with its log artifact.
     # Remove continue-on-error once this job passes, and update
     # docs/en/23 + docs/my/23 in the same change. The job's own
     # steps still fail loudly; only the workflow conclusion is
@@ -113,11 +121,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Toolchain diagnostics
+      - name: Toolchain diagnostics (non-fatal, default Xcode)
+        continue-on-error: true
         run: |
-          sw_vers
-          xcodebuild -version
-          xcode-select -p
+          sw_vers || true
+          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-<unset: runner default Xcode>}"
+          xcode-select -p || echo "xcode-select -p failed (non-fatal; using runner default)"
+          xcodebuild -version || echo "xcodebuild -version failed (non-fatal; build step decides)"
           pod --version || echo "CocoaPods not on PATH yet (flutter build installs pods)"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -135,7 +145,7 @@ jobs:
       - name: Flutter diagnostics
         working-directory: app
         run: |
-          flutter --version
+          flutter --version || true
           flutter pub get
       - name: Build iOS simulator app (no codesign)
         working-directory: app

@@ -21,8 +21,12 @@ only on a Mac:
 4. `app/ios/Podfile` — committed (v2.4), platform iOS 13.0 to
    match IPHONEOS_DEPLOYMENT_TARGET, Runner + RunnerTests targets.
 5. `.github/workflows/ci.yml` — the ios job must not use
-   `nm ... | grep -q` (SIGPIPE + pipefail false failure) and must
-   run this script.
+   `nm ... | grep -q` (SIGPIPE + pipefail false failure), must
+   run this script, and (v2.5) must use the runner's default
+   Xcode: no `xcode-select -s/--switch`, no DEVELOPER_DIR
+   override, and toolchain diagnostics must be non-fatal —
+   a diagnostics step once killed the job ~15s in, before any
+   build ran.
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -179,6 +183,19 @@ def main(argv):
     if "runs-on: macos-latest" in ci:
         problems.append("ci.yml ios job must pin the macOS runner, "
                         "not float on macos-latest")
+    if re.search(r"xcode-select\s+(-s|--switch)\b", ci_code):
+        problems.append("ci.yml must not select an Xcode "
+                        "(xcode-select -s); use the runner default "
+                        "(v2.5: select step died ~15s in)")
+    if re.search(r"^\s*DEVELOPER_DIR\s*[:=]", ci_code, re.M):
+        problems.append("ci.yml must not override DEVELOPER_DIR; "
+                        "use the runner default Xcode (v2.5)")
+    if "Toolchain diagnostics (non-fatal, default Xcode)" not in ci \
+            or "xcodebuild -version ||" not in ci_code \
+            or "xcode-select -p ||" not in ci_code:
+        problems.append("ci.yml toolchain diagnostics must stay "
+                        "non-fatal (continue-on-error + || guards); "
+                        "diagnostics never gate the build (v2.5)")
     for name, kind in (("Debug", "debug"), ("Release", "release")):
         xc = read(f"app/ios/Flutter/{name}.xcconfig")
         if f"Pods-Runner.{kind}.xcconfig" not in xc:

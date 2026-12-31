@@ -2,47 +2,73 @@
 
 > Maintainer note: this file is the *source draft* for the pinned
 > welcome post. GitHub does not post it automatically. After
-> enabling Discussions (Settings → General → Features), create the
-> categories below, post this text in **Announcements** (or
-> **General**), and pin it. Keep this file as the editable source.
+> enabling Discussions (Settings → General → Features) and creating
+> the categories, post this text in **Announcements** and pin it.
+> Full owner checklist + seed posts + good-first-issue drafts:
+> [good-first-issues.md](good-first-issues.md). Update the iOS /
+> crates.io status lines only when evidence changes.
 
 ---
+
+**Title:** `Welcome to Mm AI Train Engine discussions — ကြိုဆိုပါတယ်!`
 
 ## Welcome! ကြိုဆိုပါတယ်!
 
 **Mm AI Train Engine** is a free, offline AI **training** engine
 written from scratch in pure Rust (std only, zero crates), plus a
-Flutter app and a browser WASM demo. Train small models on your
-own data, on your own machine — no framework, no API key, no
-account, nothing uploaded.
+Flutter app and a browser WASM demo. Train small models on your own
+data, on your own machine — no framework, no API key, no account,
+nothing uploaded. Current release: **v2.4.0** (app 1.21.0),
+docs in English and မြန်မာ (23 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
 
-Honest scale, up front: these are **tiny** models (tabular MLP,
-tiny GPT/llama, small CNN, audio classifier, forecast model).
-They learn from your data on a phone or laptop CPU; they are not
-large language models and will not chat like one. The docs state
-every limit plainly, in English and Myanmar.
+Honest scale, up front: these are **tiny** models (tabular MLP, tiny
+GPT/llama, small CNN, audio classifier, forecast model) that learn
+from your data on a phone or laptop CPU. They are not large language
+models and will not chat like one. Two status notes so nobody is
+misled: the iOS app wiring exists but is **not yet verified on Apple
+hardware** [UPDATE ONLY WHEN CI `ios` IS GREEN / DEVICE-TESTED], and
+the crate is **not on crates.io yet** — build from source or use the
+GitHub Release downloads. The docs state every limit plainly, in both
+languages.
 
 ### Where to post
-
-- **Q&A** — how do I…? (checked the
-  [docs](../README.md) first? 22 chapters, English + မြန်မာ)
-- **Ideas** — features you wish existed.
-- **Show and tell** — a model you trained: data shape, command,
-  result. Held-out numbers beat training numbers; say which
-  yours are. Never share private training data.
+- **Q&A** — how do I…? (checked the docs first? 23 chapters, EN + မြန်မာ,
+  and `mm-ai-train <command> --help` is the exact flag reference)
+- **Ideas** — features you wish existed. Project rules apply:
+  std-only core, offline, no API key, honest limits.
+- **Show and tell** — a model you trained: data shape, command, result.
+  Held-out numbers beat training numbers; say which yours are.
+  Never share private training data.
 - **General** — anything else about the project, either language.
+- **Announcements** — releases and project news (maintainer posts).
 - **Bugs** belong in Issues (bug-report template), not here.
-- **Security problems** are never public: see
-  [SECURITY.md](../../SECURITY.md).
+- **Security problems** are never public: see SECURITY.md.
 
 ### Ground rules
+Be kind, especially to beginners and second-language writers — the
+full Code of Conduct applies. Want to contribute? Start with
+CONTRIBUTING.md and the `good first issue` label; contributions in
+English or Myanmar are both welcome. This is a volunteer project:
+replies are best-effort, no promised response time. Clear questions
+with your version, OS, and exact command get answered fastest.
 
-Be kind, especially to beginners and second-language writers —
-the full [Code of Conduct](../../CODE_OF_CONDUCT.md) applies.
-Want to contribute code or docs? Start with
-[CONTRIBUTING.md](../../CONTRIBUTING.md) (note the project rules:
-std-only core, offline, honest limits, docs in both languages).
+---
 
-This is a volunteer project, so replies are best-effort with no
-promised response time. Clear questions with your version, OS,
-and exact command get answered fastest.
+## မြန်မာ အကျဉ်းချုပ်
+
+**Mm AI Train Engine** ဆိုတာ Rust နဲ့ အစကနေ ကိုယ်တိုင်ရေးထားတဲ့
+offline AI training engine + CLI + Flutter app + browser WASM demo
+ပါ။ Framework မသုံး၊ API key မလို၊ account မလို၊ data ဘယ်ကိုမှ
+upload မလုပ်ပါဘူး။ ကိုယ့်ဒေတာနဲ့ ကိုယ့်စက်ပေါ်မှာပဲ model အသေး
+(tabular MLP, tiny GPT, CNN, audio, forecast) တွေ train လို့ရပါတယ် —
+LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၂၃ ခန်းရှိပြီး
+ကန့်သတ်ချက်တွေကို ရိုးရိုးသားသား ရေးထားပါတယ်။ iOS app က wiring
+လုပ်ထားပေမယ့် Apple device ပေါ်မှာ အတည်မပြုရသေးပါ၊ crates.io
+ပေါ်မှာလည်း မတင်ရသေးပါ။
+
+မေးခွန်းရှိရင် **Q&A**၊ idea ရှိရင် **Ideas**၊ train ထားတဲ့ model
+ပြချင်ရင် **Show and tell** မှာ တင်ပါ — English ဖြစ်ဖြစ် မြန်မာ
+ဖြစ်ဖြစ် ရပါတယ်။ Bug ဆိုရင် Issues က bug-report template ကို
+သုံးပါ၊ security ပြဿနာဆိုရင် public မတင်ဘဲ SECURITY.md အတိုင်း
+private report လုပ်ပါ။ Private training data, token, keystore
+တွေကို public thread မှာ ဘယ်တော့မှ မတင်ပါနဲ့။

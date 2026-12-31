@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v2.6.0 · App 1.23.0**
+**Engine v2.7.0 · App 1.24.0**
 
 ## English
 
@@ -33,6 +33,7 @@ account, no network needed for training or prediction.
 23. [iOS CI hardening, community launch prep, crates.io readiness](en/23-ios-ci-community-crates.md) — debug-dylib-proof symbol check, committed Podfile + full-symbol stub, good-first-issue/Discussions drafts, `cargo publish --dry-run` verified (not published), app About Docs row
 24. [iOS CI default-Xcode fix, post-ready community pack, version sweep](en/24-ios-default-xcode-community-post-ready.md) — non-fatal diagnostics, no Xcode-select script, Discussions welcome + good-first-issues refreshed to v2.5.0/24 chapters (files only, nothing posted), app About 24 chapters
 25. [iOS arm64-simulator target fix, missing-labels prep, version sweep](en/25-ios-arm64-simulator-labels.md) — rust-std `aarch64-apple-ios` + `aarch64-apple-ios-sim` only (no x86_64 simulator slice), canonical labels list + label-sweep gate (files only, nothing created), app About 25 chapters
+26. [iOS CI script invocation fix, version sweep](en/26-ios-ci-script-invocation.md) — `bash scripts/build-ios-ffi.sh` everywhere (CI/release/docs), gate forbids `./scripts` + bare `scripts/*.sh` in workflows, app About 26 chapters
 
 ## မြန်မာ
 
@@ -61,10 +62,11 @@ account, no network needed for training or prediction.
 23. [iOS CI ပြင်ဆင်မှု၊ community launch နှင့် crates.io](my/23-ios-ci-community-crates.md) — debug-dylib-proof symbol check, Podfile commit + full-symbol stub, good-first-issue/Discussions draft များ, `cargo publish --dry-run` စစ်ပြီး (publish မလုပ်ရသေး), app About Docs row
 24. [iOS CI default-Xcode ပြင်ဆင်မှု၊ post-ready community pack နှင့် version sweep](my/24-ios-default-xcode-community-post-ready.md) — non-fatal diagnostics, Xcode-select script မရှိ, Discussions welcome + good-first-issues ကို v2.5.0/24 chapters သို့ refresh (file များသာ, ဘာမှ post မလုပ်ရသေး), app About 24 chapters
 25. [iOS arm64-simulator target ပြင်ဆင်မှု၊ missing-labels ပြင်ဆင်မှုနှင့် version sweep](my/25-ios-arm64-simulator-labels.md) — rust-std `aarch64-apple-ios` + `aarch64-apple-ios-sim` သာ (x86_64 simulator slice မရှိ), canonical labels စာရင်း + label-sweep gate (file များသာ, ဘာမှ မဆောက်ရသေး), app About 25 chapters
+26. [iOS CI script invocation ပြင်ဆင်မှုနှင့် version sweep](my/26-ios-ci-script-invocation.md) — နေရာတိုင်းမှာ `bash scripts/build-ios-ffi.sh` (CI/release/docs), workflow များထဲမှာ `./scripts` နဲ့ bare `scripts/*.sh` ကို gate က တားတယ်, app About 26 chapters
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.6.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.7.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

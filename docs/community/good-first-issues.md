@@ -1,10 +1,12 @@
-# Community launch pack — good-first-issues + Discussions (v2.5, post-ready)
+# Community launch pack — good-first-issues + Discussions (v2.6, post-ready)
 
-Post-ready drafts refreshed in v2.5.0 (engine 2.5.0, app 1.22.0,
-docs 24 chapters). **Nothing here is posted automatically, and
-this v2.5 change posts nothing — files only**: the owner creates
-any missing labels/categories and posts these from the GitHub web
-UI, in the checklist order below, after pushing/releasing v2.5.0
+Post-ready drafts refreshed in v2.6.0 (engine 2.6.0, app 1.23.0,
+docs 25 chapters). **Nothing here is posted automatically, and
+this v2.6 change posts/creates nothing — files only**: the owner
+creates any missing labels (canonical list: `.github/labels.yml`
++ [labels.md](labels.md), gated by `scripts/check-labels.py`)
+and categories and posts these from the GitHub web UI, in the
+checklist order below, after pushing/releasing v2.6.0
 so every link and count is true. Keep the honest status lines
 (iOS unverified until the CI `ios` job is green on a Mac runner,
 crates.io not published) until evidence changes.
@@ -138,7 +140,7 @@ Mix: 3 docs/translation, 3 tests, 1 example-data/code, 1 web UI.
 ### Issue 4 — tests: known-answer tests for LR schedules / clipping / early stopping
 
 **Title:** `[Tests] Known-answer tests for LrSchedule::lr_at, clip_grad_norm, EarlyStopping`
-**Labels:** `good first issue`, `help wanted`, `enhancement` (or `tests` if owner creates it)
+**Labels:** `good first issue`, `help wanted`, `enhancement`, `tests`
 
 **Body:**
 
@@ -356,11 +358,11 @@ the repo point at them and silently do nothing until enabled:
 
 ### 2.2 Owner checklist (in order)
 
-- [ ] Push/release v2.5.0 (incl. docs ch. 24) first, so every
+- [ ] Push/release v2.6.0 (incl. docs ch. 25) first, so every
       link/count below is true when the posts go up. Counts were
-      swept in the v2.5 change itself (24 chapters in
+      swept in the v2.6 change itself (25 chapters in
       `.github/DISCUSSION_TEMPLATE/q-a.yml`, `SUPPORT.md`, welcome
-      §2.3; placeholders engine 2.5.0 / app 1.22.0) — re-check them
+      §2.3; placeholders engine 2.6.0 / app 1.23.0) — re-check them
       if the version moves again before posting.
 - [ ] Repo **Settings → General → Features → Discussions** ✔ enable.
       (Optionally set the welcome category/title GitHub offers; the
@@ -377,25 +379,26 @@ the repo point at them and silently do nothing until enabled:
       Skip Polls unless wanted. Emoji per category is cosmetic — pick
       simple ones or none; icons-not-emoji rule is for app/UI, category
       emoji is GitHub chrome (owner's call).
-- [ ] **Issues → Labels → New label** (exact names; templates reference
-      the first four, good-first flow needs the last two):
-      `bug`, `enhancement`, `documentation`, `translation`,
-      `good first issue`, `help wanted`.
-      Suggested descriptions: bug="Something does not work as documented";
-      enhancement="New capability or improvement";
-      documentation="Docs wrong/unclear/missing";
-      translation="English/Myanmar parity";
-      good first issue="Small, well-scoped, good for newcomers";
-      help wanted="Maintainer would welcome a PR".
+- [ ] **Issues → Labels → New label** × 7, exact names/colors/
+      descriptions from the canonical list in
+      [labels.md](labels.md) (machine-readable twin
+      `.github/labels.yml`; `python3 scripts/check-labels.py`
+      gates that every label referenced by the templates and the
+      Part 1 drafts is in that list): `bug`, `enhancement`,
+      `documentation`, `translation`, `good first issue`,
+      `help wanted`, `tests`. Templates reference the first four;
+      the good-first flow needs `good first issue` + `help
+      wanted` on every draft, and Issue 4 also uses `tests`.
       (`good first issue` exact spelling is what GitHub's
-      good-first-issues discovery page keys on.)
+      good-first-issues discovery page keys on; missing labels
+      are silently dropped, so create them before posting.)
 - [ ] **Settings → Security → Private vulnerability reporting** ✔ enable
       (makes `SECURITY.md` + issue-template contact link work).
 - [ ] Post §2.3 welcome in **Announcements**, then pin it
       (post `···` menu → Pin discussion). Verify it shows pinned on the
       Discussions index, logged-out view included.
-- [ ] Post seed posts §2.4 (Announcements v2.5.0, Show and tell, Ideas);
-      optionally pin the v2.5.0 announcement too (GitHub allows a few
+- [ ] Post seed posts §2.4 (Announcements v2.6.0, Show and tell, Ideas);
+      optionally pin the v2.6.0 announcement too (GitHub allows a few
       pins — welcome + latest release is a good pair; unpin old release
       posts as new ones land).
 - [ ] Create the Part 1 issues (labels now exist), each with
@@ -417,8 +420,8 @@ the repo point at them and silently do nothing until enabled:
 > written from scratch in pure Rust (std only, zero crates), plus a
 > Flutter app and a browser WASM demo. Train small models on your own
 > data, on your own machine — no framework, no API key, no account,
-> nothing uploaded. Current release: **v2.5.0** (app 1.22.0),
-> docs in English and မြန်မာ (24 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
+> nothing uploaded. Current release: **v2.6.0** (app 1.23.0),
+> docs in English and မြန်မာ (25 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
 >
 > Honest scale, up front: these are **tiny** models (tabular MLP, tiny
 > GPT/llama, small CNN, audio classifier, forecast model) that learn
@@ -431,7 +434,7 @@ the repo point at them and silently do nothing until enabled:
 > languages.
 >
 > ### Where to post
-> - **Q&A** — how do I…? (checked the docs first? 24 chapters, EN + မြန်မာ,
+> - **Q&A** — how do I…? (checked the docs first? 25 chapters, EN + မြန်မာ,
 >   and `mm-ai-train <command> --help` is the exact flag reference)
 > - **Ideas** — features you wish existed. Project rules apply:
 >   std-only core, offline, no API key, honest limits.
@@ -460,7 +463,7 @@ the repo point at them and silently do nothing until enabled:
 > ပါ။ Framework မသုံး၊ API key မလို၊ account မလို၊ data ဘယ်ကိုမှ
 > upload မလုပ်ပါဘူး။ ကိုယ့်ဒေတာနဲ့ ကိုယ့်စက်ပေါ်မှာပဲ model အသေး
 > (tabular MLP, tiny GPT, CNN, audio, forecast) တွေ train လို့ရပါတယ် —
-> LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၂၄ ခန်းရှိပြီး
+> LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၂၅ ခန်းရှိပြီး
 > ကန့်သတ်ချက်တွေကို ရိုးရိုးသားသား ရေးထားပါတယ်။ iOS app က wiring
 > လုပ်ထားပေမယ့် Apple device ပေါ်မှာ အတည်မပြုရသေးပါ၊ crates.io
 > ပေါ်မှာလည်း မတင်ရသေးပါ။
@@ -475,19 +478,27 @@ the repo point at them and silently do nothing until enabled:
 ### 2.4 Seed discussion posts (paste-ready)
 
 **Seed 1 — Announcements (post first, pin alongside welcome)**
-Title: `Mm AI Train Engine v2.5.0 released`
+Title: `Mm AI Train Engine v2.6.0 released`
 
-> **v2.5.0 is out.**
-> - iOS CI simplified: the job now uses the macOS runner's default
->   Xcode (no Xcode-select script) and toolchain diagnostics can no
->   longer fail the job before the build starts — still unverified
->   until that job is green on a Mac runner; see docs chapter 24.
-> - Community pack is post-ready: Discussions welcome + seed posts
->   and 8 good-first-issue drafts, refreshed to v2.5.0/24 chapters.
-> - Version sweep: engine 2.5.0 / app 1.22.0 everywhere (README,
+> **v2.6.0 is out.**
+> - iOS CI target fix: rust-std targets are now
+>   `aarch64-apple-ios` + `aarch64-apple-ios-sim` only (arm64
+>   simulator); the old x86_64 simulator target could not be
+>   installed on the arm64 runner and failed the toolchain step
+>   before any build — still unverified until that job is green
+>   on a Mac runner; see docs chapter 25.
+> - Missing-labels prep: canonical label list
+>   (`.github/labels.yml` + `docs/community/labels.md`) and a
+>   label-sweep gate (`scripts/check-labels.py`) so every label
+>   the templates/drafts reference is accounted for — files
+>   only, labels are still created by the maintainer in the
+>   GitHub web UI.
+> - Community pack refreshed to v2.6.0/25 chapters (welcome,
+>   seed posts, 8 good-first-issue drafts).
+> - Version sweep: engine 2.6.0 / app 1.23.0 everywhere (README,
 >   docs index, About page, templates, SUPPORT).
-> - App 1.22.0: About Docs row now says 24 chapters (EN+MY).
-> Details: docs/en/24-ios-default-xcode-community-post-ready.md
+> - App 1.23.0: About Docs row now says 25 chapters (EN+MY).
+> Details: docs/en/25-ios-arm64-simulator-labels.md
 > (+ docs/my/ twin).
 >
 > Downloads (Windows/macOS/Linux CLI, Android APK, `SHA256SUMS`) are on
@@ -498,7 +509,7 @@ Title: `Mm AI Train Engine v2.5.0 released`
 > Honest status, unchanged unless noted above: iOS is wired but
 > **unverified on Apple hardware** [UPDATE ONLY WITH CI/DEVICE EVIDENCE];
 > the crate is **not published on crates.io yet**; models are tiny and
-> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 24.
+> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 25.
 >
 > Questions → Q&A. Bugs → issue template (version + OS + exact command).
 > မြန်မာလိုလည်း မေးလို့ရပါတယ်။

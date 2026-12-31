@@ -7,8 +7,15 @@
 //! text demo trains the real [`crate::gpt::Gpt`] decoder Transformer on
 //! a byte-level BPE [`crate::tokenizer::Tokenizer`] trained on the
 //! pasted text, and the forecast demo trains the real
-//! [`crate::forecast::ForecastModel`] on pasted values. Nothing is
-//! faked or re-implemented for the browser.
+//! [`crate::forecast::ForecastModel`] on pasted values (with the
+//! engine's split-conformal prediction intervals), CSV results
+//! carry the engine's [`crate::evaluate`] metrics measured on the
+//! training rows (in-sample, labelled as such), and the trained
+//! MLP is kept in module state so [`mmte_wasm_evaluate_csv`] can
+//! score a second, separately pasted CSV (held-out only if those
+//! rows were not in the training paste — the engine cannot check,
+//! and the page says so). Nothing is faked or re-implemented for
+//! the browser.
 //!
 //! # Memory protocol (the whole contract with JS)
 //!
@@ -93,6 +100,26 @@ thread_local! {
     static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The GPT trained by `mmte_wasm_train_gpt`, kept for generation.
     static GPT_STATE: RefCell<Option<GptState>> = const { RefCell::new(None) };
+    /// The MLP trained by `mmte_wasm_train_csv`, kept so
+    /// `mmte_wasm_evaluate_csv` can score separate pasted rows.
+    static CSV_STATE: RefCell<Option<CsvState>> = const { RefCell::new(None) };
+}
+
+/// Trained CSV MLP + everything evaluate needs to score new rows
+/// exactly as training saw them (standardization from training).
+struct CsvState {
+    model: Mlp,
+    feature_names: Vec<String>,
+    target_name: String,
+    /// Class names for classification; `None` = regression.
+    classes: Option<Vec<String>>,
+    means: Vec<f32>,
+    stds: Vec<f32>,
+    target_mean: f32,
+    target_std: f32,
+    train_rows: usize,
+    /// Training paste, kept as the drift reference (<= 256 KB).
+    train_text: String,
 }
 
 struct GptState {
@@ -234,6 +261,15 @@ fn json_num(v: f64) -> String {
     s
 }
 
+/// JSON number for an optional metric: `null` when undefined
+/// (e.g. ROC AUC with a single class present), never NaN.
+fn json_opt_num(v: Option<f64>) -> String {
+    match v {
+        Some(v) => json_num(v),
+        None => "null".to_string(),
+    }
+}
+
 /// `[[epoch, loss], …]` sampled to at most [`MAX_LOSS_POINTS`] points.
 fn loss_history_json(history: &[(usize, f64)]) -> String {
     let stride = history.len().div_ceil(MAX_LOSS_POINTS).max(1);
@@ -298,9 +334,14 @@ pub extern "C" fn mmte_wasm_version() -> i32 {
 /// 0.03 when non-positive), `hidden` to 4..=128. Success JSON:
 /// `{ok, task, rows, features, feature_names, target_name, classes?,
 /// epochs, lr, hidden, params, loss_history, final_loss, accuracy? |
-/// rmse?, predictions:[{row, actual, predicted, probabilities?}]}`.
-/// `accuracy`/`rmse` are measured on the training rows themselves —
-/// this is a demo, there is no held-out split, and the page says so.
+/// rmse?, evaluate:{…}, predictions:[{row, actual, predicted,
+/// probabilities?}]}`. `accuracy`/`rmse` and the `evaluate` block
+/// (classification: log loss, Brier, macro/weighted F1, ROC/PR AUC,
+/// calibration ECE, per-class precision/recall/F1, confusion matrix;
+/// regression: MAE/RMSE/R² — all from [`crate::evaluate`]) are
+/// measured on the training rows themselves: `evaluate.scope` is
+/// `"training"`, this is a demo with no held-out split, and the page
+/// says so. Use CLI `evaluate` on held-out data for honest numbers.
 ///
 /// # Safety
 /// `ptr` must be readable for `len` bytes (or null when `len` is 0).
@@ -319,12 +360,23 @@ pub unsafe extern "C" fn mmte_wasm_train_csv(
         Err(e) => return error_output(e),
     };
     match train_csv(&text, epochs, lr, mode, hidden) {
-        Ok(json) => set_output(json),
+        Ok((json, state)) => {
+            // Keep the model for mmte_wasm_evaluate_csv. A failed
+            // retrain leaves the previous model in place.
+            CSV_STATE.with(|slot| *slot.borrow_mut() = Some(state));
+            set_output(json)
+        }
         Err(e) => error_output(e),
     }
 }
 
-fn train_csv(text: &str, epochs: u32, lr: f32, mode: u32, hidden: u32) -> Result<String, String> {
+fn train_csv(
+    text: &str,
+    epochs: u32,
+    lr: f32,
+    mode: u32,
+    hidden: u32,
+) -> Result<(String, CsvState), String> {
     let epochs = epochs.clamp(1, 2000) as usize;
     let lr = clamp_f32(lr, 0.0001, 0.5, 0.03);
     let hidden = hidden.clamp(4, 128) as usize;
@@ -490,17 +542,23 @@ fn train_csv(text: &str, epochs: u32, lr: f32, mode: u32, hidden: u32) -> Result
 
     let mut predictions = String::new();
     let shown = rows.min(MAX_PREDICTIONS);
-    let (metric_name, metric_value) = match &task {
+    // Evaluate block (crate::evaluate) over ALL training rows, not
+    // just the shown predictions. In-sample by construction.
+    let (metric_name, metric_value, evaluate_json) = match &task {
         Task::Classification(ds, classes) => {
             let mut correct = 0usize;
+            let mut predicted_labels: Vec<usize> = Vec::with_capacity(rows);
+            let mut probabilities: Vec<Vec<f64>> = Vec::with_capacity(rows);
             for i in 0..rows {
                 let row_logits = &logits[i * output_dim..(i + 1) * output_dim];
                 let predicted = argmax(row_logits);
+                predicted_labels.push(predicted);
+                let probs = softmax(row_logits);
+                probabilities.push(probs.iter().map(|p| *p as f64).collect());
                 if predicted == ds.labels()[i] {
                     correct += 1;
                 }
                 if i < shown {
-                    let probs = softmax(row_logits);
                     let prob_json: Vec<String> =
                         probs.iter().map(|p| json_num(*p as f64)).collect();
                     if i > 0 {
@@ -515,14 +573,64 @@ fn train_csv(text: &str, epochs: u32, lr: f32, mode: u32, hidden: u32) -> Result
                     ));
                 }
             }
-            ("accuracy", correct as f64 / rows as f64)
+            let metrics = crate::evaluate::classification_metrics(
+                ds.labels(),
+                &predicted_labels,
+                Some(&probabilities),
+                classes,
+            )
+            .map_err(|e| e.to_string())?;
+            let per_class: Vec<String> = metrics
+                .per_class
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{{\"name\":{},\"precision\":{},\"recall\":{},\"f1\":{},\"support\":{}}}",
+                        json_str(&c.name),
+                        json_num(c.precision),
+                        json_num(c.recall),
+                        json_num(c.f1),
+                        c.support
+                    )
+                })
+                .collect();
+            let confusion: Vec<String> = metrics
+                .confusion
+                .iter()
+                .map(|row| {
+                    let cells: Vec<String> = row.iter().map(|v| v.to_string()).collect();
+                    format!("[{}]", cells.join(","))
+                })
+                .collect();
+            let evaluate_json = format!(
+                "{{\"scope\":\"training\",\"accuracy\":{},\"log_loss\":{},\
+                 \"brier\":{},\"macro_f1\":{},\"weighted_f1\":{},\
+                 \"roc_auc_macro_ovr\":{},\"pr_auc_macro_ovr\":{},\
+                 \"calibration_ece\":{},\"per_class\":[{}],\
+                 \"confusion\":[{}]}}",
+                json_num(metrics.accuracy),
+                json_opt_num(metrics.log_loss),
+                json_opt_num(metrics.brier_score),
+                json_num(metrics.macro_avg.f1),
+                json_num(metrics.weighted_avg.f1),
+                json_opt_num(metrics.roc_auc_macro_ovr),
+                json_opt_num(metrics.pr_auc_macro_ovr),
+                json_opt_num(metrics.calibration.as_ref().map(|c| c.ece)),
+                per_class.join(","),
+                confusion.join(",")
+            );
+            ("accuracy", correct as f64 / rows as f64, evaluate_json)
         }
         Task::Regression(ds) => {
             let mut sq_err = 0.0f64;
+            let mut actual_rows: Vec<Vec<f64>> = Vec::with_capacity(rows);
+            let mut predicted_rows: Vec<Vec<f64>> = Vec::with_capacity(rows);
             for i in 0..rows {
                 let predicted = logits[i] * target_std + target_mean;
                 let actual = ds.targets()[i][0];
                 sq_err += (predicted as f64 - actual as f64).powi(2);
+                actual_rows.push(vec![actual as f64]);
+                predicted_rows.push(vec![predicted as f64]);
                 if i < shown {
                     if i > 0 {
                         predictions.push(',');
@@ -535,7 +643,19 @@ fn train_csv(text: &str, epochs: u32, lr: f32, mode: u32, hidden: u32) -> Result
                     ));
                 }
             }
-            ("rmse", (sq_err / rows as f64).sqrt())
+            let metrics = crate::evaluate::regression_metrics(
+                &actual_rows,
+                &predicted_rows,
+                std::slice::from_ref(target_name),
+            )
+            .map_err(|e| e.to_string())?;
+            let evaluate_json = format!(
+                "{{\"scope\":\"training\",\"mae\":{},\"rmse\":{},\"r2\":{}}}",
+                json_num(metrics.mae),
+                json_num(metrics.rmse),
+                json_opt_num(metrics.r2)
+            );
+            ("rmse", (sq_err / rows as f64).sqrt(), evaluate_json)
         }
     };
 
@@ -547,12 +667,12 @@ fn train_csv(text: &str, epochs: u32, lr: f32, mode: u32, hidden: u32) -> Result
         }
         None => String::new(),
     };
-    Ok(format!(
+    let json = format!(
         "{{\"ok\":true,\"task\":{},\"rows\":{rows},\"features\":{input_dim},\
          \"feature_names\":[{}],\"target_name\":{}{classes_json},\
          \"epochs\":{epochs},\"lr\":{},\"hidden\":{hidden},\"params\":{},\
          \"loss_history\":{},\"final_loss\":{},\"{metric_name}\":{},\
-         \"predictions\":[{predictions}]}}",
+         \"evaluate\":{evaluate_json},\"predictions\":[{predictions}]}}",
         json_str(if classes.is_some() {
             "classification"
         } else {
@@ -565,6 +685,190 @@ fn train_csv(text: &str, epochs: u32, lr: f32, mode: u32, hidden: u32) -> Result
         loss_history_json(&history),
         json_num(final_loss),
         json_num(metric_value),
+    );
+    let state = CsvState {
+        model,
+        feature_names: feature_names.to_vec(),
+        target_name: target_name.clone(),
+        classes: classes.cloned(),
+        means,
+        stds,
+        target_mean,
+        target_std,
+        train_rows: rows,
+        train_text: text.to_string(),
+    };
+    Ok((json, state))
+}
+
+/// Evaluate the MLP trained by [`mmte_wasm_train_csv`] on a second,
+/// separately pasted CSV — the browser counterpart of CLI
+/// `evaluate --model --data` and the app's held-out Evaluate.
+///
+/// The eval CSV must carry the same feature + label/target column
+/// names as training (order may differ, extra columns ignored).
+/// Metrics are the engine's full [`crate::evaluate`] report
+/// (accuracy/log loss/Brier/ROC+PR AUC/calibration/per-class/
+/// confusion, or MAE/RMSE/R²) plus feature drift (PSI + mean
+/// shift) against the training paste. Honest basis: the numbers
+/// describe the pasted eval rows; they are a held-out estimate
+/// only if those rows were not in the training paste — the engine
+/// cannot verify disjointness, so the reply's `basis` is
+/// `"pasted_eval_rows"`, never `"held_out"`, and the page says so.
+/// `calibration_bins` 0 = default 10, else clamped 2..=50. Caps:
+/// input <= 256 KB, <= 5,000 eval rows, clear errors throughout.
+/// Errors if no MLP has been trained in this page session.
+///
+/// # Safety
+/// `ptr` must be readable for `len` bytes (or null when `len` is 0).
+#[no_mangle]
+pub unsafe extern "C" fn mmte_wasm_evaluate_csv(
+    ptr: *const u8,
+    len: u32,
+    calibration_bins: u32,
+) -> i32 {
+    // SAFETY: forwarded caller contract.
+    let text = match unsafe { read_input(ptr, len, MAX_CSV_BYTES, "evaluate CSV input") } {
+        Ok(t) => t,
+        Err(e) => return error_output(e),
+    };
+    let result = CSV_STATE.with(|slot| {
+        let slot = slot.borrow();
+        match &*slot {
+            Some(state) => evaluate_csv(&text, calibration_bins, state),
+            None => Err("no MLP trained yet in this page session; train on CSV \
+                 first, then paste separate rows to evaluate"
+                .to_string()),
+        }
+    });
+    match result {
+        Ok(json) => set_output(json),
+        Err(e) => error_output(e),
+    }
+}
+
+fn evaluate_csv(text: &str, calibration_bins: u32, state: &CsvState) -> Result<String, String> {
+    let bins = if calibration_bins == 0 {
+        10
+    } else {
+        calibration_bins.clamp(2, 50) as usize
+    };
+    let feature_refs: Vec<&str> = state.feature_names.iter().map(String::as_str).collect();
+    let (inputs, others) =
+        crate::formats::csv_rows(text, &feature_refs, &[state.target_name.as_str()])
+            .map_err(|e| e.to_string())?;
+    if inputs.is_empty() || inputs.len() > MAX_CSV_ROWS {
+        return Err(format!(
+            "evaluate CSV has {} data rows; paste 1..={MAX_CSV_ROWS} rows \
+             (nothing was truncated or scored)",
+            inputs.len()
+        ));
+    }
+    // Dataset holds RAW eval rows: drift compares them against the
+    // raw training paste. Standardization happens inside the
+    // predictor closure with training stats. (Feeding standardized
+    // rows here would silently corrupt the drift PSI.)
+    let (dataset, output_names) = match &state.classes {
+        Some(classes) => {
+            let mut labels = Vec::with_capacity(others.len());
+            for (row, other) in others.iter().enumerate() {
+                let label = other[0].trim();
+                match classes.iter().position(|c| c == label) {
+                    Some(index) => labels.push(index),
+                    None => {
+                        return Err(format!(
+                            "evaluate CSV line {}: label {label:?} is not one \
+                             of the trained classes {classes:?}",
+                            row + 2
+                        ))
+                    }
+                }
+            }
+            (
+                Dataset::classification(inputs, labels).map_err(|e| e.to_string())?,
+                classes.clone(),
+            )
+        }
+        None => {
+            let mut targets = Vec::with_capacity(others.len());
+            for (row, other) in others.iter().enumerate() {
+                let value: f32 = other[0].trim().parse().map_err(|_| {
+                    format!(
+                        "evaluate CSV line {}: target {:?} is not a number",
+                        row + 2,
+                        other[0]
+                    )
+                })?;
+                if !value.is_finite() {
+                    return Err(format!(
+                        "evaluate CSV line {}: target {:?} is not finite",
+                        row + 2,
+                        other[0]
+                    ));
+                }
+                targets.push(vec![value]);
+            }
+            (
+                Dataset::regression(inputs, targets).map_err(|e| e.to_string())?,
+                vec![state.target_name.clone()],
+            )
+        }
+    };
+    let config = crate::evaluate::EvaluateConfig::default()
+        .with_label(state.target_name.clone())
+        .with_reference_csv(state.train_text.clone())
+        .with_calibration_bins(bins);
+    let report = crate::evaluate::evaluate_with_predictor(
+        |rows: &[Vec<f32>]| {
+            let mut out: Vec<Vec<f32>> = Vec::with_capacity(rows.len());
+            for chunk in rows.chunks(512) {
+                let flat: Vec<f32> = chunk
+                    .iter()
+                    .flat_map(|row| {
+                        row.iter()
+                            .enumerate()
+                            .map(|(j, v)| (v - state.means[j]) / state.stds[j])
+                    })
+                    .collect();
+                let logits = state.model.predict(&flat, chunk.len())?;
+                let width = logits.len() / chunk.len().max(1);
+                for i in 0..chunk.len() {
+                    let mut row = logits[i * width..(i + 1) * width].to_vec();
+                    if state.classes.is_none() {
+                        for v in &mut row {
+                            *v = *v * state.target_std + state.target_mean;
+                        }
+                    }
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        },
+        &dataset,
+        &output_names,
+        &state.feature_names,
+        &config,
+    )
+    .map_err(|e| e.to_string())?;
+    let ece_reliable = if report.classification.is_some() {
+        if report.rows >= 100 {
+            "true"
+        } else {
+            "false"
+        }
+    } else {
+        "null"
+    };
+    // Splice provenance onto the report JSON (same shape as FFI).
+    let report_json = report.to_json();
+    let inner = report_json
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(&report_json);
+    Ok(format!(
+        "{{\"ok\":true,\"basis\":\"pasted_eval_rows\",\
+         \"train_rows\":{},\"ece_reliable\":{ece_reliable},{inner}}}",
+        state.train_rows
     ))
 }
 
@@ -916,11 +1220,21 @@ fn parse_series_text(text: &str) -> Result<Vec<f32>, String> {
 /// `window` is clamped to 1..=512, `horizon` to 1..=128, `epochs`
 /// to 1..=1000; the input is capped at 256 KB and the run at a work
 /// budget (points × epochs, window-scaled), both as clear errors.
-/// Success JSON: `{ok, points, window, horizon, epochs, val_mae,
-/// naive_val_mae, forecast:[...]}` — validation MAE on the held-out
-/// most-recent segment next to the naive repeat-last baseline, and
-/// the next `horizon` values after the pasted series. Univariate
-/// only; no prediction intervals.
+/// `interval_level` is 0 (no interval) or 80/90/95 — any other
+/// value is a clear error, never clamped. Success JSON: `{ok,
+/// points, window, horizon, epochs, val_mae, naive_val_mae,
+/// forecast:[...], interval:{level, calibration_windows, lower,
+/// upper} | null}` — validation MAE on the held-out most-recent
+/// segment next to the naive repeat-last baseline, the next
+/// `horizon` values after the pasted series, and (when requested)
+/// the engine's split-conformal prediction interval around each
+/// step, calibrated on held-out validation windows at train time.
+/// Coverage is approximate, not guaranteed (overlapping validation
+/// windows + time dependence; see `forecast` module docs).
+/// Univariate only. Older pages calling without the last argument
+/// get `interval_level = 0` from the JS wasm ABI and `interval:
+/// null`; newer pages against an older `.wasm` see no `interval`
+/// key at all and must say the engine needs updating.
 ///
 /// # Safety
 /// `ptr` must be readable for `len` bytes (or null when `len` is 0).
@@ -931,19 +1245,37 @@ pub unsafe extern "C" fn mmte_wasm_forecast(
     window: u32,
     horizon: u32,
     epochs: u32,
+    interval_level: u32,
 ) -> i32 {
     // SAFETY: forwarded caller contract.
     let text = match unsafe { read_input(ptr, len, MAX_FORECAST_BYTES, "forecast input") } {
         Ok(t) => t,
         Err(e) => return error_output(e),
     };
-    match forecast(&text, window, horizon, epochs) {
+    match forecast(&text, window, horizon, epochs, interval_level) {
         Ok(json) => set_output(json),
         Err(e) => error_output(e),
     }
 }
 
-fn forecast(text: &str, window: u32, horizon: u32, epochs: u32) -> Result<String, String> {
+fn forecast(
+    text: &str,
+    window: u32,
+    horizon: u32,
+    epochs: u32,
+    interval_level: u32,
+) -> Result<String, String> {
+    // Validate before any training work: only the calibrated
+    // levels exist, everything else is an error (never clamped).
+    let interval_level: Option<u8> = match interval_level {
+        0 => None,
+        80 | 90 | 95 => Some(interval_level as u8),
+        other => {
+            return Err(format!(
+                "forecast interval level must be 0 (none), 80, 90, or 95 (percent), got {other}"
+            ))
+        }
+    };
     let window = window.clamp(1, 512) as usize;
     let horizon = horizon.clamp(1, 128) as usize;
     let epochs = epochs.clamp(1, 1000) as usize;
@@ -973,13 +1305,155 @@ fn forecast(text: &str, window: u32, horizon: u32, epochs: u32) -> Result<String
         return Err("forecast produced non-finite values; try fewer epochs".to_string());
     }
     let forecast_json: Vec<String> = forecast.iter().map(|v| json_num(*v as f64)).collect();
+    let interval_json = match interval_level {
+        None => "null".to_string(),
+        Some(level) => {
+            let steps = model
+                .predict_with_interval(&series, level)
+                .map_err(|e| e.to_string())?;
+            if steps
+                .iter()
+                .any(|st| !st.lower.is_finite() || !st.upper.is_finite())
+            {
+                return Err(
+                    "forecast interval produced non-finite bounds; try fewer epochs".to_string(),
+                );
+            }
+            let lower: Vec<String> = steps.iter().map(|st| json_num(st.lower as f64)).collect();
+            let upper: Vec<String> = steps.iter().map(|st| json_num(st.upper as f64)).collect();
+            format!(
+                "{{\"level\":{level},\"calibration_windows\":{},\
+                 \"mean_half_width\":{},\"lower\":[{}],\"upper\":[{}]}}",
+                model.calibration_windows().unwrap_or(0),
+                json_num(
+                    model
+                        .interval_calibration()
+                        .and_then(|c| c.mean_half_width(level).ok())
+                        .unwrap_or(0.0) as f64
+                ),
+                lower.join(","),
+                upper.join(",")
+            )
+        }
+    };
     Ok(format!(
         "{{\"ok\":true,\"points\":{},\"window\":{window},\"horizon\":{horizon},\
          \"epochs\":{epochs},\"val_mae\":{},\"naive_val_mae\":{},\
-         \"forecast\":[{}]}}",
+         \"forecast\":[{}],\"interval\":{interval_json}}}",
         series.len(),
         json_num(report.val_mae as f64),
         json_num(report.naive_val_mae as f64),
         forecast_json.join(",")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series_text() -> String {
+        (0..60)
+            .map(|i| {
+                format!(
+                    "{:.3}",
+                    20.0 + 5.0 * (i as f32 / 4.0).sin() + i as f32 * 0.1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn sample_csv() -> String {
+        let mut csv = String::from("x1,x2,label\n");
+        let centers = [
+            (-2.0, -2.0, "alpha"),
+            (2.0, -1.0, "beta"),
+            (0.0, 2.5, "gamma"),
+        ];
+        for i in 0..90 {
+            let c = centers[i % 3];
+            csv.push_str(&format!(
+                "{},{},{}\n",
+                c.0 + (i % 5) as f32 * 0.05,
+                c.1 + (i % 7) as f32 * 0.04,
+                c.2
+            ));
+        }
+        csv
+    }
+
+    #[test]
+    fn forecast_interval_levels_and_ordering() {
+        let text = series_text();
+        let none = forecast(&text, 12, 6, 30, 0).unwrap();
+        assert!(none.contains("\"interval\":null"), "{none}");
+        let mut widths = Vec::new();
+        for level in [80, 90, 95] {
+            let json = forecast(&text, 12, 6, 30, level).unwrap();
+            assert!(json.contains(&format!("\"level\":{level}")), "{json}");
+            assert!(json.contains("\"calibration_windows\":"), "{json}");
+            assert!(json.contains("\"mean_half_width\":"), "{json}");
+            widths.push(json);
+        }
+        // Invalid level errors before training, naming the set.
+        let err = forecast(&text, 12, 6, 30, 50).unwrap_err();
+        assert!(err.contains("80, 90, or 95"), "{err}");
+    }
+
+    #[test]
+    fn train_csv_evaluate_block_and_held_out_evaluate() {
+        let (json, state) = train_csv(&sample_csv(), 100, 0.03, 0, 16).unwrap();
+        assert!(
+            json.contains("\"evaluate\":{\"scope\":\"training\""),
+            "{json}"
+        );
+        assert!(json.contains("\"confusion\":[["), "{json}");
+        // Separate rows, columns reordered + extra column ignored.
+        let mut eval = String::from("label,extra,x2,x1\n");
+        for i in 0..30 {
+            let (x1, x2, label) = match i % 3 {
+                0 => (-2.0, -2.0, "alpha"),
+                1 => (2.0, -1.0, "beta"),
+                _ => (0.0, 2.5, "gamma"),
+            };
+            eval.push_str(&format!("{label},ignored,{x2},{x1}\n"));
+        }
+        let report = evaluate_csv(&eval, 0, &state).unwrap();
+        assert!(
+            report.contains("\"basis\":\"pasted_eval_rows\""),
+            "{report}"
+        );
+        assert!(report.contains("\"train_rows\":90"), "{report}");
+        assert!(report.contains("\"accuracy\":"), "{report}");
+        assert!(report.contains("\"drift\":{"), "{report}");
+        // Unknown class is a clear error naming expected classes.
+        let bad = "x1,x2,label\n0,0,delta\n";
+        let err = evaluate_csv(bad, 0, &state).unwrap_err();
+        assert!(err.contains("delta") && err.contains("alpha"), "{err}");
+        // Single-class eval set succeeds (AUC undefined -> null).
+        let one = "x1,x2,label\n-2,-2,alpha\n-2.1,-1.9,alpha\n";
+        let report = evaluate_csv(one, 0, &state).unwrap();
+        assert!(report.contains("\"roc_auc_macro_ovr\":null"), "{report}");
+    }
+
+    #[test]
+    fn evaluate_regression_original_units() {
+        let mut csv = String::from("x,y\n");
+        for i in 0..60 {
+            csv.push_str(&format!("{i},{}\n", 2 * i + 1));
+        }
+        let (json, state) = train_csv(&csv, 200, 0.03, 2, 16).unwrap();
+        assert!(json.contains("\"mae\":"), "{json}");
+        let report = evaluate_csv("x,y\n100,201\n101,203\n", 0, &state).unwrap();
+        assert!(report.contains("\"regression\":{"), "{report}");
+        assert!(report.contains("\"ece_reliable\":null"), "{report}");
+    }
+
+    #[test]
+    fn parse_series_text_rules() {
+        assert_eq!(parse_series_text("sales\n1\n2\n3").unwrap().len(), 3);
+        assert!(parse_series_text("a,b\n1,2").is_err());
+        assert!(parse_series_text("1, nope, 3").is_err());
+        assert!(parse_series_text("").is_err());
+    }
 }

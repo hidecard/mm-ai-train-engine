@@ -137,5 +137,5 @@ pub mod text_augment;
 pub mod tokenizer;
 pub mod train;
 pub mod tune;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 pub mod wasm;

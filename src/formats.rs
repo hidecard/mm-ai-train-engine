@@ -129,7 +129,7 @@ fn parse_number(value: &str, line: usize, column: &str) -> Result<f32> {
     Ok(parsed)
 }
 
-fn csv_rows(
+pub(crate) fn csv_rows(
     text: &str,
     feature_cols: &[&str],
     other_cols: &[&str],

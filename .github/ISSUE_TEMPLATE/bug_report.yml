@@ -1,0 +1,88 @@
+name: Bug report
+description: Something does not work as documented
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. English or Myanmar (မြန်မာ) are both fine.
+        **Never paste tokens, keystores, passwords, or private training
+        data** — make a small synthetic example instead.
+        Security problem? Stop and follow SECURITY.md instead.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CLI (mm-ai-train)
+        - Rust library / FFI
+        - Flutter app
+        - WASM browser demo
+        - Model formats (GGUF / ONNX / JSON / bin)
+        - Bots (terminal / serve / Telegram)
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Engine version (mm-ai-train --version) and/or app version, or the commit you built from
+      placeholder: "engine 2.3.0, app 1.20.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and CPU
+      placeholder: "Windows 11 x64 / macOS 14 arm64 / Android 14 / Ubuntu 24.04 x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: How did you get it?
+      options:
+        - GitHub Release download
+        - Built from source (cargo / flutter)
+        - Browser WASM demo (GitHub Pages)
+        - Other
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command or steps
+      description: The exact command you ran, or the taps/clicks in the app
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What actually happened?
+      description: Full error message / output, not a summary
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest CSV/text/values that still trigger it (synthetic data only)
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor output / logs (optional)
+      description: Output of `mm-ai-train doctor` if relevant
+      render: shell
+  - type: input
+    id: last_working
+    attributes:
+      label: Last version where it worked (if it ever did)
+      placeholder: "2.2.0"

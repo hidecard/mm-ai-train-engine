@@ -16,7 +16,7 @@ dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
-App version 1.20.0+22 (engine 2.3.0). The app bar also opens:
+App version 1.21.0+23 (engine 2.4.0). The app bar also opens:
 
 - **Model library** — models saved on this device (name, MLP/Text Q&A,
   format, size, date) with rename, delete and **Use in Bot**. "Save to
@@ -40,4 +40,4 @@ script phase + `-force_load`, and Dart looks symbols up in the
 process image (`DynamicLibrary.process()`); without a staged
 library a stub links instead and the pure-Dart fallback runs.
 Unverified on a Mac/device yet — see
-`docs/en/22-community-ios-wasm-intervals.md`.
+`docs/en/23-ios-ci-community-crates.md`.

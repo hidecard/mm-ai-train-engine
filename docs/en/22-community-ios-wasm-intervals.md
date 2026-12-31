@@ -60,7 +60,7 @@ build script staged a static library that nothing linked, and
 Dart tried to dlopen a `libmm_ai_train_engine.dylib` file that
 does not exist on iOS. Now the whole chain is wired:
 
-1. `scripts/build-ios-ffi.sh` (Mac + Xcode) builds the static
+1. `bash scripts/build-ios-ffi.sh` (Mac + Xcode) builds the static
    library for device (`aarch64-apple-ios`) and simulator
    (`aarch64-apple-ios-sim`, arm64 only since v2.6 — see
    chapter 25; no x86_64/Intel simulator slice) and stages

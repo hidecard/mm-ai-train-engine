@@ -1,11 +1,13 @@
-# Community launch prep — good-first-issues + Discussions (v2.4)
+# Community launch pack — good-first-issues + Discussions (v2.5, post-ready)
 
-Ready-to-post drafts prepared in v2.4.0. **Nothing here is posted
-automatically**: the owner creates the labels/categories and posts
-these from the GitHub web UI, in the checklist order below, after
-pushing v2.4.0 so every link and count is true. Keep the honest
-status lines (iOS unverified until CI green, crates.io not
-published) until evidence changes.
+Post-ready drafts refreshed in v2.5.0 (engine 2.5.0, app 1.22.0,
+docs 24 chapters). **Nothing here is posted automatically, and
+this v2.5 change posts nothing — files only**: the owner creates
+any missing labels/categories and posts these from the GitHub web
+UI, in the checklist order below, after pushing/releasing v2.5.0
+so every link and count is true. Keep the honest status lines
+(iOS unverified until the CI `ios` job is green on a Mac runner,
+crates.io not published) until evidence changes.
 
 ## Good-first-issue drafts (8, paste-ready)
 
@@ -354,12 +356,12 @@ the repo point at them and silently do nothing until enabled:
 
 ### 2.2 Owner checklist (in order)
 
-- [ ] Push v2.4.0 (incl. docs ch. 23) first, so every link/count below
-      is true when the posts go up. Update the stale counts in the same
-      push or right after: `.github/DISCUSSION_TEMPLATE/q-a.yml`
-      ("22 chapters" → 23), `SUPPORT.md` ("22 chapters" → 23),
-      `docs/community/discussions-welcome.md` (→ 23, or replace with
-      §2.3 text), bug-template placeholders if versions changed.
+- [ ] Push/release v2.5.0 (incl. docs ch. 24) first, so every
+      link/count below is true when the posts go up. Counts were
+      swept in the v2.5 change itself (24 chapters in
+      `.github/DISCUSSION_TEMPLATE/q-a.yml`, `SUPPORT.md`, welcome
+      §2.3; placeholders engine 2.5.0 / app 1.22.0) — re-check them
+      if the version moves again before posting.
 - [ ] Repo **Settings → General → Features → Discussions** ✔ enable.
       (Optionally set the welcome category/title GitHub offers; the
       real welcome post is §2.3, posted manually.)
@@ -392,8 +394,8 @@ the repo point at them and silently do nothing until enabled:
 - [ ] Post §2.3 welcome in **Announcements**, then pin it
       (post `···` menu → Pin discussion). Verify it shows pinned on the
       Discussions index, logged-out view included.
-- [ ] Post seed posts §2.4 (Announcements v2.4.0, Show and tell, Ideas);
-      optionally pin the v2.4.0 announcement too (GitHub allows a few
+- [ ] Post seed posts §2.4 (Announcements v2.5.0, Show and tell, Ideas);
+      optionally pin the v2.5.0 announcement too (GitHub allows a few
       pins — welcome + latest release is a good pair; unpin old release
       posts as new ones land).
 - [ ] Create the Part 1 issues (labels now exist), each with
@@ -415,8 +417,8 @@ the repo point at them and silently do nothing until enabled:
 > written from scratch in pure Rust (std only, zero crates), plus a
 > Flutter app and a browser WASM demo. Train small models on your own
 > data, on your own machine — no framework, no API key, no account,
-> nothing uploaded. Current release: **v2.4.0** (app 1.21.0),
-> docs in English and မြန်မာ (23 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
+> nothing uploaded. Current release: **v2.5.0** (app 1.22.0),
+> docs in English and မြန်မာ (24 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
 >
 > Honest scale, up front: these are **tiny** models (tabular MLP, tiny
 > GPT/llama, small CNN, audio classifier, forecast model) that learn
@@ -429,7 +431,7 @@ the repo point at them and silently do nothing until enabled:
 > languages.
 >
 > ### Where to post
-> - **Q&A** — how do I…? (checked the docs first? 23 chapters, EN + မြန်မာ,
+> - **Q&A** — how do I…? (checked the docs first? 24 chapters, EN + မြန်မာ,
 >   and `mm-ai-train <command> --help` is the exact flag reference)
 > - **Ideas** — features you wish existed. Project rules apply:
 >   std-only core, offline, no API key, honest limits.
@@ -458,7 +460,7 @@ the repo point at them and silently do nothing until enabled:
 > ပါ။ Framework မသုံး၊ API key မလို၊ account မလို၊ data ဘယ်ကိုမှ
 > upload မလုပ်ပါဘူး။ ကိုယ့်ဒေတာနဲ့ ကိုယ့်စက်ပေါ်မှာပဲ model အသေး
 > (tabular MLP, tiny GPT, CNN, audio, forecast) တွေ train လို့ရပါတယ် —
-> LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၂၃ ခန်းရှိပြီး
+> LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၂၄ ခန်းရှိပြီး
 > ကန့်သတ်ချက်တွေကို ရိုးရိုးသားသား ရေးထားပါတယ်။ iOS app က wiring
 > လုပ်ထားပေမယ့် Apple device ပေါ်မှာ အတည်မပြုရသေးပါ၊ crates.io
 > ပေါ်မှာလည်း မတင်ရသေးပါ။
@@ -473,16 +475,20 @@ the repo point at them and silently do nothing until enabled:
 ### 2.4 Seed discussion posts (paste-ready)
 
 **Seed 1 — Announcements (post first, pin alongside welcome)**
-Title: `Mm AI Train Engine v2.4.0 released`
+Title: `Mm AI Train Engine v2.5.0 released`
 
-> **v2.4.0 is out.** > - iOS FFI CI job hardened (committed Podfile, debug-dylib-proof
->   symbol check, full-symbol stub, pinned macOS runner) — still
->   unverified until that job is green; see docs chapter 23.
-> - Community launch prep: good-first-issue drafts + Discussions
->   welcome/seed posts ready to post.
-> - crates.io readiness re-verified (not published yet).
-> - App 1.21.0: About page gains a Docs row (EN+MY, 23 chapters).
-> Details: docs/en/23-ios-ci-community-crates.md (+ docs/my/ twin).
+> **v2.5.0 is out.**
+> - iOS CI simplified: the job now uses the macOS runner's default
+>   Xcode (no Xcode-select script) and toolchain diagnostics can no
+>   longer fail the job before the build starts — still unverified
+>   until that job is green on a Mac runner; see docs chapter 24.
+> - Community pack is post-ready: Discussions welcome + seed posts
+>   and 8 good-first-issue drafts, refreshed to v2.5.0/24 chapters.
+> - Version sweep: engine 2.5.0 / app 1.22.0 everywhere (README,
+>   docs index, About page, templates, SUPPORT).
+> - App 1.22.0: About Docs row now says 24 chapters (EN+MY).
+> Details: docs/en/24-ios-default-xcode-community-post-ready.md
+> (+ docs/my/ twin).
 >
 > Downloads (Windows/macOS/Linux CLI, Android APK, `SHA256SUMS`) are on
 > the GitHub Release page; or build from source with
@@ -492,7 +498,7 @@ Title: `Mm AI Train Engine v2.4.0 released`
 > Honest status, unchanged unless noted above: iOS is wired but
 > **unverified on Apple hardware** [UPDATE ONLY WITH CI/DEVICE EVIDENCE];
 > the crate is **not published on crates.io yet**; models are tiny and
-> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 23.
+> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 24.
 >
 > Questions → Q&A. Bugs → issue template (version + OS + exact command).
 > မြန်မာလိုလည်း မေးလို့ရပါတယ်။

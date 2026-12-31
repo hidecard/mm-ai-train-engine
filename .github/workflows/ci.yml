@@ -92,6 +92,8 @@ jobs:
         run: node web/test-wasm.mjs
       - name: FFI symbol parity (Rust exports = iOS exported symbols)
         run: python3 scripts/check-ffi-symbols.py
+      - name: Issue label sweep (templates/drafts vs canonical list)
+        run: python3 scripts/check-labels.py
 
   ios:
     name: iOS app + Rust FFI (simulator)
@@ -109,6 +111,11 @@ jobs:
     # non-fatal (`continue-on-error` + `|| true` on every line);
     # if Xcode is truly broken the real build step below still
     # fails loudly with its log artifact.
+    # v2.6: rust-std targets are aarch64-apple-ios (device) +
+    # aarch64-apple-ios-sim (arm64 simulator) ONLY. The old list
+    # also named an x86_64 simulator target that rustup cannot
+    # install on this arm64 runner, so the toolchain step failed
+    # before any build. Intel-Mac simulator slice is not built.
     # Remove continue-on-error once this job passes, and update
     # docs/en/23 + docs/my/23 in the same change. The job's own
     # steps still fail loudly; only the workflow conclusion is
@@ -131,7 +138,7 @@ jobs:
           pod --version || echo "CocoaPods not on PATH yet (flutter build installs pods)"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios-sim
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - name: FFI symbol parity (fail fast, no Mac build needed)
         run: python3 scripts/check-ffi-symbols.py
       - name: Build + stage iOS Rust static libraries

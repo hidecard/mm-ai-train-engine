@@ -116,6 +116,14 @@ jobs:
     # also named an x86_64 simulator target that rustup cannot
     # install on this arm64 runner, so the toolchain step failed
     # before any build. Intel-Mac simulator slice is not built.
+    # v2.7: invoke the build script as `bash scripts/...`
+    # explicitly. A bare `scripts/build-ios-ffi.sh` run line is
+    # a PATH lookup (scripts/ is not on PATH) and fails with
+    # command-not-found before building; a dot-slash form would
+    # also depend on the executable bit surviving checkout.
+    # `bash scripts/...` needs neither. The gate
+    # (check-ffi-symbols.py) forbids dot-slash scripts and bare
+    # `scripts/*.sh` invocations in every workflow.
     # Remove continue-on-error once this job passes, and update
     # docs/en/23 + docs/my/23 in the same change. The job's own
     # steps still fail loudly; only the workflow conclusion is
@@ -142,9 +150,9 @@ jobs:
       - name: FFI symbol parity (fail fast, no Mac build needed)
         run: python3 scripts/check-ffi-symbols.py
       - name: Build + stage iOS Rust static libraries
-        run: scripts/build-ios-ffi.sh
+        run: bash scripts/build-ios-ffi.sh
       - name: Verify staged iOS libraries (archs + all mmte_* symbols)
-        run: scripts/build-ios-ffi.sh verify
+        run: bash scripts/build-ios-ffi.sh verify
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'

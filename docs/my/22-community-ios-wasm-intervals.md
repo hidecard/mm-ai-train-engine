@@ -69,7 +69,7 @@ v2.3 မတိုင်ခင်က iOS ဘက်မှာ Rust engine ကို
 မရှိတဲ့ `libmm_ai_train_engine.dylib` file ကို dlopen လုပ်ဖို့
 ကြိုးစားနေခဲ့တယ်။ အခု chain တစ်ခုလုံး wiring လုပ်ပြီးပါပြီ:
 
-1. `scripts/build-ios-ffi.sh` (Mac + Xcode လိုပါတယ်) က device
+1. `bash scripts/build-ios-ffi.sh` (Mac + Xcode လိုပါတယ်) က device
    (`aarch64-apple-ios`) နဲ့ simulator
    (`aarch64-apple-ios-sim`, v2.6 ကစပြီး arm64 သာ — chapter
    25 ကြည့်ပါ; x86_64/Intel simulator slice မရှိ) အတွက်

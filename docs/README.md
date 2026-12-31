@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v2.4.0 · App 1.21.0**
+**Engine v2.5.0 · App 1.22.0**
 
 ## English
 
@@ -31,6 +31,7 @@ account, no network needed for training or prediction.
 21. [GRU future exogenous, held-out Evaluate, sampling controls, UI polish](en/21-gru-exog-heldout-sampling-ui.md) — GRU `--future-exog`, held-out CSV evaluate + drift view, `--top-p`/`--repetition-penalty`, Train/Bot polish
 22. [Community files, iOS FFI linking, WASM intervals + evaluate](en/22-community-ios-wasm-intervals.md) — CONTRIBUTING/CoC/SECURITY/templates/Discussions prep, iOS static-link wiring, WASM forecast intervals + Evaluate block, CI `wasm`/`ios` jobs
 23. [iOS CI hardening, community launch prep, crates.io readiness](en/23-ios-ci-community-crates.md) — debug-dylib-proof symbol check, committed Podfile + full-symbol stub, good-first-issue/Discussions drafts, `cargo publish --dry-run` verified (not published), app About Docs row
+24. [iOS CI default-Xcode fix, post-ready community pack, version sweep](en/24-ios-default-xcode-community-post-ready.md) — non-fatal diagnostics, no Xcode-select script, Discussions welcome + good-first-issues refreshed to v2.5.0/24 chapters (files only, nothing posted), app About 24 chapters
 
 ## မြန်မာ
 
@@ -57,10 +58,11 @@ account, no network needed for training or prediction.
 21. [GRU future exogenous, held-out Evaluate, sampling control နှင့် UI polish](my/21-gru-exog-heldout-sampling-ui.md) — GRU `--future-exog`, held-out CSV evaluate + drift view, `--top-p`/`--repetition-penalty`, Train/Bot polish
 22. [Community file များ၊ iOS FFI linking နှင့် WASM interval + Evaluate](my/22-community-ios-wasm-intervals.md) — CONTRIBUTING/CoC/SECURITY/template/Discussions ပြင်ဆင်မှု, iOS static-link wiring, WASM forecast interval + Evaluate block, CI `wasm`/`ios` job များ
 23. [iOS CI ပြင်ဆင်မှု၊ community launch နှင့် crates.io](my/23-ios-ci-community-crates.md) — debug-dylib-proof symbol check, Podfile commit + full-symbol stub, good-first-issue/Discussions draft များ, `cargo publish --dry-run` စစ်ပြီး (publish မလုပ်ရသေး), app About Docs row
+24. [iOS CI default-Xcode ပြင်ဆင်မှု၊ post-ready community pack နှင့် version sweep](my/24-ios-default-xcode-community-post-ready.md) — non-fatal diagnostics, Xcode-select script မရှိ, Discussions welcome + good-first-issues ကို v2.5.0/24 chapters သို့ refresh (file များသာ, ဘာမှ post မလုပ်ရသေး), app About 24 chapters
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.4.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.5.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

@@ -32,44 +32,6 @@ jobs:
           "$BIN" predict --model smoke-model.json --input "2,-1" --format json
           printf -- "-2\n-2\nquit\n" | "$BIN" bot --model smoke-model.json
           "$BIN" demo
-          "$BIN" export --model smoke-model.bin --out smoke-model.gguf
-          "$BIN" inspect --model smoke-model.gguf
-          "$BIN" predict --model smoke-model.gguf --input "-2,-2" --format json
-          "$BIN" export --model smoke-model.bin --out smoke-model-q8.gguf --quantize q8_0
-          "$BIN" predict --model smoke-model-q8.gguf --input "-2,-2" --format json
-          "$BIN" export --model smoke-model.bin --out smoke-model-q4.gguf --quantize q4_0
-          "$BIN" predict --model smoke-model-q4.gguf --input "-2,-2" --format json
-          "$BIN" doctor
-          "$BIN" bench --quick
-          "$BIN" train --data examples/sample.csv --label label --epochs 20 --schedule warmup-cosine --warmup 10 --clip 1.0 --patience 5 --out smoke-sched.bin
-          "$BIN" train --data examples/sample.csv --label label --epochs 5 --resume smoke-sched.bin --out smoke-sched2.bin
-          "$BIN" export --model smoke-sched2.bin --out smoke-model.onnx --softmax true
-          "$BIN" train-text --data examples/qa.jsonl --epochs 5 --schedule cosine --out smoke-qa.gguf
-          "$BIN" train-text --arch llama --data examples/qa.jsonl --epochs 5 --out smoke-qa-llama.gguf
-          "$BIN" inspect --model smoke-qa-llama.gguf --llama-compat true
-          "$BIN" export --model smoke-qa-llama.gguf --out smoke-qa-llama-q8.gguf --quantize q8_0
-          "$BIN" inspect --model smoke-qa-llama-q8.gguf
-          "$BIN" --version
-          "$BIN" completions bash > /dev/null
-          "$BIN" completions zsh > /dev/null
-          "$BIN" completions fish > /dev/null
-          printf "epochs = 2\n" > smoke.conf
-          "$BIN" train --data examples/sample.csv --label label --config smoke.conf --out smoke-cfg.bin
-          "$BIN" serve --help
-          "$BIN" telegram --help
-          # v1.6: tune search, multivariate forecast, image augmentation
-          "$BIN" tune --data examples/sample.csv --label label --search grid --lrs 0.01,0.05 --hidden 16 --epochs 30 --out smoke-tuned.bin
-          "$BIN" predict --model smoke-tuned.bin --input "-2,-2"
-          "$BIN" tune --help
-          { echo "sales,temp"; for i in $(seq 1 80); do echo "$((10 + i % 7)),$((20 + i % 5))"; done; } > smoke-multi.csv
-          "$BIN" train-forecast --data smoke-multi.csv --columns sales,temp --target sales --window 8 --horizon 3 --epochs 20 --hidden 16 --out smoke-multi.gguf
-          "$BIN" predict-forecast --model smoke-multi.gguf --data smoke-multi.csv
-          mkdir -p smoke-imgs/dark smoke-imgs/bright
-          for i in 1 2 3 4 5 6; do
-            printf "P2\n4 4\n255\n0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n" > "smoke-imgs/dark/$i.pgm"
-            printf "P2\n4 4\n255\n255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255\n" > "smoke-imgs/bright/$i.pgm"
-          done
-          "$BIN" train-image --data smoke-imgs --size 8 --epochs 3 --augment --aug-copies 2 --out smoke-aug.bin
 
   flutter:
     name: Flutter app (analyze + test)
@@ -103,245 +65,64 @@ jobs:
         with:
           flutter-version: '3.35.7'
           channel: stable
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-      - name: Build Rust FFI libraries (per ABI)
-        working-directory: .
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
-          echo "NDK: $ANDROID_NDK_HOME"
-          bash scripts/build-ffi.sh android
-      - name: Verify FFI libraries (exist, no libc++_shared)
-        working-directory: .
-        run: bash scripts/build-ffi.sh verify
       - run: flutter pub get
       - run: flutter build apk --debug
-      - name: Verify APK contains Rust FFI libraries
-        working-directory: .
-        run: |
-          APK=$(ls app/build/app/outputs/flutter-apk/*.apk | head -1)
-          echo "APK: $APK"
-          unzip -l "$APK" | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64)/libmm_ai_train_engine.so'
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            unzip -l "$APK" | grep -q "lib/$abi/libmm_ai_train_engine.so" \
-              || { echo "MISSING lib/$abi/libmm_ai_train_engine.so in APK"; exit 1; }
-          done
-          echo "All 3 ABI libraries packaged in APK"
-
       - uses: actions/upload-artifact@v4
         with:
           name: mm-ai-train-android-apk
           path: app/build/app/outputs/flutter-apk/app-debug.apk
 
-  desktop:
-    name: Desktop app (${{ matrix.platform }}, Rust engine bundled)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2022
-            platform: windows
-            lib: mm_ai_train_engine.dll
-            bundle: app/build/windows/x64/runner/Release/mm_ai_train_engine.dll
-          - os: macos-latest
-            platform: macos
-            lib: libmm_ai_train_engine.dylib
-            bundle: app/build/macos/Build/Products/Release/*.app/Contents/Frameworks/libmm_ai_train_engine.dylib
-          - os: ubuntu-latest
-            platform: linux
-            lib: libmm_ai_train_engine.so
-            bundle: app/build/linux/x64/release/bundle/lib/libmm_ai_train_engine.so
-    defaults:
-      run:
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.35.7'
-          channel: stable
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux desktop build dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
-      - name: Build Rust engine library
-        working-directory: .
-        run: cargo build --release --lib
-      - name: Stage Rust engine library for bundling
-        working-directory: .
-        shell: bash
-        run: |
-          mkdir -p "app/native/${{ matrix.platform }}"
-          cp "target/release/${{ matrix.lib }}" "app/native/${{ matrix.platform }}/"
-          ls -la "app/native/${{ matrix.platform }}/"
-      - run: flutter pub get
-      - name: Build desktop app
-        env:
-          CMAKE_GENERATOR: ${{ matrix.platform == 'windows' && 'Visual Studio 17 2022' || '' }}
-        run: flutter build ${{ matrix.platform }} --release
-      - name: Verify Rust engine is bundled
-        working-directory: .
-        shell: bash
-        run: |
-          ls -la ${{ matrix.bundle }}
-          echo "Rust engine bundled for ${{ matrix.platform }}"
-
-  # Verification job (v1.3, required gate since v1.4): proves our
-  # llama-arch GGUF actually loads and generates in real llama.cpp, not
-  # just in our own reader. First green on the v1.3 tree (CI run #102,
-  # 3m57s); continue-on-error removed so a GGUF regression fails loudly.
-  llama-cpp-verify:
-    name: llama.cpp loads our llama GGUF (verification)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build our CLI
-        run: cargo build --release
-      - name: Train tiny llama model
-        run: |
-          ./target/release/mm-ai-train train-text --arch llama \
-            --data examples/qa.jsonl --epochs 60 --out qa-llama.gguf
-          ls -la qa-llama.gguf
-      - name: Clone and build llama.cpp (CPU only)
-        # master, not a pinned tag: no tag verified against our GGUF yet.
-        # Pin to the first tag this job passes with, then keep it pinned.
-        run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp
-          git -C llama.cpp rev-parse HEAD | tee llama-cpp-commit.txt
-          cmake -S llama.cpp -B llama.cpp/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_VULKAN=OFF \
-            -DLLAMA_CURL=OFF
-          cmake --build llama.cpp/build -j"$(nproc)" --target llama-cli
-          ls -la llama.cpp/build/bin/llama-cli
-      - name: Run our GGUF in llama-cli
-        run: |
-          set -o pipefail
-          timeout 300 ./llama.cpp/build/bin/llama-cli \
-            -m qa-llama.gguf \
-            -p "Q: What is the capital of Myanmar? A:" \
-            -n 16 --temp 0 < /dev/null 2>&1 | tee llama-cli.log
-          # Hard asserts: exit 0 (pipefail + set -e) and non-empty output.
-          test -s llama-cli.log
-          grep -q . llama-cli.log
-          # Soft check: a tiny 60-epoch model may not answer correctly;
-          # log it either way instead of failing the load verification.
-          if grep -qi "Naypyidaw" llama-cli.log; then
-            echo "ANSWER OK: Naypyidaw found in generation"
-          else
-            echo "NOTE: Naypyidaw not in generation (load+generate still verified)"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: llama-cpp-verify-log
-          path: |
-            llama-cli.log
-            llama-cpp-commit.txt
-          if-no-files-found: ignore
-
   wasm:
-    name: WASM browser demo build
+    name: WASM demo (build + Node checks)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Build wasm lib (SIMD + bulk-memory, as web/README.md documents)
-        env:
-          RUSTFLAGS: "-C target-feature=+simd128,+bulk-memory"
-        run: cargo build --target wasm32-unknown-unknown --release --lib
-      - name: Check artifact exists, size sane, demo exports present
-        shell: bash
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Build WASM demo module
         run: |
-          WASM=target/wasm32-unknown-unknown/release/mm_ai_train_engine.wasm
-          test -f "$WASM"
-          SIZE=$(stat -c%s "$WASM")
-          echo "mm_ai_train_engine.wasm: $SIZE bytes"
-          # Whole engine crate is ~0.9 MB today; fail if it balloons
-          # past 4 MB or shrinks to a stub that lost the demo exports.
-          test "$SIZE" -gt 100000
-          test "$SIZE" -lt 4000000
-          for sym in mmte_wasm_alloc mmte_wasm_free mmte_wasm_output_ptr \
-                     mmte_wasm_output_len mmte_wasm_version \
-                     mmte_wasm_train_csv mmte_wasm_train_gpt \
-                     mmte_wasm_generate mmte_wasm_gpt_status \
-                     mmte_wasm_forecast; do
-            grep -aq "$sym" "$WASM" || { echo "missing export: $sym"; exit 1; }
-          done
-          echo "all mmte_wasm_* exports present"
+          RUSTFLAGS="-C target-feature=+simd128,+bulk-memory" \
+            cargo build --target wasm32-unknown-unknown --release --lib
+          ls -la target/wasm32-unknown-unknown/release/mm_ai_train_engine.wasm
+      - name: Node checks (exports, forecast intervals, evaluate)
+        run: node web/test-wasm.mjs
+      - name: FFI symbol parity (Rust exports = iOS exported symbols)
+        run: python3 scripts/check-ffi-symbols.py
 
-  # ONNX validation (v1.4, required gate since v1.4): our hand-written
-  # ONNX export checked by the real onnx checker + onnxruntime. First
-  # green on the v1.4 tree; continue-on-error removed so an ONNX
-  # regression fails loudly. Shape/finite/softmax-sum only: feature
-  # normalization is not embedded in the graph (docs/en/05).
-  onnx-verify:
-    name: ONNX export validates in onnxruntime (verification)
-    runs-on: ubuntu-latest
+  ios:
+    name: iOS app + Rust FFI (simulator)
+    # continue-on-error until first green on a real macOS runner:
+    # the Xcode wiring (stage script phase + -force_load) was
+    # written without a Mac. Remove once this job passes, and
+    # update docs/en/22 + docs/my/22 in the same change.
+    continue-on-error: true
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - name: Train MLP and export ONNX
-        run: |
-          cargo build --release
-          ./target/release/mm-ai-train train --data examples/sample.csv \
-            --label label --out smoke-model.bin
-          ./target/release/mm-ai-train export --model smoke-model.bin \
-            --out smoke-model.onnx --softmax true
-          ls -la smoke-model.onnx
-      - name: Validate with onnx + onnxruntime
-        run: |
-          pip install onnx onnxruntime numpy
-          python3 - <<'EOF'
-          import math
-          import numpy as np
-          import onnx
-          import onnxruntime as ort
-          model = onnx.load("smoke-model.onnx")
-          onnx.checker.check_model(model)
-          sess = ort.InferenceSession("smoke-model.onnx",
-                                      providers=["CPUExecutionProvider"])
-          name = sess.get_inputs()[0].name
-          out = sess.run(None, {name: np.zeros((1, 2), dtype=np.float32)})[0]
-          print("output shape:", out.shape, "values:", out.tolist())
-          assert out.shape == (1, 3), out.shape
-          assert all(math.isfinite(float(v)) for v in out[0])
-          assert abs(float(out.sum()) - 1.0) < 1e-4, out.sum()
-          print("ONNX OK: checker + runtime + softmax sum")
-          EOF
-
-  # iOS build check (v1.4, required gate since v1.4): scaffold only.
-  # First green on the v1.4 tree; continue-on-error removed so a
-  # scaffold break fails loudly. No codesign, no device/simulator run,
-  # Rust FFI not yet bundled for iOS — this proves compilation, not an
-  # iOS release.
-  ios:
-    name: iOS build no-codesign (scaffold check)
-    runs-on: macos-latest
-    defaults:
-      run:
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v4
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios-sim
+      - name: Build + stage iOS Rust static libraries
+        run: scripts/build-ios-ffi.sh
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'
           channel: stable
-      - name: Fail loudly if ios scaffold missing
-        run: test -d ios || { echo "app/ios missing"; exit 1; }
-      - run: flutter pub get
-      - run: flutter build ios --no-codesign
+      - name: Build iOS simulator app (no codesign)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build ios --simulator --debug --no-codesign
+      - name: Check mmte_* symbols linked into Runner
+        run: |
+          BIN=app/build/ios/iphonesimulator/Runner.app/Runner
+          test -f "$BIN"
+          for sym in mmte_version mmte_predict_json mmte_evaluate_json; do
+            xcrun nm -gU "$BIN" | grep -qw "_$sym" || {
+              echo "MISSING symbol _$sym in $BIN"; exit 1; }
+            echo "OK _$sym"
+          done

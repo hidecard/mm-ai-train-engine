@@ -1,7 +1,8 @@
 # Mm AI Train Engine — Flutter app
 
-Two pages, one codebase (Android / Windows / macOS / Linux), zero external
-pub dependencies:
+Two pages, one codebase (Android / Windows / macOS / Linux; iOS
+scaffold with Rust static-link wiring, device-unverified). Pub
+dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 
 - **Train page** — paste CSV (or load the bundled sample), pick label
   column / task / custom class names or output name / hidden units /
@@ -15,7 +16,7 @@ pub dependencies:
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
-App version 1.7.0+9. The app bar also opens:
+App version 1.20.0+22 (engine 2.3.0). The app bar also opens:
 
 - **Model library** — models saved on this device (name, MLP/Text Q&A,
   format, size, date) with rename, delete and **Use in Bot**. "Save to
@@ -33,4 +34,10 @@ flutter run
 flutter analyze && flutter test
 ```
 
-Roadmap: Rust core FFI in-app, file picker, SQL/PDF import, iOS.
+Rust core FFI, file picker, and SQL/PDF import are in. iOS: the
+Rust engine static-links via the Runner "Stage Rust engine (iOS)"
+script phase + `-force_load`, and Dart looks symbols up in the
+process image (`DynamicLibrary.process()`); without a staged
+library a stub links instead and the pure-Dart fallback runs.
+Unverified on a Mac/device yet — see
+`docs/en/22-community-ios-wasm-intervals.md`.

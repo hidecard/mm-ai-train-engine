@@ -145,6 +145,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
 			buildPhases = (
+				A1B2C3D42E5F60718293A4B5 /* Stage Rust engine (iOS) */,
 				9740EEB61CF901F6004384FC /* Run Script */,
 				97C146EA1CF9000F007C117D /* Sources */,
 				97C146EB1CF9000F007C117D /* Frameworks */,
@@ -252,6 +253,21 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" build";
+		};
+		A1B2C3D42E5F60718293A4B5 /* Stage Rust engine (iOS) */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Stage Rust engine (iOS)";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# Stage the Rust engine static library for linking (v2.3).\n# scripts/build-ios-ffi.sh stages app/native/ios/{device,simulator}/\n# libmm_ai_train_engine.a; this phase copies the slice for the\n# current SDK to $(DERIVED_FILE_DIR)/mmte/, where OTHER_LDFLAGS\n# -force_load picks it up, so mmte_* symbols are in the process\n# image for Dart DynamicLibrary.process() (app/lib/rust_engine.dart).\n# Absent = a stub archive is generated instead: the app still\n# builds and uses its pure-Dart fallback. Never commit the .a.\nset -eu\nSRC_DIR=\"$PROJECT_DIR/../native/ios\"\nif [ \"$PLATFORM_NAME\" = \"iphoneos\" ]; then\n  SRC=\"$SRC_DIR/device/libmm_ai_train_engine.a\"\n  MIN_FLAG=\"-miphoneos-version-min=$IPHONEOS_DEPLOYMENT_TARGET\"\nelse\n  SRC=\"$SRC_DIR/simulator/libmm_ai_train_engine.a\"\n  MIN_FLAG=\"-mios-simulator-version-min=$IPHONEOS_DEPLOYMENT_TARGET\"\nfi\nDEST_DIR=\"$DERIVED_FILE_DIR/mmte\"\nmkdir -p \"$DEST_DIR\"\nDEST=\"$DEST_DIR/libmm_ai_train_engine.a\"\nif [ -f \"$SRC\" ]; then\n  cp -f \"$SRC\" \"$DEST\"\n  echo \"Linking Rust engine: $SRC\"\nelse\n  echo \"Rust engine not staged at $SRC; linking stub (pure-Dart fallback). Run scripts/build-ios-ffi.sh on a Mac to stage it.\"\n  printf 'int mmte_ios_stub(void) { return 0; }\\n' > \"$DEST_DIR/stub.c\"\n  STUB_LIBS=\"\"\n  for ARCH in $ARCHS; do\n    xcrun --sdk \"$PLATFORM_NAME\" cc -arch \"$ARCH\" $MIN_FLAG -c \"$DEST_DIR/stub.c\" -o \"$DEST_DIR/stub-$ARCH.o\"\n    xcrun libtool -static -o \"$DEST_DIR/stub-$ARCH.a\" \"$DEST_DIR/stub-$ARCH.o\"\n    STUB_LIBS=\"$STUB_LIBS $DEST_DIR/stub-$ARCH.a\"\n  done\n  xcrun lipo -create $STUB_LIBS -output \"$DEST\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -367,6 +383,40 @@
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
+				);
+								OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"\"$(DERIVED_FILE_DIR)/mmte/libmm_ai_train_engine.a\"",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-liconv",
+					"-Wl,-exported_symbol,_mmte_chat_json",
+					"-Wl,-exported_symbol,_mmte_chat_with_sampling_json",
+					"-Wl,-exported_symbol,_mmte_cv_json",
+					"-Wl,-exported_symbol,_mmte_evaluate_json",
+					"-Wl,-exported_symbol,_mmte_explain_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_explain_json",
+					"-Wl,-exported_symbol,_mmte_export_gguf",
+					"-Wl,-exported_symbol,_mmte_free_bytes",
+					"-Wl,-exported_symbol,_mmte_free_string",
+					"-Wl,-exported_symbol,_mmte_last_error",
+					"-Wl,-exported_symbol,_mmte_model_info_json",
+					"-Wl,-exported_symbol,_mmte_predict_audio_json",
+					"-Wl,-exported_symbol,_mmte_predict_ensemble_base64_json",
+					"-Wl,-exported_symbol,_mmte_predict_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_predict_forecast_json",
+					"-Wl,-exported_symbol,_mmte_predict_image_json",
+					"-Wl,-exported_symbol,_mmte_predict_json",
+					"-Wl,-exported_symbol,_mmte_train_audio_json",
+					"-Wl,-exported_symbol,_mmte_train_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_train_forecast_json",
+					"-Wl,-exported_symbol,_mmte_train_image_json",
+					"-Wl,-exported_symbol,_mmte_train_text_json",
+					"-Wl,-exported_symbol,_mmte_tune_json",
+					"-Wl,-exported_symbol,_mmte_version",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.hidecard.mm_ai_train_engine_app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -547,6 +597,40 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+								OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"\"$(DERIVED_FILE_DIR)/mmte/libmm_ai_train_engine.a\"",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-liconv",
+					"-Wl,-exported_symbol,_mmte_chat_json",
+					"-Wl,-exported_symbol,_mmte_chat_with_sampling_json",
+					"-Wl,-exported_symbol,_mmte_cv_json",
+					"-Wl,-exported_symbol,_mmte_evaluate_json",
+					"-Wl,-exported_symbol,_mmte_explain_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_explain_json",
+					"-Wl,-exported_symbol,_mmte_export_gguf",
+					"-Wl,-exported_symbol,_mmte_free_bytes",
+					"-Wl,-exported_symbol,_mmte_free_string",
+					"-Wl,-exported_symbol,_mmte_last_error",
+					"-Wl,-exported_symbol,_mmte_model_info_json",
+					"-Wl,-exported_symbol,_mmte_predict_audio_json",
+					"-Wl,-exported_symbol,_mmte_predict_ensemble_base64_json",
+					"-Wl,-exported_symbol,_mmte_predict_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_predict_forecast_json",
+					"-Wl,-exported_symbol,_mmte_predict_image_json",
+					"-Wl,-exported_symbol,_mmte_predict_json",
+					"-Wl,-exported_symbol,_mmte_train_audio_json",
+					"-Wl,-exported_symbol,_mmte_train_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_train_forecast_json",
+					"-Wl,-exported_symbol,_mmte_train_image_json",
+					"-Wl,-exported_symbol,_mmte_train_text_json",
+					"-Wl,-exported_symbol,_mmte_tune_json",
+					"-Wl,-exported_symbol,_mmte_version",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.hidecard.mm_ai_train_engine_app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
@@ -568,6 +652,40 @@
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
+				);
+								OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load",
+					"\"$(DERIVED_FILE_DIR)/mmte/libmm_ai_train_engine.a\"",
+					"-framework",
+					Security,
+					"-framework",
+					CoreFoundation,
+					"-liconv",
+					"-Wl,-exported_symbol,_mmte_chat_json",
+					"-Wl,-exported_symbol,_mmte_chat_with_sampling_json",
+					"-Wl,-exported_symbol,_mmte_cv_json",
+					"-Wl,-exported_symbol,_mmte_evaluate_json",
+					"-Wl,-exported_symbol,_mmte_explain_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_explain_json",
+					"-Wl,-exported_symbol,_mmte_export_gguf",
+					"-Wl,-exported_symbol,_mmte_free_bytes",
+					"-Wl,-exported_symbol,_mmte_free_string",
+					"-Wl,-exported_symbol,_mmte_last_error",
+					"-Wl,-exported_symbol,_mmte_model_info_json",
+					"-Wl,-exported_symbol,_mmte_predict_audio_json",
+					"-Wl,-exported_symbol,_mmte_predict_ensemble_base64_json",
+					"-Wl,-exported_symbol,_mmte_predict_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_predict_forecast_json",
+					"-Wl,-exported_symbol,_mmte_predict_image_json",
+					"-Wl,-exported_symbol,_mmte_predict_json",
+					"-Wl,-exported_symbol,_mmte_train_audio_json",
+					"-Wl,-exported_symbol,_mmte_train_ensemble_json",
+					"-Wl,-exported_symbol,_mmte_train_forecast_json",
+					"-Wl,-exported_symbol,_mmte_train_image_json",
+					"-Wl,-exported_symbol,_mmte_train_text_json",
+					"-Wl,-exported_symbol,_mmte_tune_json",
+					"-Wl,-exported_symbol,_mmte_version",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.hidecard.mm_ai_train_engine_app;
 				PRODUCT_NAME = "$(TARGET_NAME)";

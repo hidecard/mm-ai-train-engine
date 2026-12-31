@@ -47,7 +47,7 @@ Train small models on your own data, on your own machine:
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v2.4.0** · App **1.21.0** · MIT license
+Engine **v2.5.0** · App **1.22.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -203,6 +203,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 21. [GRU future exogenous, held-out Evaluate, sampling controls, UI polish](docs/en/21-gru-exog-heldout-sampling-ui.md) · [GRU exog, held-out Evaluate](docs/my/21-gru-exog-heldout-sampling-ui.md)
 22. [Community files, iOS FFI linking, WASM intervals + evaluate](docs/en/22-community-ios-wasm-intervals.md) · [Community, iOS, WASM](docs/my/22-community-ios-wasm-intervals.md)
 23. [iOS CI hardening, community launch prep, crates.io readiness](docs/en/23-ios-ci-community-crates.md) · [iOS CI, community, crates.io](docs/my/23-ios-ci-community-crates.md)
+24. [iOS CI default-Xcode fix, post-ready community pack, version sweep](docs/en/24-ios-default-xcode-community-post-ready.md) · [iOS CI default Xcode, community post-ready](docs/my/24-ios-default-xcode-community-post-ready.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

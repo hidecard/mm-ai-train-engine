@@ -4,6 +4,35 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.5.0 — 2026-12-31
+
+iOS CI default-Xcode simplification + post-ready community pack
+(files only) + full version sweep. Engine 2.5.0, app 1.22.0.
+
+- iOS CI: the post-v2.4 run failed ~15s in at the Xcode
+  select/diagnostics step, before any build. Simplified robust:
+  runner default Xcode only — no `xcode-select -s/--switch`, no
+  newest-Xcode select script, no `DEVELOPER_DIR` override — and
+  toolchain diagnostics are non-fatal (`continue-on-error` +
+  `||` guard on every line, `flutter --version` guarded too;
+  `flutter pub get` and the real build/symbol steps stay fatal
+  with the failure log artifact). `check-ffi-symbols.py` gate
+  now fails if a select/override/unguarded diagnostics returns.
+  Still **unverified on Apple hardware** until the job's first
+  green; `Podfile.lock` awaits a Mac.
+- Community pack post-ready, **files only — nothing posted**:
+  Discussions welcome + 8 good-first-issue drafts + owner
+  checklist + seed posts refreshed to v2.5.0/24 chapters
+  (drafts re-checked still-true against the tree); posting/
+  pinning/labels remain owner web-UI steps after push/release.
+- Version sweep: engine 2.5.0 / app 1.22.0+24 / docs 24 chapters
+  across Cargo, pubspec, About, README + docs index, app README,
+  SUPPORT, bug/Q&A templates, community pack. Historical
+  chapters/changelog keep their own versions.
+- App 1.22.0+24: About Docs row says 24 chapters; widget-tested
+  phone/desktop × light/dark (`app/test/v25_about_docs_test.dart`).
+- Docs EN+MY 24-ios-default-xcode-community-post-ready.
+
 ## v2.4.0 — 2026-12-31
 
 iOS CI hardening + community launch prep + crates.io readiness

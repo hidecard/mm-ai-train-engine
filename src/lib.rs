@@ -21,6 +21,7 @@
 //! - [`llama`] — tiny llama-shaped Transformer (RMSNorm, RoPE, SwiGLU,
 //!   GQA, no biases, tied-embedding option) trained natively in the
 //!   llama.cpp GGUF architecture, with GGUF-named weight tensors.
+//! - [`flac`] — FLAC decoder (own implementation) feeding [`audio`].
 //! - [`audio`] — WAV decoder + own FFT/log-mel features + MLP audio
 //!   classifier (folder-per-class).
 //! - [`forecast`] — univariate + multivariate time-series forecasting

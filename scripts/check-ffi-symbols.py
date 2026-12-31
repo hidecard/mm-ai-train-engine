@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
-"""FFI symbol parity gate (stdlib only, runs anywhere).
+"""FFI / iOS wiring parity gate (stdlib only, runs anywhere).
 
-Checks that the three places naming `mmte_*` symbols agree:
+Checks that every place naming `mmte_*` symbols or the iOS link
+wiring agrees, so drift fails on a plain Linux CI job instead of
+only on a Mac:
 
 1. `src/ffi.rs` — the actual `extern "C"` exports.
 2. `app/ios/Runner.xcodeproj/project.pbxproj` — every export has a
-   `-Wl,-exported_symbol,_mmte_*` flag in OTHER_LDFLAGS, so the
+   `-Wl,-exported_symbol,_mmte_*` flag in OTHER_LDFLAGS in all
+   three Runner configurations (Debug/Release/Profile), so the
    symbol lands in the iOS executable's dynamic symbol table where
    Dart `DynamicLibrary.process()` (dlsym) can find it.
    `-force_load` alone pulls the objects in but does not guarantee
-   dlsym visibility.
+   dlsym visibility. The "Stage Rust engine (iOS)" script phase
+   must declare its output archive (Xcode build-system ordering
+   vs the link step) and handle both SDKs + the stub fallback.
 3. `app/lib/rust_engine.dart` — every symbol Dart looks up exists
    in the Rust exports (Dart may look up a subset; today it skips
    `mmte_last_error`).
+4. `app/ios/Podfile` — committed (v2.4), platform iOS 13.0 to
+   match IPHONEOS_DEPLOYMENT_TARGET, Runner + RunnerTests targets.
+5. `.github/workflows/ci.yml` — the ios job must not use
+   `nm ... | grep -q` (SIGPIPE + pipefail false failure) and must
+   run this script.
+
+`--list` prints the sorted export names, one per line (the CI ios
+job uses it to nm-check every symbol in the Runner binary).
 
 Exits non-zero with a clear message on any drift. CI runs this in
-the `wasm` job (plain Ubuntu, no Mac needed).
+the `wasm` job (plain Ubuntu, no Mac needed) and the `ios` job.
 """
 
 import pathlib
@@ -29,30 +42,100 @@ def read(rel):
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
-def main():
+def main(argv):
     exports = set(re.findall(r'extern "C" fn (mmte_[a-z0-9_]+)',
                              read("src/ffi.rs")))
     if not exports:
         print("FAIL: no mmte_* exports found in src/ffi.rs")
         return 1
+    if "--list" in argv:
+        for name in sorted(exports):
+            print(name)
+        return 0
+    if "--nm-file" in argv:
+        # CI ios job: nm dump of Runner (+ Runner.debug.dylib if
+        # present); every export must be a defined external symbol.
+        dump = pathlib.Path(argv[argv.index("--nm-file") + 1]).read_text(
+            encoding="utf-8", errors="replace")
+        defined = set(re.findall(r"\b[Tt] _(mmte_[a-z0-9_]+)\b", dump))
+        missing = exports - defined
+        if missing:
+            print("FAIL: nm dump missing defined symbols: "
+                  + ", ".join(sorted(missing)))
+            return 1
+        print(f"OK: all {len(exports)} mmte_* symbols defined in nm dump")
+        return 0
 
     pbx = read("app/ios/Runner.xcodeproj/project.pbxproj")
-    exported_flags = set(re.findall(r"-Wl,-exported_symbol,_(mmte_[a-z0-9_]+)",
-                                    pbx))
+    exported_flags = re.findall(r"-Wl,-exported_symbol,_(mmte_[a-z0-9_]+)",
+                                pbx)
     dart_lookups = set(re.findall(r"'(mmte_[a-z0-9_]+)'",
                                   read("app/lib/rust_engine.dart")))
 
     problems = []
-    missing_flags = exports - exported_flags
+    missing_flags = exports - set(exported_flags)
     if missing_flags:
         problems.append(
             "iOS OTHER_LDFLAGS missing -exported_symbol for: "
             + ", ".join(sorted(missing_flags)))
-    stale_flags = exported_flags - exports
+    stale_flags = set(exported_flags) - exports
     if stale_flags:
         problems.append(
             "iOS OTHER_LDFLAGS has -exported_symbol for non-exports: "
             + ", ".join(sorted(stale_flags)))
+    # Debug + Release + Profile each carry the full flag list; a
+    # config edited alone is exactly how one build type breaks.
+    for name in sorted(exports):
+        count = exported_flags.count(name)
+        if count != 3:
+            problems.append(
+                f"-exported_symbol,_{name} appears {count}x in "
+                "project.pbxproj, expected 3 (Debug/Release/Profile)")
+    if pbx.count('"-force_load",') != 3:
+        problems.append(
+            f"-force_load flag count is wrong in "
+            "project.pbxproj, expected 3 (Debug/Release/Profile)")
+    if '"$(DERIVED_FILE_DIR)/mmte/libmm_ai_train_engine.a"' not in pbx:
+        problems.append("Stage script phase outputPaths missing the "
+                        "staged archive path")
+    for needle, why in (
+            ("stage-rust-engine.sh",
+             "script phase must call the committed stage script"),
+            ("ENABLE_DEBUG_DYLIB = NO",
+             "Runner Debug must not split symbols into a debug dylib"),
+            ("IPHONEOS_DEPLOYMENT_TARGET = 13.0",
+             "deployment target must stay 13.0 (Podfile + Flutter)")):
+        if needle not in pbx:
+            problems.append(f"project.pbxproj missing {needle!r}: {why}")
+    for value in re.findall(r"SUPPORTED_PLATFORMS = ([^;]+);", pbx):
+        if "iphoneos" not in value or "iphonesimulator" not in value:
+            problems.append(
+                f"SUPPORTED_PLATFORMS = {value} blocks simulator builds")
+    stage_path = ROOT / "app/ios/stage-rust-engine.sh"
+    if not stage_path.is_file():
+        problems.append("app/ios/stage-rust-engine.sh missing")
+    else:
+        stage = stage_path.read_text(encoding="utf-8")
+        for needle, why in (
+                ("PLATFORM_NAME", "must branch on SDK"),
+                ("iphonesimulator", "must handle simulator SDK"),
+                ('mmte_version(void) { return ""; }',
+                 "stub version must be empty so Dart falls back")):
+            if needle not in stage:
+                problems.append(f"stage-rust-engine.sh missing "
+                                f"{needle!r}: {why}")
+        stub_defs = set(re.findall(
+            r"^(?:const char \*|void \*|void )(mmte_[a-z0-9_]+)\(void\)",
+            stage, re.M))
+        stub_defs |= set(re.findall(
+            r"^void (mmte_free_[a-z]+)\(", stage, re.M))
+        if stub_defs != exports:
+            problems.append(
+                "stub symbol set != Rust exports (missing: "
+                + ", ".join(sorted(exports - stub_defs))
+                + "; extra: "
+                + ", ".join(sorted(stub_defs - exports)) + ")")
+
     unknown_lookups = dart_lookups - exports
     if unknown_lookups:
         problems.append(
@@ -65,16 +148,58 @@ def main():
         if required not in dart_lookups:
             problems.append(f"Dart no longer looks up {required}")
 
+    podfile_path = ROOT / "app/ios/Podfile"
+    if not podfile_path.is_file():
+        problems.append("app/ios/Podfile missing (committed in v2.4; "
+                        "do not rely on the Flutter tool generating it)")
+    else:
+        podfile = podfile_path.read_text(encoding="utf-8")
+        for needle in ("platform :ios, '13.0'",
+                       "Pod::PICKER_MEDIA = false",
+                       "Pod::PICKER_AUDIO = false",
+                       "flutter_install_all_ios_pods",
+                       "flutter_additional_ios_build_settings",
+                       "target 'Runner' do",
+                       "target 'RunnerTests' do"):
+            if needle not in podfile:
+                problems.append(f"app/ios/Podfile missing {needle!r}")
+
+    ci = read(".github/workflows/ci.yml")
+    ci_code = "\n".join(line for line in ci.splitlines()
+                          if not line.lstrip().startswith("#"))
+    if re.search(r"nm[^\n]*\|\s*grep\s+-q", ci_code):
+        problems.append("ci.yml uses `nm | grep -q` (SIGPIPE under "
+                        "pipefail can false-fail); capture to a file")
+    if "check-ffi-symbols.py" not in ci or "--nm-file" not in ci:
+        problems.append("ci.yml ios job must nm-check every export "
+                        "via check-ffi-symbols.py --nm-file")
+    if "Runner.debug.dylib" not in ci:
+        problems.append("ci.yml ios job must scan Runner.debug.dylib "
+                        "too (Xcode debug-dylib layout)")
+    if "runs-on: macos-latest" in ci:
+        problems.append("ci.yml ios job must pin the macOS runner, "
+                        "not float on macos-latest")
+    for name, kind in (("Debug", "debug"), ("Release", "release")):
+        xc = read(f"app/ios/Flutter/{name}.xcconfig")
+        if f"Pods-Runner.{kind}.xcconfig" not in xc:
+            problems.append(f"{name}.xcconfig missing Pods include")
+        if 'Generated.xcconfig' not in xc:
+            problems.append(f"{name}.xcconfig missing Generated include")
+    if "enable-swift-package-manager: false" not in read("app/pubspec.yaml"):
+        problems.append("pubspec.yaml must pin CocoaPods "
+                        "(enable-swift-package-manager: false)")
+
     if problems:
         for problem in problems:
             print("FAIL:", problem)
         return 1
     print(f"OK: {len(exports)} Rust exports, all exported for iOS "
-          f"dlsym, {len(dart_lookups)} Dart lookups all resolve "
-          f"(unused by Dart: "
-          f"{', '.join(sorted(exports - dart_lookups)) or 'none'})")
+          f"dlsym in 3 configs, {len(dart_lookups)} Dart lookups all "
+          f"resolve (unused by Dart: "
+          f"{', '.join(sorted(exports - dart_lookups)) or 'none'}), "
+          "Podfile + stage phase + CI symbol check wired")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

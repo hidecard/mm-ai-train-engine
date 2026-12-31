@@ -27,11 +27,12 @@
 # its pure-Dart engine fallback, so a missing library degrades
 # gracefully instead of crashing or breaking the build.
 #
-# NOTE: written and syntax-checked on Linux -- NOT yet run on a
-# Mac or an iOS device/simulator, so treat the first real run as
-# unverified. CI has an `ios` job (continue-on-error until first
-# green) that runs this script, builds the simulator app, and
-# checks the mmte_* symbols landed in the Runner binary.
+# NOTE: written and syntax-checked on Linux -- NOT yet verified
+# green on a Mac or an iOS device/simulator (the v2.3 CI `ios`
+# run failed; v2.4 hardens the known failure modes). CI has an
+# `ios` job (continue-on-error until first green) that runs this
+# script, builds the simulator app, and checks every mmte_*
+# symbol landed in the Runner binary. See docs/en/23-*.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -44,6 +45,7 @@ export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-13.0}"
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
 check_toolchain() {
+    echo "host: $(uname -s) $(uname -m), deployment target $IPHONEOS_DEPLOYMENT_TARGET"
     [ "$(uname -s)" = "Darwin" ] || fail \
         "iOS builds need macOS with Xcode (this host is $(uname -s))."
     command -v xcrun >/dev/null 2>&1 || fail \
@@ -66,11 +68,21 @@ check_toolchain() {
     fi
 }
 
-# Symbols Dart looks up first / optionally. If these are missing
-# the archive is not the engine (or dead-stripped), and the app
-# would silently fall back to pure Dart.
-REQUIRED_SYMBOLS=(mmte_version mmte_predict_json mmte_free_string
-                  mmte_evaluate_json mmte_chat_with_sampling_json)
+# Every mmte_* export declared in src/ffi.rs must be in the
+# archive; a missing one means the archive is not the engine (or
+# was dead-stripped) and the app would silently fall back to pure
+# Dart for that feature. Derived from the source so a new export
+# is verified automatically (parity with the Xcode exported-symbol
+# flags + Dart lookups is gated by scripts/check-ffi-symbols.py).
+# (while-read, not mapfile: macOS ships bash 3.2.)
+REQUIRED_SYMBOLS=()
+while IFS= read -r symbol; do
+    REQUIRED_SYMBOLS+=("$symbol")
+done <<EOF
+$(grep -oE 'extern "C" fn mmte_[a-z0-9_]+' src/ffi.rs | sed 's/.*fn //' | sort -u)
+EOF
+[ "${#REQUIRED_SYMBOLS[@]}" -gt 0 ] || {
+    echo "ERROR: no mmte_* exports found in src/ffi.rs" >&2; exit 1; }
 
 verify_lib() {
     local lib="$1" want="$2"
@@ -90,13 +102,21 @@ verify_lib() {
         grep -qw "_$symbol" <<<"$symbols" || fail \
             "$lib is missing required symbol _$symbol"
     done
-    echo "  symbols: ${REQUIRED_SYMBOLS[*]} present"
+    echo "  symbols: all ${#REQUIRED_SYMBOLS[@]} mmte_* exports present"
 }
 
 verify() {
     check_toolchain
     verify_lib "$STAGE/device/$LIB" "arm64"
     verify_lib "$STAGE/simulator/$LIB" "arm64 x86_64"
+    # Record the authoritative system link deps for the record:
+    # OTHER_LDFLAGS links Security + CoreFoundation + -liconv.
+    # If this list ever grows, update the pbxproj + docs ch.23.
+    echo "== native-static-libs (aarch64-apple-ios-sim)"
+    cargo rustc --locked --release --lib \
+        --target aarch64-apple-ios-sim \
+        -- --print native-static-libs 2>&1 | grep -i "native-static-libs" \
+        || echo "(native-static-libs print unavailable; not fatal)"
 }
 
 build() {
@@ -104,7 +124,7 @@ build() {
     local target
     for target in "$DEVICE_TARGET" "${SIM_TARGETS[@]}"; do
         echo "== cargo build --release --lib --target $target"
-        cargo build --release --lib --target "$target" || fail \
+        cargo build --locked --release --lib --target "$target" || fail \
             "cargo build failed for $target (see output above)"
         [ -f "target/$target/release/$LIB" ] || fail \
             "expected target/$target/release/$LIB after building $target;" \

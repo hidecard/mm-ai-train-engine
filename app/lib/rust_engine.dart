@@ -2,9 +2,11 @@
 /// single point of failure.
 ///
 /// If the native library (`libmm_ai_train_engine.so` / `.dylib` /
-/// `mm_ai_train_engine.dll`) is missing or fails to load for any
-/// reason, [RustEngine.tryLoad] returns null and the app keeps using
-/// its pure-Dart engine exactly as before. Every FFI call is wrapped:
+/// `mm_ai_train_engine.dll`; on iOS the statically linked
+/// `libmm_ai_train_engine.a`, looked up in the process image) is
+/// missing or fails to load for any reason, [RustEngine.tryLoad]
+/// returns null and the app keeps using its pure-Dart engine
+/// exactly as before. Every FFI call is wrapped:
 /// a native error or malformed reply also falls back to Dart.
 ///
 /// The C ABI (see src/ffi.rs in the Rust crate):
@@ -3736,13 +3738,63 @@ class RustEngine
   static RustEngine? _cached;
   static bool _triedLoad = false;
 
+  /// Whether [platform] links the Rust engine statically into the
+  /// app binary, so symbols are looked up in the process image
+  /// (`DynamicLibrary.process()`) instead of dlopen-ing a file.
+  /// iOS only: App Store rules + the staticlib build
+  /// (scripts/build-ios-ffi.sh) mean there is no `.dylib` file to
+  /// open — the previous iOS candidate name could never load.
+  /// Pure function of the platform name so tests can cover it.
+  static bool usesProcessLibraryFor(String platform) => platform == 'ios';
+
+  /// Current platform name for [usesProcessLibraryFor] /
+  /// [libraryCandidatesFor].
+  static String get _platformName {
+    if (Platform.isAndroid) return 'android';
+    if (Platform.isIOS) return 'ios';
+    if (Platform.isMacOS) return 'macos';
+    if (Platform.isLinux) return 'linux';
+    if (Platform.isWindows) return 'windows';
+    return 'other';
+  }
+
   /// Candidate library file names per platform, in try order.
-  /// Candidate paths for the bundled Rust cdylib. Desktop bundles
-  /// place it next to / near the executable (Windows: exe dir;
-  /// Linux: bundle `lib/`; macOS: `Contents/Frameworks`), and a
-  /// bare dlopen name does not search those on macOS/Linux, so
-  /// resolve relative to the executable first, then fall back to
-  /// the bare name (Android jniLibs / system paths).
+  /// Desktop bundles place the cdylib next to / near the
+  /// executable (Windows: exe dir; Linux: bundle `lib/`; macOS:
+  /// `Contents/Frameworks`), and a bare dlopen name does not
+  /// search those on macOS/Linux, so resolve relative to the
+  /// executable first, then fall back to the bare name (Android
+  /// jniLibs / system paths). iOS returns no file candidates: it
+  /// uses the process image (see [usesProcessLibraryFor]).
+  /// Pure function so tests can cover every platform.
+  static List<String> libraryCandidatesFor(String platform, String? exeDir) {
+    switch (platform) {
+      case 'android':
+        return const ['libmm_ai_train_engine.so'];
+      case 'linux':
+        return [
+          if (exeDir != null) '$exeDir/lib/libmm_ai_train_engine.so',
+          if (exeDir != null) '$exeDir/libmm_ai_train_engine.so',
+          'libmm_ai_train_engine.so',
+        ];
+      case 'macos':
+        return [
+          if (exeDir != null)
+            '$exeDir/../Frameworks/libmm_ai_train_engine.dylib',
+          if (exeDir != null) '$exeDir/libmm_ai_train_engine.dylib',
+          'libmm_ai_train_engine.dylib',
+        ];
+      case 'windows':
+        return [
+          if (exeDir != null) '$exeDir\\mm_ai_train_engine.dll',
+          'mm_ai_train_engine.dll',
+        ];
+      default: // ios (process image) and anything else
+        return const [];
+    }
+  }
+
+  /// Candidate paths for this platform; see [libraryCandidatesFor].
   static List<String> libraryCandidates() {
     String? exeDir;
     try {
@@ -3750,33 +3802,7 @@ class RustEngine
     } catch (_) {
       exeDir = null;
     }
-    if (Platform.isAndroid) {
-      return const ['libmm_ai_train_engine.so'];
-    }
-    if (Platform.isLinux) {
-      return [
-        if (exeDir != null) '$exeDir/lib/libmm_ai_train_engine.so',
-        if (exeDir != null) '$exeDir/libmm_ai_train_engine.so',
-        'libmm_ai_train_engine.so',
-      ];
-    }
-    if (Platform.isMacOS) {
-      return [
-        if (exeDir != null) '$exeDir/../Frameworks/libmm_ai_train_engine.dylib',
-        if (exeDir != null) '$exeDir/libmm_ai_train_engine.dylib',
-        'libmm_ai_train_engine.dylib',
-      ];
-    }
-    if (Platform.isIOS) {
-      return const ['libmm_ai_train_engine.dylib'];
-    }
-    if (Platform.isWindows) {
-      return [
-        if (exeDir != null) '$exeDir\\mm_ai_train_engine.dll',
-        'mm_ai_train_engine.dll',
-      ];
-    }
-    return const [];
+    return libraryCandidatesFor(_platformName, exeDir);
   }
 
   /// Try to load the native library once. Returns null (Dart fallback)
@@ -3785,9 +3811,17 @@ class RustEngine
     if (_triedLoad) return _cached;
     _triedLoad = true;
     try {
-      for (final name in libraryCandidates()) {
+      // iOS: statically linked, symbols live in the process image.
+      // If the static library was not staged/linked, the symbol
+      // lookup below throws and we fall back to Dart, as before.
+      final loaders = <DynamicLibrary Function()>[
+        if (usesProcessLibraryFor(_platformName)) DynamicLibrary.process,
+        for (final name in libraryCandidates())
+          () => DynamicLibrary.open(name),
+      ];
+      for (final load in loaders) {
         try {
-          final lib = DynamicLibrary.open(name);
+          final lib = load();
           final versionFn = lib.lookupFunction<_VersionNative, _VersionNative>(
             'mmte_version',
           );

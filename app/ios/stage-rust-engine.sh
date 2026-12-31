@@ -46,7 +46,7 @@ if [ -s "$SRC" ]; then
   cp -f "$SRC" "$DEST"
   echo "Linking Rust engine: $SRC ($(wc -c < "$DEST" | tr -d ' ') bytes, PLATFORM_NAME=$PLATFORM_NAME ARCHS=$ARCHS)"
 else
-  echo "warning: Rust engine not staged at $SRC; linking stub (pure-Dart fallback). Run scripts/build-ios-ffi.sh on a Mac to stage it."
+  echo "warning: Rust engine not staged at $SRC; linking stub (pure-Dart fallback). Run bash scripts/build-ios-ffi.sh on a Mac to stage it."
   cat > "$DEST_DIR/stub.c" <<'EOF'
 /* Stub Rust engine: every export exists so -exported_symbol
    links; mmte_version() == "" makes Dart fall back cleanly. */

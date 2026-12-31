@@ -97,32 +97,84 @@ jobs:
     name: iOS app + Rust FFI (simulator)
     # continue-on-error until first green on a real macOS runner:
     # the Xcode wiring (stage script phase + -force_load) was
-    # written without a Mac. Remove once this job passes, and
-    # update docs/en/22 + docs/my/22 in the same change.
+    # written without a Mac, and the v2.3 run of this job failed.
+    # v2.4 hardens every known failure mode (committed Podfile,
+    # declared script-phase output, no nm-pipe SIGPIPE race,
+    # pinned runner, diagnostics + log artifact on failure).
+    # Remove continue-on-error once this job passes, and update
+    # docs/en/23 + docs/my/23 in the same change. The job's own
+    # steps still fail loudly; only the workflow conclusion is
+    # masked until then.
     continue-on-error: true
-    runs-on: macos-latest
+    # Pinned (not macos-latest): Flutter 3.35.7 + Xcode drift is a
+    # real failure class, and a moving runner makes a red job
+    # unreproducible. Bump deliberately with the Flutter version.
+    runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Toolchain diagnostics
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          pod --version || echo "CocoaPods not on PATH yet (flutter build installs pods)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios-sim
+      - name: FFI symbol parity (fail fast, no Mac build needed)
+        run: python3 scripts/check-ffi-symbols.py
       - name: Build + stage iOS Rust static libraries
         run: scripts/build-ios-ffi.sh
+      - name: Verify staged iOS libraries (archs + all mmte_* symbols)
+        run: scripts/build-ios-ffi.sh verify
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'
           channel: stable
-      - name: Build iOS simulator app (no codesign)
+      - name: Flutter diagnostics
         working-directory: app
         run: |
+          flutter --version
           flutter pub get
-          flutter build ios --simulator --debug --no-codesign
-      - name: Check mmte_* symbols linked into Runner
+      - name: Build iOS simulator app (no codesign)
+        working-directory: app
+        shell: bash
         run: |
-          BIN=app/build/ios/iphonesimulator/Runner.app/Runner
-          test -f "$BIN"
-          for sym in mmte_version mmte_predict_json mmte_evaluate_json; do
-            xcrun nm -gU "$BIN" | grep -qw "_$sym" || {
-              echo "MISSING symbol _$sym in $BIN"; exit 1; }
-            echo "OK _$sym"
+          set -o pipefail
+          flutter build ios --simulator --debug --no-codesign -v 2>&1 \
+            | tee /tmp/flutter-ios-build.log
+      - name: Check all mmte_* symbols linked into Runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=app/build/ios/iphonesimulator/Runner.app
+          test -d "$APP" || { echo "MISSING app bundle: $APP"; \
+            find app/build/ios -maxdepth 4 | head -50; exit 1; }
+          ls -la "$APP"
+          # Capture nm output to a file first: piping nm into a
+          # quiet grep under pipefail can fail with SIGPIPE even
+          # when grep matches. Scan Runner.debug.dylib too: with
+          # Xcode's debug-dylib layout the app code (and mmte_*
+          # symbols) live there, not in the Runner launcher stub.
+          # (ENABLE_DEBUG_DYLIB=NO is also set; belt and braces.)
+          : > /tmp/runner-symbols.txt
+          for bin in "$APP/Runner" "$APP/Runner.debug.dylib"; do
+            if [ -f "$bin" ]; then
+              echo "== nm $bin"
+              file "$bin"
+              xcrun nm -gU "$bin" >> /tmp/runner-symbols.txt
+            fi
           done
+          wc -l /tmp/runner-symbols.txt
+          python3 scripts/check-ffi-symbols.py \
+            --nm-file /tmp/runner-symbols.txt
+      - name: Upload iOS build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: |
+            /tmp/flutter-ios-build.log
+            /tmp/runner-symbols.txt
+          if-no-files-found: ignore

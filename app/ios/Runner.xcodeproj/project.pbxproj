@@ -261,13 +261,15 @@
 			files = (
 			);
 			inputPaths = (
+				"$(SRCROOT)/stage-rust-engine.sh",
 			);
 			name = "Stage Rust engine (iOS)";
 			outputPaths = (
+				"$(DERIVED_FILE_DIR)/mmte/libmm_ai_train_engine.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# Stage the Rust engine static library for linking (v2.3).\n# scripts/build-ios-ffi.sh stages app/native/ios/{device,simulator}/\n# libmm_ai_train_engine.a; this phase copies the slice for the\n# current SDK to $(DERIVED_FILE_DIR)/mmte/, where OTHER_LDFLAGS\n# -force_load picks it up, so mmte_* symbols are in the process\n# image for Dart DynamicLibrary.process() (app/lib/rust_engine.dart).\n# Absent = a stub archive is generated instead: the app still\n# builds and uses its pure-Dart fallback. Never commit the .a.\nset -eu\nSRC_DIR=\"$PROJECT_DIR/../native/ios\"\nif [ \"$PLATFORM_NAME\" = \"iphoneos\" ]; then\n  SRC=\"$SRC_DIR/device/libmm_ai_train_engine.a\"\n  MIN_FLAG=\"-miphoneos-version-min=$IPHONEOS_DEPLOYMENT_TARGET\"\nelse\n  SRC=\"$SRC_DIR/simulator/libmm_ai_train_engine.a\"\n  MIN_FLAG=\"-mios-simulator-version-min=$IPHONEOS_DEPLOYMENT_TARGET\"\nfi\nDEST_DIR=\"$DERIVED_FILE_DIR/mmte\"\nmkdir -p \"$DEST_DIR\"\nDEST=\"$DEST_DIR/libmm_ai_train_engine.a\"\nif [ -f \"$SRC\" ]; then\n  cp -f \"$SRC\" \"$DEST\"\n  echo \"Linking Rust engine: $SRC\"\nelse\n  echo \"Rust engine not staged at $SRC; linking stub (pure-Dart fallback). Run scripts/build-ios-ffi.sh on a Mac to stage it.\"\n  printf 'int mmte_ios_stub(void) { return 0; }\\n' > \"$DEST_DIR/stub.c\"\n  STUB_LIBS=\"\"\n  for ARCH in $ARCHS; do\n    xcrun --sdk \"$PLATFORM_NAME\" cc -arch \"$ARCH\" $MIN_FLAG -c \"$DEST_DIR/stub.c\" -o \"$DEST_DIR/stub-$ARCH.o\"\n    xcrun libtool -static -o \"$DEST_DIR/stub-$ARCH.a\" \"$DEST_DIR/stub-$ARCH.o\"\n    STUB_LIBS=\"$STUB_LIBS $DEST_DIR/stub-$ARCH.a\"\n  done\n  xcrun lipo -create $STUB_LIBS -output \"$DEST\"\nfi\n";
+			shellScript = "/bin/sh \"$SRCROOT/stage-rust-engine.sh\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -365,7 +367,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = iphoneos;
-				SUPPORTED_PLATFORMS = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALIDATE_PRODUCT = YES;
 			};
@@ -526,6 +528,7 @@
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -576,7 +579,7 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = iphoneos;
-				SUPPORTED_PLATFORMS = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -591,6 +594,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

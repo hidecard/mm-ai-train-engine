@@ -1,0 +1,27 @@
+title: "[Q&A] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask in English or Myanmar (မြန်မာ). Checked the docs first?
+        docs/ has 22 chapters in both languages, and
+        `mm-ai-train <command> --help` is the exact flag reference.
+        Never paste tokens, keystores, or private training data.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What are you trying to do, and where are you stuck?
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions and OS
+      placeholder: "engine 2.3.0 / app 1.20.0, Windows 11 x64"
+  - type: textarea
+    id: tried
+    attributes:
+      label: Command you ran / what you tried
+      render: shell

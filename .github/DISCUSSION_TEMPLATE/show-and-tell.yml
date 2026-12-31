@@ -1,0 +1,23 @@
+title: "[Show] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Show a model you trained with Mm AI Train Engine — English or
+        Myanmar (မြန်မာ). Please do not share private training data;
+        describe it instead (rows, columns, classes).
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you train?
+      description: Model type (tabular MLP / tiny GPT / CNN / audio / forecast…), data size and shape, command or app steps.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Result
+      description: Accuracy/RMSE/MAE, sample predictions or generated text, screenshots welcome. Held-out numbers are worth more than training numbers — say which yours are.
+    validations:
+      required: true

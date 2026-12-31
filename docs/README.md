@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v2.2.0 · App 1.19.0**
+**Engine v2.3.0 · App 1.20.0**
 
 ## English
 
@@ -29,6 +29,7 @@ account, no network needed for training or prediction.
 19. [Calibration, distillation, active learning](en/19-calibration-distill-active.md) — Brier/PR AUC/calibration ECE, `distill` ensemble→MLP, `active` + `predict --uncertainty`
 20. [Forecast intervals, future exogenous inputs, app Evaluate](en/20-forecast-intervals-exog-evaluate.md) — `--interval 80|90|95` split-conformal ranges, `--future-exog`/`--future-data`, Train-page Evaluate button
 21. [GRU future exogenous, held-out Evaluate, sampling controls, UI polish](en/21-gru-exog-heldout-sampling-ui.md) — GRU `--future-exog`, held-out CSV evaluate + drift view, `--top-p`/`--repetition-penalty`, Train/Bot polish
+22. [Community files, iOS FFI linking, WASM intervals + evaluate](en/22-community-ios-wasm-intervals.md) — CONTRIBUTING/CoC/SECURITY/templates/Discussions prep, iOS static-link wiring, WASM forecast intervals + Evaluate block, CI `wasm`/`ios` jobs
 
 ## မြန်မာ
 
@@ -53,10 +54,11 @@ account, no network needed for training or prediction.
 19. [Calibration, distillation နှင့် active learning](my/19-calibration-distill-active.md) — Brier/PR AUC/calibration ECE, `distill`, `active` + `predict --uncertainty`
 20. [Forecast interval, future exogenous input နှင့် app Evaluate](my/20-forecast-intervals-exog-evaluate.md) — `--interval 80|90|95` split-conformal အပိုင်းအခြား၊ `--future-exog`/`--future-data`၊ Train page Evaluate ခလုတ်
 21. [GRU future exogenous, held-out Evaluate, sampling control နှင့် UI polish](my/21-gru-exog-heldout-sampling-ui.md) — GRU `--future-exog`, held-out CSV evaluate + drift view, `--top-p`/`--repetition-penalty`, Train/Bot polish
+22. [Community file များ၊ iOS FFI linking နှင့် WASM interval + Evaluate](my/22-community-ios-wasm-intervals.md) — CONTRIBUTING/CoC/SECURITY/template/Discussions ပြင်ဆင်မှု, iOS static-link wiring, WASM forecast interval + Evaluate block, CI `wasm`/`ios` job များ
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.2.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.3.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

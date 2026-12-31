@@ -1,7 +1,9 @@
 # WASM browser demo
 
-Train a tiny MLP on pasted CSV, a tiny GPT on pasted text, and a
-forecast model on pasted values, entirely in the browser. The demo is the real Mm AI Train Engine — pure Rust, std
+Train a tiny MLP on pasted CSV (with an in-sample Evaluate
+block), a tiny GPT on pasted text, and a forecast model on pasted
+values (with optional 80/90/95% prediction intervals), entirely
+in the browser. The demo is the real Mm AI Train Engine — pure Rust, std
 only, zero crates — compiled to `wasm32-unknown-unknown`, with
 hand-written JS glue (no wasm-bindgen, no CDN, no server side).
 
@@ -39,7 +41,7 @@ too) but measurably faster; they need a browser from ~2021 or later
 change is needed: the lib already builds as `cdylib`, which is what
 produces the `.wasm`.
 
-The `.wasm` is the whole engine crate (~0.9 MB before gzip) because
+The `.wasm` is the whole engine crate (~1.4 MB before gzip) because
 the crate's other `mmte_*` FFI exports are also in the lib; the demo
 only calls the `mmte_wasm_*` exports below.
 
@@ -87,22 +89,33 @@ Exports:
 | Export | Params | Result JSON |
 |---|---|---|
 | `mmte_wasm_version` | — | engine version, caps, GPT shape |
-| `mmte_wasm_train_csv` | CSV text, epochs, lr, mode (0 auto / 1 classify / 2 regress), hidden | task, loss history, training accuracy or RMSE, predictions |
+| `mmte_wasm_train_csv` | CSV text, epochs, lr, mode (0 auto / 1 classify / 2 regress), hidden | task, loss history, training accuracy or RMSE, `evaluate` block (in-sample metrics, see below), predictions |
 | `mmte_wasm_train_gpt` | text, epochs, lr | tokens, vocab, params, loss history |
 | `mmte_wasm_generate` | prompt, max tokens, temperature | prompt + completion |
 | `mmte_wasm_gpt_status` | — | whether a GPT is trained in this page session |
-| `mmte_wasm_forecast` | series text, window, horizon, epochs | points, window, horizon, validation/naive MAE, forecast values |
+| `mmte_wasm_forecast` | series text, window, horizon, epochs, interval_level (0 / 80 / 90 / 95) | points, window, horizon, validation/naive MAE, forecast values, `interval` bounds or `null` |
+| `mmte_wasm_evaluate_csv` | eval CSV text, calibration_bins (0 = 10) | full `evaluate` report on the pasted rows + drift vs training paste, `basis:"pasted_eval_rows"` |
 
-`mmte_wasm_forecast(ptr, len, window, horizon, epochs) -> i32` follows
-the same memory protocol. Input text is one numeric column: numbers
-separated by commas, spaces or new lines, with an optional header
-line. Success JSON: `{"ok":true,"points":N,"window":W,"horizon":H,
-"epochs":E,"val_mae":f,"naive_val_mae":f,"forecast":[...]}` (exactly
-`horizon` finite values, original units); errors use the usual
-`{"ok":false,"error":"..."}` shape. Suggested caps for the export,
-enforced with errors like the others: input ≤ 256 KB, window 1..=512,
-horizon 1..=128, epochs 1..=1000, plus a work budget so a run stays
-in the seconds range.
+`mmte_wasm_forecast(ptr, len, window, horizon, epochs,
+interval_level) -> i32` follows the same memory protocol. Input
+text is one numeric column: numbers separated by commas, spaces
+or new lines, with an optional header line. `interval_level` is
+0 (none) or 80/90/95; any other value is a clear error, never
+clamped. Success JSON: `{"ok":true,"points":N,"window":W,
+"horizon":H,"epochs":E,"val_mae":f,"naive_val_mae":f,
+"forecast":[...],"interval":{"level":90,"calibration_windows":K,
+"lower":[...],"upper":[...]} | null}` (exactly `horizon` finite
+values, original units; `lower[i] <= forecast[i] <= upper[i]`);
+errors use the usual `{"ok":false,"error":"..."}` shape. Caps,
+enforced with errors like the others: input ≤ 256 KB, window
+1..=512, horizon 1..=128, epochs 1..=1000, plus a work budget so
+a run stays in the seconds range. Compatibility: a page calling
+without `interval_level` gets 0 from the JS wasm ABI and
+`interval: null`; this page against an older `.wasm` sees no
+`interval` key and shows an "engine updating" note instead of
+faking bounds in JavaScript. The interval is the engine's
+split-conformal calibration (held-out validation windows at train
+time) — coverage is approximate, not guaranteed.
 
 The trained GPT + tokenizer stay in module state between train and
 generate calls (train once, generate many times; retraining replaces
@@ -122,7 +135,24 @@ uploaded anywhere.
 - **Values → forecast:** one pasted numeric column trains the
   engine's window forecast model (`forecast` module, same as CLI
   `train-forecast`); the page shows the next `horizon` values with
-  held-out validation MAE next to the naive repeat-last baseline.
+  held-out validation MAE next to the naive repeat-last baseline,
+  plus an optional 80/90/95% prediction-interval table
+  (step/forecast/lower/upper, calibration window count shown).
+- **Evaluate block:** CSV results include `evaluate` metrics from
+  the engine's `evaluate` module over all training rows —
+  classification: accuracy, log loss, Brier, macro/weighted F1,
+  ROC/PR AUC (macro, `null`/`n/a` when undefined), calibration
+  ECE, per-class precision/recall/F1/support, confusion matrix;
+  regression: MAE/RMSE/R². `evaluate.scope` is `"training"`:
+  in-sample and optimistic, labelled so on the page.
+- **Evaluate on separate rows:** the trained MLP stays in page
+  state; `mmte_wasm_evaluate_csv` scores a second pasted CSV
+  (same column names, order may differ, extra columns ignored,
+  unknown class = clear error, ≤5,000 rows) with the full
+  evaluate report plus drift (PSI) against the training paste.
+  Basis is `"pasted_eval_rows"`: held-out only if those rows were
+  not in the training paste — the engine cannot check, and the
+  page says so. Cancelling/timing out discards the MLP and GPT.
 - **Text → tiny GPT:** a byte-level BPE tokenizer (64 merges) is
   trained on the pasted text, then the real decoder-only Transformer
   (d_model 32, 2 layers, 4 heads, context 32, ~50k parameters)
@@ -143,10 +173,16 @@ uploaded anywhere.
   restarts the worker and discards the trained GPT. Without Worker
   support the page falls back to blocking main-thread execution.
   Larger/faster training belongs to the native CLI and app.
-- Accuracy/RMSE are measured on the training rows themselves (no
-  held-out split) — they show fit, not generalization. Forecast
-  validation MAE is the exception: it is measured on held-out later
-  values, against the naive baseline shown beside it.
+- Accuracy/RMSE and the Evaluate block are measured on the
+  training rows themselves (no held-out split) — they show fit,
+  not generalization. Forecast validation MAE and interval
+  calibration are the exception: measured on held-out later
+  values/windows, against the naive baseline shown beside it.
+  Interval coverage is approximate (overlapping validation
+  windows + dependent series), never a guarantee.
+- `node web/test-wasm.mjs` smoke-tests the compiled module in
+  Node (exports, intervals, evaluate) through the same protocol
+  the page uses; CI's `wasm` job builds the module and runs it.
 - The GPT memorizes phrases and style from a small paste; it does not
   understand and will produce broken words, especially early. That is
   the honest behavior of a ~50k-parameter model, not a bug.

@@ -28,6 +28,7 @@
   main { max-width: 880px; margin: 0 auto; padding: 20px 16px 56px; }
   h1 { font-size: 1.55rem; line-height: 1.25; margin: 8px 0 6px; }
   h2 { font-size: 1.2rem; margin: 0 0 6px; }
+  h3 { font-size: 1.02rem; margin: 16px 0 4px; }
   p { margin: 6px 0; }
   .muted { color: var(--muted); }
   .topbar { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
@@ -76,6 +77,11 @@
     font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font-size: .92em; }
+  @media (max-width: 480px) {
+    table { min-width: 280px; font-size: .85rem; }
+    th, td { padding: 5px 6px; }
+    .card { padding: 14px; }
+  }
   ul { padding-left: 20px; }
   li { margin: 4px 0; }
 </style>
@@ -116,6 +122,16 @@
     <button id="csv-cancel" class="cancel" type="button" hidden data-i18n="cancel"></button>
     <div class="status" id="csv-status" role="status"></div>
     <div id="csv-result"></div>
+    <h3 data-i18n="evalSeparateH"></h3>
+    <p class="muted" data-i18n="evalSeparateDesc"></p>
+    <p class="status" id="eval-note" role="status" hidden></p>
+    <label for="eval-input" data-i18n="evalLabel"></label>
+    <textarea id="eval-input" spellcheck="false"></textarea>
+    <button id="eval-run" disabled data-i18n="evaluateBtn"></button>
+    <button id="eval-sample" class="secondary" type="button" data-i18n="loadSampleEval"></button>
+    <button id="eval-cancel" class="cancel" type="button" hidden data-i18n="cancel"></button>
+    <div class="status" id="eval-status" role="status"></div>
+    <div id="eval-result"></div>
   </section>
 
   <section class="card" aria-labelledby="gpt-h">
@@ -162,6 +178,13 @@
         <input id="fc-horizon" type="number" value="6" min="1" max="128"></div>
       <div><label for="fc-epochs" data-i18n="epochs"></label>
         <input id="fc-epochs" type="number" value="100" min="1" max="1000"></div>
+      <div><label for="fc-interval" data-i18n="interval"></label>
+        <select id="fc-interval">
+          <option value="0" data-i18n="intervalNone"></option>
+          <option value="80">80%</option>
+          <option value="90" selected>90%</option>
+          <option value="95">95%</option>
+        </select></div>
     </div>
     <button id="fc-train" disabled data-i18n="trainForecast"></button>
     <button id="fc-sample" class="secondary" type="button" data-i18n="loadSampleSeries"></button>
@@ -231,7 +254,7 @@ const STRINGS = {
     generate: "Generate",
     cancel: "Cancel",
     fcH: "3. Forecast the next values",
-    fcDesc: "Paste one numeric column (e.g. daily sales): numbers separated by commas, spaces or new lines, with an optional header line. The engine trains a window model on-device and forecasts the next values. Validation MAE is measured on held-out later values, next to the naive repeat-last baseline.",
+    fcDesc: "Paste one numeric column (e.g. daily sales): numbers separated by commas, spaces or new lines, with an optional header line. The engine trains a window model on-device and forecasts the next values. Validation MAE is measured on held-out later values, next to the naive repeat-last baseline. Optionally add a split-conformal prediction interval (80/90/95%) around each step — approximate coverage, calibrated on held-out windows.",
     fcLabel: "Series values (oldest first)",
     window: "Window (past values)",
     horizon: "Horizon (forecast)",
@@ -244,14 +267,43 @@ const STRINGS = {
     statPoints: "values", statWindow: "window", statHorizon: "horizon",
     statValMae: "validation MAE", statNaiveMae: "naive MAE",
     forecastNext: "Forecast (next {n} values):",
+    interval: "Prediction interval",
+    intervalNone: "None",
+    intervalRange: "{level}% interval (approximate coverage, calibrated on {windows} held-out windows):",
+    intervalUpdating: "Intervals need a newer engine build (this .wasm has no interval support yet) — the point forecast above is real, nothing was faked in JavaScript.",
+    colStep: "step", colPoint: "forecast", colLower: "lower", colUpper: "upper",
+    evalH: "Evaluate (training rows — in-sample, optimistic)",
+    evalNote: "Measured on the rows the model just trained on, so these numbers show fit, not generalization. For an honest estimate use the CLI evaluate command on held-out data.",
+    statLogLoss: "log loss", statBrier: "Brier", statMacroF1: "macro F1",
+    statWeightedF1: "weighted F1", statRocAuc: "ROC AUC (macro)",
+    statPrAuc: "PR AUC (macro)", statEce: "calibration ECE",
+    statMae: "MAE", statR2: "R²",
+    colClass: "class", colPrecision: "precision", colRecall: "recall",
+    colF1: "F1", colSupport: "support",
+    confusionH: "Confusion matrix (rows = actual, columns = predicted):",
+    na: "n/a",
+    evalSeparateH: "Evaluate on separate rows",
+    evalSeparateDesc: "Train the MLP above first, then paste separate rows with the same columns to score them. This is a held-out estimate only if these rows were not in the training paste — the engine cannot check. Pasting the training rows again just shows training fit. Drift (PSI) vs the training paste is included; PSI bands are a heuristic.",
+    evalLabel: "Evaluation CSV (same columns as training)",
+    evaluateBtn: "Evaluate",
+    loadSampleEval: "Load sample held-out rows",
+    evalUpdating: "Evaluate needs a newer engine build (mmte_wasm_evaluate_csv is not in this .wasm yet) — training above still works; nothing was faked in JavaScript.",
+    evalEmpty: "Paste evaluation rows first, or load the sample held-out rows.",
+    evaluating: "Evaluating in a worker… {secs}s",
+    evaluated: "Evaluated {rows} rows in {secs}s (basis: pasted eval rows).",
+    statEvalRows: "eval rows", statMaxPsi: "max drift PSI",
+    driftNote: "Drift vs training paste: max PSI {psi} (heuristic bands: <0.1 stable, <0.25 moderate, ≥0.25 significant).",
+    notesH: "Notes (from the engine, in English):",
+    confusionTooMany: "Confusion matrix omitted in the page for {n} classes (too wide for a phone); per-class metrics above still apply.",
+    intervalFewWindows: "Only {n} calibration windows — widths are coarse (at 95% the width is near the largest validation error). A longer series gives a steadier interval.",
     limitsH: "Honest limits",
     limitCaps: "<b>Demo caps, enforced with errors (never silent truncation):</b> CSV ≤ 256 KB, ≤ 5,000 rows, ≤ 32 features, ≤ 64 classes; text ≤ 64 KB; prompt ≤ 4 KB. Work budgets cap rows×epochs and tokens×epochs so a run stays in the seconds range. Engine error messages are in English.",
     limitWorker: "<b>Web Worker:</b> training and generation run off the UI thread, with a 120-second timeout and a Cancel button. Cancelling (or timing out) restarts the worker and <b>discards the trained GPT</b> — retrain to generate again. Bigger training belongs to the native CLI / app, which train larger models much faster.",
-    limitMetrics: "<b>Metrics are on the training rows themselves</b> (no held-out split), so accuracy/RMSE show fit, not generalization.",
+    limitMetrics: "<b>Metrics are on the training rows themselves</b> (no held-out split), so accuracy/RMSE and the Evaluate block (log loss, Brier, F1, AUC, calibration ECE, confusion matrix; MAE/R² for regression) show fit, not generalization.",
     limitGpt: "<b>The GPT is ~50k parameters</b> learning from at most 64 KB of text. It memorizes; it does not understand, and it will produce broken words and mixed scripts, especially early in training.",
     limitSaved: "<b>Nothing is saved.</b> Reloading the page discards the models. Nothing is uploaded anywhere — there is no server side at all.",
-    limitForecast: "<b>Forecast is a small window model</b> on one pasted column: it can follow level/trend/seasonality in your values, it cannot know outside causes. Compare its validation MAE with the naive baseline before trusting it.",
-    limitWasm: "The <code>.wasm</code> is the whole engine crate (~0.9 MB); the browser exports are a thin shell over the same <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>/<code>forecast</code> modules the CLI uses.",
+    limitForecast: "<b>Forecast is a small window model</b> on one pasted column: it can follow level/trend/seasonality in your values, it cannot know outside causes. Compare its validation MAE with the naive baseline before trusting it. Prediction intervals are split-conformal-style with <b>approximate</b> coverage (overlapping validation windows, dependent series) — a range, not a guarantee.",
+    limitWasm: "The <code>.wasm</code> is the whole engine crate (~1.4 MB); the browser exports are a thin shell over the same <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>/<code>forecast</code> modules the CLI uses.",
     trainingMlp: "Training MLP in a worker… {secs}s",
     trainingGpt: "Training tiny GPT in a worker… {secs}s (tab stays responsive; Cancel stops it)",
     generating: "Generating… {secs}s",
@@ -259,8 +311,8 @@ const STRINGS = {
     trainedGpt: "Trained in {secs}s. Now give it a prompt below and Generate.",
     generated: "Generated {n} tokens.",
     failed: "Failed: {msg}",
-    cancelled: "Cancelled. The worker was restarted, so any trained GPT was discarded — retrain to generate again.",
-    timedOut: "Timed out after {secs}s and the worker was restarted, so any trained GPT was discarded. Try fewer epochs or less data, or use the native CLI/app for bigger runs.",
+    cancelled: "Cancelled. The worker was restarted, so any trained GPT and MLP were discarded — retrain to generate/evaluate again.",
+    timedOut: "Timed out after {secs}s and the worker was restarted, so any trained GPT and MLP were discarded. Try fewer epochs or less data, or use the native CLI/app for bigger runs.",
     restarting: "Restarting worker…",
     statTask: "task", statRows: "rows", statFeatures: "features",
     statClasses: "classes", statTarget: "target", statParams: "params",
@@ -305,7 +357,7 @@ const STRINGS = {
     generate: "ထုတ်လုပ်ရန်",
     cancel: "ရပ်ရန်",
     fcH: "၃။ နောက်တန်ဖိုးတွေကို ခန့်မှန်းရန်",
-    fcDesc: "ကိန်းဂဏန်း column တစ်ခု (ဥပမာ နေ့စဉ် အရောင်း) ကူးထည့်ပါ — ကော်မာ၊ space ဒါမှမဟုတ် ကြောင်းအသစ်နဲ့ ခြားထားတဲ့ ကိန်းဂဏန်းတွေ၊ header ကြောင်း ပါချင်လည်း ရပါတယ်။ Engine က window model ကို ဒီ device ပေါ်မှာပဲ train ပြီး နောက်တန်ဖိုးတွေကို ခန့်မှန်းပေးပါတယ်။ Validation MAE ကို နောက်ပိုင်း တန်ဖိုးတွေနဲ့ တိုင်းပြီး naive repeat-last baseline နဲ့ ယှဉ်ပြထားပါတယ်။",
+    fcDesc: "ကိန်းဂဏန်း column တစ်ခု (ဥပမာ နေ့စဉ် အရောင်း) ကူးထည့်ပါ — ကော်မာ၊ space ဒါမှမဟုတ် ကြောင်းအသစ်နဲ့ ခြားထားတဲ့ ကိန်းဂဏန်းတွေ၊ header ကြောင်း ပါချင်လည်း ရပါတယ်။ Engine က window model ကို ဒီ device ပေါ်မှာပဲ train ပြီး နောက်တန်ဖိုးတွေကို ခန့်မှန်းပေးပါတယ်။ Validation MAE ကို နောက်ပိုင်း တန်ဖိုးတွေနဲ့ တိုင်းပြီး naive repeat-last baseline နဲ့ ယှဉ်ပြထားပါတယ်။ အဆင့်တိုင်းအတွက် split-conformal prediction interval (80/90/95%) လည်း ထည့်နိုင်ပါတယ် — coverage က အနီးစပ်ဆုံးပဲ ဖြစ်ပြီး held-out window တွေနဲ့ calibrate လုပ်ထားတာပါ။",
     fcLabel: "Series တန်ဖိုးများ (အဟောင်းကနေ အသစ်)",
     window: "Window (အတိတ် တန်ဖိုးများ)",
     horizon: "Horizon (ခန့်မှန်းမည့် အရေအတွက်)",
@@ -318,14 +370,43 @@ const STRINGS = {
     statPoints: "တန်ဖိုးများ", statWindow: "window", statHorizon: "horizon",
     statValMae: "validation MAE", statNaiveMae: "naive MAE",
     forecastNext: "ခန့်မှန်းချက် (နောက် တန်ဖိုး {n} ခု):",
+    interval: "Prediction interval (ခန့်မှန်းအပိုင်းအခြား)",
+    intervalNone: "မထည့်ပါ",
+    intervalRange: "{level}% interval (coverage က အနီးစပ်ဆုံးပဲ၊ held-out window {windows} ခုနဲ့ calibrate လုပ်ထားတာ):",
+    intervalUpdating: "Interval အတွက် engine build အသစ် လိုပါတယ် (ဒီ .wasm မှာ interval support မပါသေးပါ) — အပေါ်က point forecast ကတော့ အစစ်ပါ၊ JavaScript နဲ့ အတု မလုပ်ထားပါဘူး။",
+    colStep: "အဆင့်", colPoint: "ခန့်မှန်း", colLower: "အနိမ့်ဆုံး", colUpper: "အမြင့်ဆုံး",
+    evalH: "Evaluate (training rows ပေါ်မှာ — in-sample, optimistic ဖြစ်ပါတယ်)",
+    evalNote: "Model train လုပ်ထားတဲ့ rows တွေပေါ်မှာပဲ တိုင်းတာမို့ ဒီကိန်းဂဏန်းတွေက fit ကိုပဲ ပြပြီး generalization ကို မပြပါဘူး။ ရိုးသားတဲ့ ခန့်မှန်းချက်အတွက် held-out data နဲ့ CLI evaluate command ကို သုံးပါ။",
+    statLogLoss: "log loss", statBrier: "Brier", statMacroF1: "macro F1",
+    statWeightedF1: "weighted F1", statRocAuc: "ROC AUC (macro)",
+    statPrAuc: "PR AUC (macro)", statEce: "calibration ECE",
+    statMae: "MAE", statR2: "R²",
+    colClass: "class", colPrecision: "precision", colRecall: "recall",
+    colF1: "F1", colSupport: "support",
+    confusionH: "Confusion matrix (row = အမှန်, column = ခန့်မှန်း):",
+    na: "n/a",
+    evalSeparateH: "Evaluate on separate rows",
+    evalSeparateDesc: "Train the MLP above first, then paste separate rows with the same columns to score them. This is a held-out estimate only if these rows were not in the training paste — the engine cannot check. Pasting the training rows again just shows training fit. Drift (PSI) vs the training paste is included; PSI bands are a heuristic.",
+    evalLabel: "Evaluation CSV (same columns as training)",
+    evaluateBtn: "Evaluate",
+    loadSampleEval: "Load sample held-out rows",
+    evalUpdating: "Evaluate needs a newer engine build (mmte_wasm_evaluate_csv is not in this .wasm yet) — training above still works; nothing was faked in JavaScript.",
+    evalEmpty: "Paste evaluation rows first, or load the sample held-out rows.",
+    evaluating: "Evaluating in a worker… {secs}s",
+    evaluated: "Evaluated {rows} rows in {secs}s (basis: pasted eval rows).",
+    statEvalRows: "eval rows", statMaxPsi: "max drift PSI",
+    driftNote: "Drift vs training paste: max PSI {psi} (heuristic bands: <0.1 stable, <0.25 moderate, ≥0.25 significant).",
+    notesH: "Notes (from the engine, in English):",
+    confusionTooMany: "Confusion matrix omitted in the page for {n} classes (too wide for a phone); per-class metrics above still apply.",
+    intervalFewWindows: "Only {n} calibration windows — widths are coarse (at 95% the width is near the largest validation error). A longer series gives a steadier interval.",
     limitsH: "ရိုးသားစွာ ပြောရရင် ကန့်သတ်ချက်များ",
     limitCaps: "<b>Demo ကန့်သတ်ချက်များ၊ ကျော်ရင် error ပြပါတယ် (တိတ်တိတ် ဖြတ်ချတာ မရှိပါ):</b> CSV ≤ 256 KB, ≤ 5,000 rows, ≤ 32 features, ≤ 64 classes; စာသား ≤ 64 KB; prompt ≤ 4 KB။ တစ်ခါ run ရင် စက္ကန့်ပိုင်းအတွင်း ပြီးအောင် rows×epochs နဲ့ tokens×epochs ကိုလည်း ကန့်သတ်ထားပါတယ်။ Engine error စာတွေကတော့ English လိုပဲ ပြပါမယ်။",
     limitWorker: "<b>Web Worker:</b> training နဲ့ generation ကို UI thread အပြင်မှာ လုပ်ပါတယ်၊ ၁၂၀ စက္ကန့် timeout နဲ့ Cancel ခလုတ် ပါပါတယ်။ Cancel လုပ်ရင် (ဒါမှမဟုတ် timeout ဖြစ်ရင်) worker ကို ပြန်စရတာမို့ <b>train ထားတဲ့ GPT ပျက်သွားပါမယ်</b> — generate ပြန်လုပ်ချင်ရင် ပြန် train ရပါမယ်။ ပိုကြီးတဲ့ training အတွက် native CLI / app က model အကြီးတွေကို အများကြီး ပိုမြန်မြန် train နိုင်ပါတယ်။",
-    limitMetrics: "<b>တိုင်းတာချက်တွေက train လုပ်တဲ့ rows တွေပေါ်မှာပဲ</b> တိုင်းတာပါ (held-out split မပါ)၊ ဒါကြောင့် accuracy/RMSE က fit ကိုပဲ ပြပြီး generalization ကို မပြပါဘူး။",
+    limitMetrics: "<b>တိုင်းတာချက်တွေက train လုပ်တဲ့ rows တွေပေါ်မှာပဲ</b> တိုင်းတာပါ (held-out split မပါ)၊ ဒါကြောင့် accuracy/RMSE နဲ့ Evaluate block (log loss, Brier, F1, AUC, calibration ECE, confusion matrix; regression အတွက် MAE/R²) က fit ကိုပဲ ပြပြီး generalization ကို မပြပါဘူး။",
     limitGpt: "<b>GPT က parameter ~50k ပဲ</b> ရှိပြီး စာသား အများဆုံး 64 KB ကနေပဲ သင်ယူပါတယ်။ မှတ်မိတာပဲ လုပ်နိုင်ပြီး နားလည်တာ မဟုတ်ပါဘူး၊ အထူးသဖြင့် training အစပိုင်းမှာ စကားလုံးပျက်တွေ၊ script ရောတာတွေ ထွက်လာပါမယ်။",
     limitSaved: "<b>ဘာမှ သိမ်းမထားပါဘူး။</b> Page ကို reload လုပ်ရင် model အားလုံး ပျက်သွားပါမယ်။ ဘယ်ကိုမှ upload မလုပ်ပါဘူး — server side ကိုက မရှိတာပါ။",
-    limitForecast: "<b>Forecast က ကူးထည့်တဲ့ column တစ်ခုပေါ်က window model အသေးစားပါ</b> — တန်ဖိုးတွေထဲက level/trend/seasonality ကို လိုက်နိုင်ပေမယ့် အပြင် အကြောင်းရင်းတွေကို မသိနိုင်ပါဘူး။ မယုံခင် validation MAE ကို naive baseline နဲ့ ယှဉ်ကြည့်ပါ။",
-    limitWasm: "<code>.wasm</code> က engine crate တစ်ခုလုံး (~0.9 MB) ပါ။ Browser export တွေက CLI သုံးတဲ့ <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>/<code>forecast</code> module တွေပေါ်က အလွှာပါးပါးလေးပဲ ဖြစ်ပါတယ်။",
+    limitForecast: "<b>Forecast က ကူးထည့်တဲ့ column တစ်ခုပေါ်က window model အသေးစားပါ</b> — တန်ဖိုးတွေထဲက level/trend/seasonality ကို လိုက်နိုင်ပေမယ့် အပြင် အကြောင်းရင်းတွေကို မသိနိုင်ပါဘူး။ မယုံခင် validation MAE ကို naive baseline နဲ့ ယှဉ်ကြည့်ပါ။ Prediction interval တွေက split-conformal ပုံစံဖြစ်ပြီး coverage က <b>အနီးစပ်ဆုံးပဲ</b> ဖြစ်ပါတယ် — အာမခံချက် မဟုတ်ဘဲ အပိုင်းအခြား တစ်ခုပါ။",
+    limitWasm: "<code>.wasm</code> က engine crate တစ်ခုလုံး (~1.4 MB) ပါ။ Browser export တွေက CLI သုံးတဲ့ <code>nn</code>/<code>train</code>/<code>gpt</code>/<code>tokenizer</code>/<code>forecast</code> module တွေပေါ်က အလွှာပါးပါးလေးပဲ ဖြစ်ပါတယ်။",
     trainingMlp: "Worker ထဲမှာ MLP train လုပ်နေပါတယ်… {secs} စက္ကန့်",
     trainingGpt: "Worker ထဲမှာ GPT အသေးစား train လုပ်နေပါတယ်… {secs} စက္ကန့် (tab ဆက်သုံးလို့ ရပါတယ်၊ ရပ်ချင်ရင် Cancel နှိပ်ပါ)",
     generating: "ထုတ်လုပ်နေပါတယ်… {secs} စက္ကန့်",
@@ -333,8 +414,8 @@ const STRINGS = {
     trainedGpt: "{secs} စက္ကန့်အတွင်း train ပြီးပါပြီ။ အောက်မှာ prompt ပေးပြီး Generate နှိပ်ပါ။",
     generated: "Token {n} ခု ထုတ်လုပ်ပြီးပါပြီ။",
     failed: "မအောင်မြင်ပါ: {msg}",
-    cancelled: "ရပ်လိုက်ပါပြီ။ Worker ကို ပြန်စလိုက်တာမို့ train ထားတဲ့ GPT ရှိရင် ပျက်သွားပါပြီ — generate ပြန်လုပ်ချင်ရင် ပြန် train ပါ။",
-    timedOut: "{secs} စက္ကန့် ကျော်သွားလို့ worker ကို ပြန်စလိုက်ပါပြီ၊ train ထားတဲ့ GPT ရှိရင် ပျက်သွားပါပြီ။ Epoch လျှော့တာ၊ ဒေတာ လျှော့တာ လုပ်ကြည့်ပါ၊ ဒါမှမဟုတ် ပိုကြီးတဲ့ run အတွက် native CLI/app ကို သုံးပါ။",
+    cancelled: "ရပ်လိုက်ပါပြီ။ Worker ကို ပြန်စလိုက်တာမို့ train ထားတဲ့ GPT နဲ့ MLP ရှိရင် ပျက်သွားပါပြီ — generate/evaluate ပြန်လုပ်ချင်ရင် ပြန် train ပါ။",
+    timedOut: "{secs} စက္ကန့် ကျော်သွားလို့ worker ကို ပြန်စလိုက်ပါပြီ၊ train ထားတဲ့ GPT နဲ့ MLP ရှိရင် ပျက်သွားပါပြီ။ Epoch လျှော့တာ၊ ဒေတာ လျှော့တာ လုပ်ကြည့်ပါ၊ ဒါမှမဟုတ် ပိုကြီးတဲ့ run အတွက် native CLI/app ကို သုံးပါ။",
     restarting: "Worker ကို ပြန်စနေပါတယ်…",
     statTask: "အမျိုးအစား", statRows: "rows", statFeatures: "features",
     statClasses: "classes", statTarget: "target", statParams: "params",
@@ -367,8 +448,8 @@ let fallbackEx = null;      // main-thread exports if no Worker
 let busy = false;
 let currentOp = null;       // {reject, timer} for cancel/timeout
 let respawnPromise = null;  // resolves when a fresh worker is ready
-const last = { csv: null, gpt: null, gen: null, fc: null }; // {r, secs}
-const statusState = { csv: null, gpt: null, gen: null, fc: null }; // {kind, key, vars} | {kind, raw}
+const last = { csv: null, gpt: null, gen: null, fc: null, eval: null }; // {r, secs}
+const statusState = { csv: null, gpt: null, gen: null, fc: null, eval: null }; // {kind, key, vars} | {kind, raw}
 
 // ---- worker body (serialized with toString; must be self-contained) ----
 function workerMain() {
@@ -557,10 +638,25 @@ function updateForecastAvailability() {
     note.textContent = t("fcUpdating");
   }
 }
+function hasEvaluateExport() {
+  return !!(engineInfo && Array.isArray(engineInfo.exports) &&
+    engineInfo.exports.includes("mmte_wasm_evaluate_csv"));
+}
+function updateEvaluateAvailability() {
+  const note = $("eval-note");
+  if (!engineInfo || hasEvaluateExport()) {
+    note.hidden = true;
+    note.textContent = "";
+  } else {
+    note.hidden = false;
+    note.textContent = t("evalUpdating");
+  }
+}
 function setButtonsEnabled(on) {
   for (const id of ["csv-train", "gpt-train", "gen-run"]) $(id).disabled = !on;
-  // Forecast additionally needs the export in this .wasm build.
+  // Forecast/evaluate additionally need their export in this .wasm.
   $("fc-train").disabled = !on || !hasForecastExport();
+  $("eval-run").disabled = !on || !hasEvaluateExport();
 }
 function setStatus(section, kind, key, vars) {
   statusState[section] = { kind, key, vars };
@@ -588,6 +684,7 @@ function renderEngineInfo() {
     context: engineInfo.gpt.context,
   }) + " " + t(fallbackEx ? "fallbackNote" : "workerNote");
   updateForecastAvailability();
+  updateEvaluateAvailability();
 }
 
 function lossChart(history) {
@@ -632,7 +729,57 @@ function renderCsv() {
         r.task === "classification" ? `<th>${esc(t("colProbabilities"))}</th>` : ""}</tr>
       ${rows}
     </table></div>
-    <p class="muted">${esc(t("firstRowsNote", { n: r.predictions.length }))}</p>`;
+    <p class="muted">${esc(t("firstRowsNote", { n: r.predictions.length }))}</p>
+    ${renderEvaluate(r)}`;
+}
+function fmtMetric(v) {
+  return (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(4) : t("na");
+}
+function renderEvaluate(r) {
+  const ev = r.evaluate;
+  if (!ev) return ""; // older .wasm without the evaluate block
+  let stats, extra = "";
+  if (r.task === "classification") {
+    stats = [
+      ["statAccuracy", (ev.accuracy * 100).toFixed(1) + "%"],
+      ["statLogLoss", fmtMetric(ev.log_loss)],
+      ["statBrier", fmtMetric(ev.brier)],
+      ["statMacroF1", fmtMetric(ev.macro_f1)],
+      ["statWeightedF1", fmtMetric(ev.weighted_f1)],
+      ["statRocAuc", fmtMetric(ev.roc_auc_macro_ovr)],
+      ["statPrAuc", fmtMetric(ev.pr_auc_macro_ovr)],
+      ["statEce", fmtMetric(ev.calibration_ece)],
+    ];
+    if (Array.isArray(ev.per_class)) {
+      const pcRows = ev.per_class.map(c =>
+        `<tr><td>${esc(c.name)}</td><td>${fmtMetric(c.precision)}</td>` +
+        `<td>${fmtMetric(c.recall)}</td><td>${fmtMetric(c.f1)}</td>` +
+        `<td>${c.support}</td></tr>`).join("");
+      extra += `<div class="table-wrap"><table>
+        <tr><th>${esc(t("colClass"))}</th><th>${esc(t("colPrecision"))}</th>
+        <th>${esc(t("colRecall"))}</th><th>${esc(t("colF1"))}</th>
+        <th>${esc(t("colSupport"))}</th></tr>${pcRows}</table></div>`;
+    }
+    if (Array.isArray(ev.confusion) && r.classes) {
+      const head = r.classes.map(c => `<th>${esc(c)}</th>`).join("");
+      const cRows = ev.confusion.map((row, i) =>
+        `<tr><th>${esc(r.classes[i] || i)}</th>` +
+        row.map(v => `<td>${v}</td>`).join("") + "</tr>").join("");
+      extra += `<p class="muted">${esc(t("confusionH"))}</p>
+        <div class="table-wrap"><table><tr><th></th>${head}</tr>${cRows}</table></div>`;
+    }
+  } else {
+    stats = [
+      ["statMae", fmtMetric(ev.mae)],
+      ["statRmse", fmtMetric(ev.rmse)],
+      ["statR2", fmtMetric(ev.r2)],
+    ];
+  }
+  const statHtml = stats.map(([k, v]) =>
+    `<span>${esc(t(k))} <b>${esc(v)}</b></span>`).join("");
+  return `<h3>${esc(t("evalH"))}</h3>
+    <div class="stats">${statHtml}</div>${extra}
+    <p class="muted">${esc(t("evalNote"))}</p>`;
 }
 function renderGpt() {
   if (!last.gpt) return;
@@ -658,6 +805,28 @@ function renderFc() {
   if (!last.fc) return;
   const r = last.fc.r;
   const lines = r.forecast.map((v, i) => `${i + 1}. ${Number(v).toFixed(4)}`);
+  let intervalHtml = "";
+  if (r.interval && Array.isArray(r.interval.lower) &&
+      Array.isArray(r.interval.upper)) {
+    const iRows = r.forecast.map((v, i) =>
+      `<tr><td>${i + 1}</td><td>${Number(v).toFixed(4)}</td>` +
+      `<td>${Number(r.interval.lower[i]).toFixed(4)}</td>` +
+      `<td>${Number(r.interval.upper[i]).toFixed(4)}</td></tr>`).join("");
+    intervalHtml = `<p class="muted">${esc(t("intervalRange", {
+        level: r.interval.level,
+        windows: r.interval.calibration_windows }))}</p>` +
+      (r.interval.calibration_windows < 20
+        ? `<p class="status error">${esc(t("intervalFewWindows",
+            { n: r.interval.calibration_windows }))}</p>`
+        : "") + `
+      <div class="table-wrap"><table>
+      <tr><th>${esc(t("colStep"))}</th><th>${esc(t("colPoint"))}</th>
+      <th>${esc(t("colLower"))}</th><th>${esc(t("colUpper"))}</th></tr>
+      ${iRows}</table></div>`;
+  } else if (last.fc.intervalWanted && !("interval" in r)) {
+    // Newer page, older .wasm: say so, never fake bounds in JS.
+    intervalHtml = `<p class="status error">${esc(t("intervalUpdating"))}</p>`;
+  }
   $("fc-result").innerHTML = `
     <div class="stats">
       <span>${esc(t("statPoints"))} <b>${r.points}</b></span>
@@ -666,7 +835,72 @@ function renderFc() {
       <span>${esc(t("statValMae"))} <b>${r.val_mae}</b></span>
       <span>${esc(t("statNaiveMae"))} <b>${r.naive_val_mae}</b></span>
     </div>
-    <div class="output">${esc(t("forecastNext", { n: r.forecast.length }))}\n${esc(lines.join("\n"))}</div>`;
+    <div class="output">${esc(t("forecastNext", { n: r.forecast.length }))}\n${esc(lines.join("\n"))}</div>
+    ${intervalHtml}`;
+}
+
+function renderEval() {
+  if (!last.eval) return;
+  const r = last.eval.r;
+  let stats, extra = "";
+  if (r.classification) {
+    const c = r.classification;
+    stats = [
+      ["statEvalRows", r.rows],
+      ["statAccuracy", (c.accuracy * 100).toFixed(1) + "%"],
+      ["statLogLoss", fmtMetric(c.log_loss)],
+      ["statBrier", fmtMetric(c.brier_score)],
+      ["statMacroF1", fmtMetric(c.macro_avg && c.macro_avg.f1)],
+      ["statRocAuc", fmtMetric(c.roc_auc_macro_ovr)],
+      ["statPrAuc", fmtMetric(c.pr_auc_macro_ovr)],
+      ["statEce", fmtMetric(c.calibration && c.calibration.ece)],
+    ];
+    if (Array.isArray(c.per_class)) {
+      const pcRows = c.per_class.map(x =>
+        `<tr><td>${esc(x.name)}</td><td>${fmtMetric(x.precision)}</td>` +
+        `<td>${fmtMetric(x.recall)}</td><td>${fmtMetric(x.f1)}</td>` +
+        `<td>${x.support}</td></tr>`).join("");
+      extra += `<div class="table-wrap"><table>
+        <tr><th>${esc(t("colClass"))}</th><th>${esc(t("colPrecision"))}</th>
+        <th>${esc(t("colRecall"))}</th><th>${esc(t("colF1"))}</th>
+        <th>${esc(t("colSupport"))}</th></tr>${pcRows}</table></div>`;
+    }
+    if (Array.isArray(c.confusion_matrix) && c.class_names) {
+      if (c.class_names.length <= 16) {
+        const head = c.class_names.map(x => `<th>${esc(x)}</th>`).join("");
+        const cRows = c.confusion_matrix.map((row, i) =>
+          `<tr><th>${esc(c.class_names[i] || i)}</th>` +
+          row.map(v => `<td>${v}</td>`).join("") + "</tr>").join("");
+        extra += `<p class="muted">${esc(t("confusionH"))}</p>
+          <div class="table-wrap"><table><tr><th></th>${head}</tr>${cRows}</table></div>`;
+      } else {
+        extra += `<p class="muted">${esc(t("confusionTooMany",
+          { n: c.class_names.length }))}</p>`;
+      }
+    }
+  } else if (r.regression) {
+    stats = [
+      ["statEvalRows", r.rows],
+      ["statMae", fmtMetric(r.regression.mae)],
+      ["statRmse", fmtMetric(r.regression.rmse)],
+      ["statR2", fmtMetric(r.regression.r2)],
+    ];
+  } else {
+    stats = [["statEvalRows", r.rows]];
+  }
+  if (r.drift && typeof r.drift.max_psi === "number") {
+    stats.push(["statMaxPsi", fmtMetric(r.drift.max_psi)]);
+    extra += `<p class="muted">${esc(t("driftNote",
+      { psi: fmtMetric(r.drift.max_psi) }))}</p>`;
+  }
+  if (Array.isArray(r.notes) && r.notes.length) {
+    extra += `<p class="muted">${esc(t("notesH"))}</p><ul>` +
+      r.notes.map(n => `<li>${esc(n)}</li>`).join("") + "</ul>";
+  }
+  const statHtml = stats.map(([k, v]) =>
+    `<span>${esc(t(k))} <b>${esc(v)}</b></span>`).join("");
+  $("eval-result").innerHTML =
+    `<div class="stats">${statHtml}</div>${extra}`;
 }
 
 function applyLang() {
@@ -677,9 +911,10 @@ function applyLang() {
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-html]").forEach(el => { el.innerHTML = t(el.dataset.i18nHtml); });
   renderEngineInfo();
-  for (const s of ["csv", "gpt", "gen", "fc"]) renderStatus(s);
-  renderCsv(); renderGpt(); renderGen(); renderFc();
+  for (const s of ["csv", "gpt", "gen", "fc", "eval"]) renderStatus(s);
+  renderCsv(); renderGpt(); renderGen(); renderFc(); renderEval();
   updateForecastAvailability();
+  updateEvaluateAvailability();
 }
 $("lang-en").addEventListener("click", () => { lang = "en"; applyLang(); });
 $("lang-my").addEventListener("click", () => { lang = "my"; applyLang(); });
@@ -722,7 +957,7 @@ async function runTask(section, busyKey, work) {
     setButtonsEnabled(!!(worker || fallbackEx));
   }
 }
-for (const section of ["csv", "gpt", "gen", "fc"]) {
+for (const section of ["csv", "gpt", "gen", "fc", "eval"]) {
   $(section + "-cancel").addEventListener("click", () => {
     if (currentOp) currentOp.cancel();
   });
@@ -807,16 +1042,55 @@ $("gen-run").addEventListener("click", () => {
   });
 });
 
+// ---- Evaluate on separate rows ----
+// Sample held-out rows for the sample CSV model: same centers,
+// different seed, so they are genuinely not the training rows.
+function sampleEvalCsv() {
+  let seed = 1234;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const centers = [[-2, -2, "alpha"], [2, -1, "beta"], [0, 2.5, "gamma"]];
+  let out = "x1,x2,label\n";
+  for (let i = 0; i < 60; i++) {
+    const c = centers[i % 3];
+    out += `${(c[0] + rnd() - 0.5).toFixed(3)},${(c[1] + rnd() - 0.5).toFixed(3)},${c[2]}\n`;
+  }
+  return out;
+}
+$("eval-sample").addEventListener("click", () => { $("eval-input").value = sampleEvalCsv(); });
+
+$("eval-run").addEventListener("click", () => {
+  if (!$("eval-input").value.trim()) {
+    setStatus("eval", "error", "evalEmpty");
+    return;
+  }
+  runTask("eval", "evaluating", async (_elapsed, t0) => {
+    const r = await runOp("mmte_wasm_evaluate_csv", $("eval-input").value, [0]);
+    const secs = ((performance.now() - t0) / 1000).toFixed(2);
+    if (!r.ok) {
+      if (r.code === "missing_export") setStatus("eval", "error", "evalUpdating");
+      else setRawStatus("eval", "error", r.error); // engine errors are English
+      last.eval = null; $("eval-result").innerHTML = "";
+      return;
+    }
+    last.eval = { r, secs };
+    setStatus("eval", "ok", "evaluated", { rows: r.rows, secs });
+    renderEval();
+  });
+});
+
 // ---- Forecast ----
-// Contract (integrator adds the export to src/wasm.rs):
-//   mmte_wasm_forecast(ptr, len, window, horizon, epochs) -> i32
+// Contract (src/wasm.rs):
+//   mmte_wasm_forecast(ptr, len, window, horizon, epochs,
+//                      interval_level) -> i32
 // Input text: one numeric column — numbers separated by commas,
-// spaces or new lines, optional header line. Success JSON:
-// {ok, points, window, horizon, epochs, val_mae, naive_val_mae,
-//  forecast:[...]}. Until the export exists in the .wasm, the
-// button stays disabled with the "engine updating" note above
-// and a missing_export reply maps to the same message — the
-// forecast is never computed in JavaScript.
+// spaces or new lines, optional header line. interval_level is
+// 0 (none) or 80/90/95. Success JSON: {ok, points, window,
+// horizon, epochs, val_mae, naive_val_mae, forecast:[...],
+// interval:{level, calibration_windows, lower, upper} | null}.
+// An older .wasm without the export keeps the button disabled
+// with the "engine updating" note; an older .wasm with forecast
+// but no interval support returns no `interval` key and the page
+// says so. Forecasts/intervals are never computed in JavaScript.
 const SAMPLE_SERIES =
   "12, 15, 14, 18, 22, 30, 26, 13, 16, 15, 19, 23, 31, 27, " +
   "14, 17, 16, 20, 24, 32, 28, 15, 18, 17, 21, 25, 33, 29, " +
@@ -831,10 +1105,12 @@ $("fc-train").addEventListener("click", () => {
     return;
   }
   runTask("fc", "trainingForecast", async (_elapsed, t0) => {
+    const intervalLevel = Number($("fc-interval").value) || 0;
     const r = await runOp("mmte_wasm_forecast", $("fc-input").value, [
       Number($("fc-window").value) || 24,
       Number($("fc-horizon").value) || 6,
-      Number($("fc-epochs").value) || 100]);
+      Number($("fc-epochs").value) || 100,
+      intervalLevel]);
     const secs = ((performance.now() - t0) / 1000).toFixed(2);
     if (!r.ok) {
       if (r.code === "missing_export") setStatus("fc", "error", "fcUpdating");
@@ -848,7 +1124,7 @@ $("fc-train").addEventListener("click", () => {
       last.fc = null; $("fc-result").innerHTML = "";
       return;
     }
-    last.fc = { r, secs };
+    last.fc = { r, secs, intervalWanted: intervalLevel > 0 };
     setStatus("fc", "ok", "trainedForecast", { secs });
     renderFc();
   });

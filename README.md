@@ -13,10 +13,11 @@ Train small models on your own data, on your own machine:
 - **Tiny GPT or tiny llama** (Transformer) from text or Q&A pairs,
   byte-level BPE tokenizer — any UTF-8, including Myanmar. The
   `--arch llama` mode trains natively in the llama.cpp `llama` GGUF
-  architecture (RMSNorm, RoPE, SwiGLU) — verified in CI: a real
-  llama.cpp (master, CPU) build loads and runs our llama GGUF
-  (`llama-cpp-verify` job). Tiny models; see the tokenizer caveat
-  in `docs/en/09-llama-gguf.md`
+  architecture (RMSNorm, RoPE, SwiGLU) — verified against a real
+  llama.cpp (master, CPU) build, which loads and runs our llama
+  GGUF (run on the v1.3 tree; not a live CI gate today — see
+  `docs/en/22-community-ios-wasm-intervals.md`). Tiny models; see
+  the tokenizer caveat in `docs/en/09-llama-gguf.md`
 - **Hyperparameter search** — `tune` grid/random over lr × hidden width ×
   epochs with held-out validation, best retrained on all rows
 - **Cross-validation + ensembles** — `cv` k-fold mean ± std (stratified),
@@ -39,13 +40,14 @@ Train small models on your own data, on your own machine:
   horizon), optional future exogenous inputs (`--future-exog`, MLP + GRU),
   split-conformal prediction intervals (`--interval 80|90|95`), honest
   naive-baseline metrics (`train-forecast` / `predict-forecast`)
-- **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold added,
-  device-unverified) with a Train page and a Bot page; models move freely
-  between app and CLI
+- **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold with
+  Rust static-link wiring, device-unverified) with a Train page and a Bot
+  page; models move freely between app and CLI
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
-  in the browser, own JS glue, nothing uploaded
+  in the browser, forecast prediction intervals (80/90/95%) and an
+  in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v2.2.0** · App **1.19.0** · MIT license
+Engine **v2.3.0** · App **1.20.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -199,6 +201,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 19. [Calibration, distill, active](docs/en/19-calibration-distill-active.md) · [Calibration](docs/my/19-calibration-distill-active.md)
 20. [Forecast intervals, future exogenous, app Evaluate](docs/en/20-forecast-intervals-exog-evaluate.md) · [Forecast interval](docs/my/20-forecast-intervals-exog-evaluate.md)
 21. [GRU future exogenous, held-out Evaluate, sampling controls, UI polish](docs/en/21-gru-exog-heldout-sampling-ui.md) · [GRU exog, held-out Evaluate](docs/my/21-gru-exog-heldout-sampling-ui.md)
+22. [Community files, iOS FFI linking, WASM intervals + evaluate](docs/en/22-community-ios-wasm-intervals.md) · [Community, iOS, WASM](docs/my/22-community-ios-wasm-intervals.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 
@@ -208,8 +211,9 @@ Release history: [CHANGELOG.md](CHANGELOG.md)
   `mmte-gpt` / `mmte-cnn` / `mmte-audio` / `mmte-forecast`): llama.cpp and other GGUF runners will **not**
   run these files — this engine reads and writes them, and we do not
   claim llama.cpp compatibility for them. Only models trained with
-  `--arch llama` are llama-architecture GGUF; those are verified in CI
-  against a real llama.cpp build. Why mmte-gpt conversion is not
+  `--arch llama` are llama-architecture GGUF; those were verified
+  against a real llama.cpp build on the v1.3 tree (not a live CI
+  gate today — chapter 22). Why mmte-gpt conversion is not
   possible: `docs/en/09-llama-gguf.md`.
 - **The GPT is tiny** (default ~170k parameters, CPU): it memorizes /
   pattern-matches your data for learning and small personal datasets.
@@ -241,8 +245,21 @@ examples/       sample.csv / sample.jsonl / sample.txt / qa.jsonl
 app/            Flutter app (Train page + Bot page, model library)
 scripts/        build-ffi.sh — native library for the Flutter app
 tests/          gradient checks, training, formats, CLI end-to-end
-.github/        CI matrix (Windows/macOS/Linux + Flutter + Android), releases
+.github/        CI (Rust matrix + Flutter + Android + WASM + iOS), releases,
+                issue/PR/discussion templates
 ```
+
+## Community
+
+English and Myanmar are both welcome.
+
+- Questions: GitHub Discussions → Q&A; ideas and show-and-tell there too
+- Bugs: issue templates (bug / feature / docs-translation)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) (project rules:
+  std-only core, offline, honest limits, docs in both languages)
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) ·
+  [SECURITY.md](SECURITY.md) (private reports only) ·
+  [SUPPORT.md](SUPPORT.md)
 
 ## License
 

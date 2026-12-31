@@ -4,6 +4,65 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.3.0 — 2026-12-31
+
+Community files + iOS FFI static linking + WASM forecast
+intervals and Evaluate block + CI `wasm`/`ios` jobs.
+Engine 2.3.0, app 1.20.0.
+
+- Community: `CONTRIBUTING.md` (project rules: std-only core,
+  offline, no API key, honest limits, docs EN+MY; MIT inbound =
+  outbound, no CLA/DCO), `CODE_OF_CONDUCT.md` (EN + Myanmar
+  summary; no published private email, so GitHub abuse reporting
+  or a detail-free issue), `SECURITY.md` (latest release only,
+  GitHub private vulnerability reporting, no SLA, documented
+  non-issues), `SUPPORT.md`, issue templates (bug / feature /
+  docs-translation + config with Discussions/security contact
+  links), PR template, discussion category forms (`q-a`,
+  `ideas`, `show-and-tell`), and a pinned-welcome draft at
+  `docs/community/discussions-welcome.md`. Owner steps remain:
+  enable Discussions + categories, enable private vulnerability
+  reporting, create template labels. No `FUNDING.yml` (no sponsor
+  route decided).
+- iOS FFI linking: Dart now looks up `mmte_*` symbols via
+  `DynamicLibrary.process()` on iOS (the old `.dylib` dlopen
+  candidate could never load); Runner gains a "Stage Rust engine
+  (iOS)" script phase + `OTHER_LDFLAGS -force_load` of the staged
+  static library with `-Wl,-exported_symbol` for all 24 `mmte_*`
+  exports (dlsym visibility; stub archive + pure-Dart fallback
+  when not staged, so builds never break);
+  `scripts/build-ios-ffi.sh`
+  verify checks required symbols, new `xcframework` mode. Still
+  **unverified on a Mac/device**; CI `ios` job
+  (continue-on-error until first green) stages, builds the
+  simulator app, and `nm`-checks symbols in Runner.
+- WASM demo: forecast prediction intervals — selector
+  None/80/90/95%, `mmte_wasm_forecast` gains `interval_level`
+  (0/80/90/95, other values a clear error) returning
+  `interval {level, calibration_windows, lower, upper} | null`,
+  split-conformal bounds with approximate coverage stated EN+MY
+  (few-calibration-windows warning under 20); old page/old
+  `.wasm` combinations degrade honestly, bounds are never faked
+  in JS. CSV results gain an in-sample `evaluate` block (log
+  loss, Brier, macro/weighted F1, ROC/PR AUC, calibration ECE,
+  per-class P/R/F1, confusion matrix; regression MAE/RMSE/R²;
+  `evaluate.scope: "training"`), and the trained MLP is kept in
+  page state for **Evaluate on separate rows**
+  (`mmte_wasm_evaluate_csv`): same-column second paste, full
+  metrics + drift PSI vs the training paste, basis
+  `"pasted_eval_rows"` (held-out only if the rows really are —
+  engine cannot check). `web/test-wasm.mjs` Node smoke test +
+  native `src/wasm.rs` unit tests; CI `wasm` job builds + runs
+  them plus `scripts/check-ffi-symbols.py` (Rust exports = iOS
+  `-exported_symbol` flags = Dart lookups; required gate).
+- CI truth: `llama-cpp-verify`/`onnx-verify` jobs described in
+  earlier chapters are not in the current `ci.yml` and gate
+  nothing today; README wording corrected (llama.cpp verification
+  was run on the v1.3 tree). Current jobs: rust, flutter,
+  android, wasm, ios (continue-on-error).
+- App About version string synced (was stale at 1.18.0).
+- Docs EN+MY 22-community-ios-wasm-intervals.
+
 ## v2.2.0 — 2026-12-31
 
 GRU future exogenous + held-out app Evaluate with drift + text

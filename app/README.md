@@ -16,7 +16,7 @@ dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
-App version 1.22.0+24 (engine 2.5.0). The app bar also opens:
+App version 1.23.0+25 (engine 2.6.0). The app bar also opens:
 
 - **Model library** — models saved on this device (name, MLP/Text Q&A,
   format, size, date) with rename, delete and **Use in Bot**. "Save to

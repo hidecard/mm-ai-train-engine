@@ -4,6 +4,40 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.7.0 — 2027-01-01
+
+iOS CI script-invocation fix + full version sweep.
+Engine 2.7.0, app 1.24.0.
+
+- iOS CI: the `ios` job invoked the build script as a bare
+  `scripts/build-ios-ffi.sh` (+ `verify`) — a PATH lookup, so
+  the step fails command-not-found before any build; the
+  dot-slash form would depend on the executable bit surviving
+  checkout. Now `bash scripts/build-ios-ffi.sh` everywhere:
+  `ci.yml` run lines, the script's usage header + error
+  messages, the Xcode stage-script warning, docs ch. 22
+  corrected + ch. 26. `release.yml` invokes no shell script
+  today and is gate-covered so it cannot gain a broken form.
+  `check-ffi-symbols.py` gate scans every workflow's code
+  lines and fails on any `./scripts/...` or bare
+  `scripts/<name>.sh` invocation, and requires the exact
+  `bash scripts/build-ios-ffi.sh` (+ `verify`) run lines
+  (negative-tested in both workflows). Honest limit: still
+  **unverified on Apple hardware** until the `ios` job's first
+  green (`continue-on-error` stays); `Podfile.lock` awaits a
+  Mac; arm64-simulator-only targets (v2.6) unchanged.
+- Community pack refreshed to v2.7.0/26 chapters (welcome,
+  seed announcement, owner checklist) — files only, nothing
+  posted/created.
+- Version sweep: engine 2.7.0 / app 1.24.0+26 / docs 26
+  chapters across Cargo, pubspec, About, README + docs index
+  (README list also gains the missing ch. 25 entry), app
+  README, SUPPORT, bug/Q&A templates, labels list, community
+  pack. Historical chapters/changelog keep their own versions.
+- App 1.24.0+26: About Docs row says 26 chapters; widget-tested
+  phone/desktop × light/dark (`app/test/v27_about_docs_test.dart`).
+- Docs EN+MY 26-ios-ci-script-invocation.
+
 ## v2.6.0 — 2026-12-31
 
 iOS CI arm64-simulator rust-std target fix + missing-labels list

@@ -62,7 +62,9 @@ does not exist on iOS. Now the whole chain is wired:
 
 1. `scripts/build-ios-ffi.sh` (Mac + Xcode) builds the static
    library for device (`aarch64-apple-ios`) and simulator
-   (`aarch64` + `x86_64`, lipo'd) and stages them under
+   (`aarch64-apple-ios-sim`, arm64 only since v2.6 — see
+   chapter 25; no x86_64/Intel simulator slice) and stages
+   them under
    `app/native/ios/` (gitignored). `verify` now also checks the
    required `mmte_*` symbols with `nm`; a new `xcframework` mode
    additionally produces `MmAiTrainEngine.xcframework` for

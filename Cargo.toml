@@ -1,6 +1,6 @@
 [package]
 name = "mm-ai-train-engine"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 rust-version = "1.70"
 license = "MIT"
@@ -9,6 +9,9 @@ repository = "https://github.com/hidecard/mm-ai-train-engine"
 homepage = "https://github.com/hidecard/mm-ai-train-engine"
 documentation = "https://docs.rs/mm-ai-train-engine"
 readme = "README.md"
+# Two binaries ship (mm-ai-train CLI + mm-ai-train-engine demo);
+# bare `cargo run` must mean the CLI.
+default-run = "mm-ai-train"
 keywords = ["machine-learning", "neural-network", "training", "offline", "cli"]
 categories = ["science::machine-learning", "command-line-utilities", "algorithms"]
 # The Flutter app (app/, ~61 MB with build output) is not part of the

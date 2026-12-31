@@ -4,6 +4,51 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.4.0 — 2026-12-31
+
+iOS CI hardening + community launch prep + crates.io readiness
+re-verified (not published) + app About Docs row.
+Engine 2.4.0, app 1.21.0.
+
+- iOS FFI CI job (v2.3 run failed, continue-on-error): static-audit
+  fixes for every known failure mode — `ENABLE_DEBUG_DYLIB = NO`
+  (Runner Debug) + CI symbol check scans `Runner` and
+  `Runner.debug.dylib`, captures `nm` to a file (no SIGPIPE race),
+  verifies all 24 `mmte_*` exports via
+  `check-ffi-symbols.py --nm-file`; committed `app/ios/Podfile`
+  (iOS 13.0, `PICKER_MEDIA/AUDIO = false` drops the
+  DKImagePickerController pod chain — document picking only),
+  Pods xcconfig includes, `enable-swift-package-manager: false`
+  pin; stage script moved to `app/ios/stage-rust-engine.sh` with
+  declared input/output and a full 24-symbol stub
+  (`mmte_version() == ""` → clean Dart fallback; the old
+  one-symbol stub could not link against the literal
+  `-exported_symbol` flags); `SUPPORTED_PLATFORMS =
+  "iphoneos iphonesimulator"` everywhere; CI pins `macos-26`,
+  timeout, toolchain diagnostics, verbose log + failure artifact;
+  `build-ios-ffi.sh` `--locked`, symbol list derived from
+  `src/ffi.rs`, native-static-libs printed in verify. Linux gate
+  `check-ffi-symbols.py` extended to all of the above. Still
+  **unverified on Apple hardware** until the job's first green;
+  `Podfile.lock` awaits a Mac.
+- Community launch prep: `docs/community/good-first-issues.md`
+  (8 paste-ready good-first-issue drafts, ordered owner checklist
+  for Discussions categories/labels/pinning, final welcome post,
+  seed posts) + welcome draft updated to v2.4.0/23 chapters.
+  Nothing posted automatically; enabling Discussions is an owner
+  web-UI step. Chapter counts fixed in SUPPORT/Q&A template.
+- crates.io readiness re-verified, **not published**:
+  `cargo package --list` 169 files, zero `app/**` leakage;
+  `cargo publish --dry-run` passes (883.2 KiB compressed,
+  packaged crate compiles). `default-run = "mm-ai-train"` added
+  (two binaries ship); demo banner prints the real crate version
+  (was stale "v0.2"). Publish remains owner account/token/decision.
+- App 1.21.0+23: About gains a Docs row (EN+MY, 23 chapters),
+  widget-tested phone/desktop × light/dark
+  (`app/test/v24_about_docs_test.dart`); version strings synced
+  in pubspec/About/README/templates.
+- Docs EN+MY 23-ios-ci-community-crates.
+
 ## v2.3.0 — 2026-12-31
 
 Community files + iOS FFI static linking + WASM forecast

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Build the Rust engine static library for iOS (device + simulator).
 #
-#   scripts/build-ios-ffi.sh            # build + stage (default)
-#   scripts/build-ios-ffi.sh verify     # check staged libs + symbols
-#   scripts/build-ios-ffi.sh xcframework
+#   bash scripts/build-ios-ffi.sh            # build + stage (default)
+#   bash scripts/build-ios-ffi.sh verify     # check staged libs + symbols
+#   bash scripts/build-ios-ffi.sh xcframework
+#
+# Invoke via `bash scripts/...` (v2.7): a bare
+# `scripts/build-ios-ffi.sh` is a PATH lookup and fails, and
+# `./scripts/...` depends on the executable bit. CI does the same.
 #       # build + stage + also create
 #       # app/native/ios/MmAiTrainEngine.xcframework (device +
 #       # simulator) for embedding in other Xcode projects
@@ -89,7 +93,7 @@ EOF
 
 verify_lib() {
     local lib="$1" want="$2"
-    [ -f "$lib" ] || fail "MISSING: $lib (run scripts/build-ios-ffi.sh first)"
+    [ -f "$lib" ] || fail "MISSING: $lib (run bash scripts/build-ios-ffi.sh first)"
     echo "OK: $lib ($(stat -f%z "$lib") bytes)"
     local archs
     archs="$(xcrun lipo -archs "$lib")"

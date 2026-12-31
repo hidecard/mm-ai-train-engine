@@ -30,8 +30,17 @@ only on a Mac:
    aarch64-apple-ios + aarch64-apple-ios-sim: an x86_64
    simulator target cannot be installed on the arm64 runner
    and killed the toolchain step before any build; the build
-   script must stage the arm64 simulator slice only.
-6. `scripts/build-ios-ffi.sh` — same target rule as (5).
+   script must stage the arm64 simulator slice only. (v2.7)
+   Every workflow (ci.yml + release.yml) must invoke shell
+   scripts as `bash scripts/<name>.sh`: a bare
+   `scripts/<name>.sh` run line is a PATH lookup and fails
+   command-not-found, and a dot-slash form depends on the
+   executable bit surviving checkout. The gate forbids both
+   forms in workflow code and requires the exact
+   `bash scripts/build-ios-ffi.sh` (+ `verify`) run lines.
+6. `scripts/build-ios-ffi.sh` — same target rule as (5); its
+   usage header and error messages use the `bash scripts/...`
+   form too.
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -200,6 +209,31 @@ def main(argv):
                         "exactly aarch64-apple-ios + "
                         "aarch64-apple-ios-sim (v2.6 arm64 "
                         "simulator only)")
+    # v2.7: script invocation form in EVERY workflow. Scan code
+    # lines only (comments may discuss the forbidden forms).
+    for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        wf_code = "\n".join(
+            line for line in wf.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("#"))
+        if "./scripts" in wf_code:
+            problems.append(
+                f"{wf.name} invokes a script via dot-slash "
+                "(./scripts/...); use `bash scripts/<name>.sh` "
+                "so it does not depend on the executable bit (v2.7)")
+        for m in re.finditer(
+                r"(?m)^\s*(?:-\s*)?run:\s*(scripts/[\w.-]+\.sh)\b"
+                r"|^\s+(scripts/[\w.-]+\.sh)(?:\s|$)",
+                wf_code):
+            problems.append(
+                f"{wf.name} invokes {m.group(1) or m.group(2)} "
+                "bare (PATH lookup, command-not-found); use "
+                "`bash scripts/<name>.sh` (v2.7)")
+    for needle in ("run: bash scripts/build-ios-ffi.sh\n",
+                   "run: bash scripts/build-ios-ffi.sh verify\n"):
+        if needle not in ci_code:
+            problems.append(
+                "ci.yml ios job must contain exactly "
+                f"{needle.strip()!r} (v2.7 invocation fix)")
     ios_script = read("scripts/build-ios-ffi.sh")
     ios_code = "\n".join(line for line in ios_script.splitlines()
                           if not line.lstrip().startswith("#"))
@@ -212,6 +246,9 @@ def main(argv):
     if 'SIM_TARGET="aarch64-apple-ios-sim"' not in ios_code:
         problems.append("build-ios-ffi.sh must set "
                         'SIM_TARGET="aarch64-apple-ios-sim" (v2.6)')
+    if "bash scripts/build-ios-ffi.sh" not in ios_script:
+        problems.append("build-ios-ffi.sh usage header must show "
+                        "the `bash scripts/build-ios-ffi.sh` form (v2.7)")
     if "SIM_TARGETS" in ios_code or "arm64 x86_64" in ios_code:
         problems.append("build-ios-ffi.sh must not build/verify an "
                         "x86_64 simulator slice (v2.6 arm64 only)")

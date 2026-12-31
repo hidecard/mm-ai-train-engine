@@ -10,12 +10,15 @@
 #
 # Stages (gitignored via /app/native/ in .gitignore):
 #   app/native/ios/device/libmm_ai_train_engine.a     aarch64-apple-ios
-#   app/native/ios/simulator/libmm_ai_train_engine.a  lipo of
-#       aarch64-apple-ios-sim + x86_64-apple-ios-sim
+#   app/native/ios/simulator/libmm_ai_train_engine.a
+#       aarch64-apple-ios-sim (arm64 simulator only, v2.6: the
+#       x86_64 simulator rust-std target cannot be installed on
+#       arm64 runners/Macs, so no Intel simulator slice is built
+#       and no lipo fat simulator library is staged)
 #
-# Requires a Mac with Xcode (xcrun/lipo) and the three Rust targets:
-#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim \
-#                     x86_64-apple-ios-sim
+# Requires a Mac with Xcode (xcrun/lipo for verify) and the two
+# Rust targets:
+#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 #
 # Linking (v2.3): app/ios Runner has a "Stage Rust engine (iOS)"
 # script phase that copies the staged slice for the current SDK
@@ -39,7 +42,7 @@ cd "$(dirname "$0")/.."
 LIB="libmm_ai_train_engine.a"
 STAGE="app/native/ios"
 DEVICE_TARGET="aarch64-apple-ios"
-SIM_TARGETS=("aarch64-apple-ios-sim" "x86_64-apple-ios-sim")
+SIM_TARGET="aarch64-apple-ios-sim"
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-13.0}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
@@ -57,14 +60,14 @@ check_toolchain() {
     if command -v rustup >/dev/null 2>&1; then
         local installed target
         installed="$(rustup target list --installed)"
-        for target in "$DEVICE_TARGET" "${SIM_TARGETS[@]}"; do
+        for target in "$DEVICE_TARGET" "$SIM_TARGET"; do
             grep -qx "$target" <<<"$installed" || fail \
                 "Rust target $target not installed: rustup target add $target"
         done
     else
         echo "WARNING: rustup not found; cannot check installed targets." >&2
         echo "         If a build fails below, run:" >&2
-        echo "         rustup target add $DEVICE_TARGET ${SIM_TARGETS[*]}" >&2
+        echo "         rustup target add $DEVICE_TARGET $SIM_TARGET" >&2
     fi
 }
 
@@ -108,7 +111,7 @@ verify_lib() {
 verify() {
     check_toolchain
     verify_lib "$STAGE/device/$LIB" "arm64"
-    verify_lib "$STAGE/simulator/$LIB" "arm64 x86_64"
+    verify_lib "$STAGE/simulator/$LIB" "arm64"
     # Record the authoritative system link deps for the record:
     # OTHER_LDFLAGS links Security + CoreFoundation + -liconv.
     # If this list ever grows, update the pbxproj + docs ch.23.
@@ -122,7 +125,7 @@ verify() {
 build() {
     check_toolchain
     local target
-    for target in "$DEVICE_TARGET" "${SIM_TARGETS[@]}"; do
+    for target in "$DEVICE_TARGET" "$SIM_TARGET"; do
         echo "== cargo build --release --lib --target $target"
         cargo build --locked --release --lib --target "$target" || fail \
             "cargo build failed for $target (see output above)"
@@ -133,10 +136,7 @@ build() {
 
     mkdir -p "$STAGE/device" "$STAGE/simulator"
     cp "target/$DEVICE_TARGET/release/$LIB" "$STAGE/device/$LIB"
-    xcrun lipo -create \
-        "target/${SIM_TARGETS[0]}/release/$LIB" \
-        "target/${SIM_TARGETS[1]}/release/$LIB" \
-        -output "$STAGE/simulator/$LIB" || fail "lipo failed for simulator"
+    cp "target/$SIM_TARGET/release/$LIB" "$STAGE/simulator/$LIB"
 
     verify
     echo "Staged iOS static libraries under $STAGE/ (device + simulator)."

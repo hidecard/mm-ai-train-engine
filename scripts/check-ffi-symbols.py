@@ -26,7 +26,12 @@ only on a Mac:
    Xcode: no `xcode-select -s/--switch`, no DEVELOPER_DIR
    override, and toolchain diagnostics must be non-fatal —
    a diagnostics step once killed the job ~15s in, before any
-   build ran.
+   build ran. (v2.6) The rust-std targets must be exactly
+   aarch64-apple-ios + aarch64-apple-ios-sim: an x86_64
+   simulator target cannot be installed on the arm64 runner
+   and killed the toolchain step before any build; the build
+   script must stage the arm64 simulator slice only.
+6. `scripts/build-ios-ffi.sh` — same target rule as (5).
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -190,6 +195,26 @@ def main(argv):
     if re.search(r"^\s*DEVELOPER_DIR\s*[:=]", ci_code, re.M):
         problems.append("ci.yml must not override DEVELOPER_DIR; "
                         "use the runner default Xcode (v2.5)")
+    if "targets: aarch64-apple-ios,aarch64-apple-ios-sim" not in ci_code:
+        problems.append("ci.yml ios job rust-std targets must be "
+                        "exactly aarch64-apple-ios + "
+                        "aarch64-apple-ios-sim (v2.6 arm64 "
+                        "simulator only)")
+    ios_script = read("scripts/build-ios-ffi.sh")
+    ios_code = "\n".join(line for line in ios_script.splitlines()
+                          if not line.lstrip().startswith("#"))
+    for text, where in ((ci_code, "ci.yml"), (ios_code,
+                        "build-ios-ffi.sh")):
+        if "x86_64-apple-ios" in text:
+            problems.append(f"{where} names an x86_64 iOS target; "
+                            "v2.6 is arm64 simulator only "
+                            "(aarch64-apple-ios-sim)")
+    if 'SIM_TARGET="aarch64-apple-ios-sim"' not in ios_code:
+        problems.append("build-ios-ffi.sh must set "
+                        'SIM_TARGET="aarch64-apple-ios-sim" (v2.6)')
+    if "SIM_TARGETS" in ios_code or "arm64 x86_64" in ios_code:
+        problems.append("build-ios-ffi.sh must not build/verify an "
+                        "x86_64 simulator slice (v2.6 arm64 only)")
     if "Toolchain diagnostics (non-fatal, default Xcode)" not in ci \
             or "xcodebuild -version ||" not in ci_code \
             or "xcode-select -p ||" not in ci_code:

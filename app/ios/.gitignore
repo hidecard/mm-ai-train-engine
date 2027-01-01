@@ -32,3 +32,8 @@ Runner/GeneratedPluginRegistrant.*
 !default.mode2v3
 !default.pbxuser
 !default.perspectivev3
+
+# Podfile.lock IS committed once generated on a Mac / in CI
+# (v3.0 lock-handling prep): it pins pod resolution and CI then
+# uses `pod install --deployment`. Pods/ above stays ignored.
+!Podfile.lock

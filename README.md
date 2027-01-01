@@ -47,7 +47,7 @@ Train small models on your own data, on your own machine:
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v2.7.0** · App **1.24.0** · MIT license
+Engine **v2.8.0** · App **1.25.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -206,6 +206,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 24. [iOS CI default-Xcode fix, post-ready community pack, version sweep](docs/en/24-ios-default-xcode-community-post-ready.md) · [iOS CI default Xcode, community post-ready](docs/my/24-ios-default-xcode-community-post-ready.md)
 25. [iOS arm64-simulator target fix, missing-labels prep, version sweep](docs/en/25-ios-arm64-simulator-labels.md) · [iOS arm64-simulator, labels](docs/my/25-ios-arm64-simulator-labels.md)
 26. [iOS CI script invocation fix, version sweep](docs/en/26-ios-ci-script-invocation.md) · [iOS CI script invocation](docs/my/26-ios-ci-script-invocation.md)
+27. [iOS CI late-failure hardening, version sweep](docs/en/27-ios-ci-late-failure-hardening.md) · [iOS CI late-failure hardening](docs/my/27-ios-ci-late-failure-hardening.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

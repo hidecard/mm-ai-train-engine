@@ -4,4 +4,4 @@ version = 3
 
 [[package]]
 name = "mm-ai-train-engine"
-version = "2.7.0"
+version = "2.8.0"

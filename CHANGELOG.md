@@ -4,6 +4,48 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.8.0 — 2027-01-01
+
+iOS CI late-failure hardening + full version sweep.
+Engine 2.8.0, app 1.25.0.
+
+- iOS CI: the `ios` job now runs ~4m25 before exit 1, deep in
+  pod install / xcodebuild / link. Static audit ranked the
+  likely late failures and hardened each: (1) no
+  `EXCLUDED_ARCHS` anywhere — an x86_64 simulator slice cannot
+  link the arm64-only Rust archive (`-force_load` dies in `ld`
+  minutes in); now excluded in all 9 `project.pbxproj` configs
+  (project/Runner/RunnerTests x Debug/Release/Profile) and
+  every pod target (Podfile `post_install`), deployment target
+  13.0 explicit in all 9 configs, and the stage script verifies
+  staged archs vs `$ARCHS` via `lipo -archs`, naming the fix on
+  mismatch (Linux-simulated). (2) `pod install` was implicit
+  inside `flutter build` with no committed `Podfile.lock`; now
+  an explicit verbose step before the build — `--deployment`
+  when a lock exists, plain install generating it when not,
+  lock printed + SHA-256 + uploaded in the `ios-build-log`
+  artifact every run so it can be committed, then pinned.
+  (3) Every stage is a split named step (pub get asserting
+  `Generated.xcconfig`, pods, non-fatal resolved build
+  settings, verbose build, nm check with `lipo -archs`,
+  failure summary with error lines + log tails).
+  `check-ffi-symbols.py` gate requires all of it
+  (negative-tested). Honest limit: still **unverified on Apple
+  hardware** until the `ios` job's first green
+  (`continue-on-error` stays); commit the generated
+  `Podfile.lock` from the artifact when it appears.
+- Community pack refreshed to v2.8.0/27 chapters (welcome,
+  seed announcement, owner checklist) — files only, nothing
+  posted/created.
+- Version sweep: engine 2.8.0 / app 1.25.0+27 / docs 27
+  chapters across Cargo, pubspec, About, README + docs index,
+  app README, SUPPORT, bug/Q&A templates, labels list,
+  community pack. Historical chapters/changelog keep their
+  own versions.
+- App 1.25.0+27: About Docs row says 27 chapters; widget-tested
+  phone/desktop x light/dark (`app/test/v28_about_docs_test.dart`).
+- Docs EN+MY 27-ios-ci-late-failure-hardening.
+
 ## v2.7.0 — 2027-01-01
 
 iOS CI script-invocation fix + full version sweep.

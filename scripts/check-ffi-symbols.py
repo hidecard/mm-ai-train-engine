@@ -47,6 +47,13 @@ only on a Mac:
    (--deployment when a lock exists, generate + upload it
    when not), split named steps, and a failure-summary step.
    The stage script must verify staged archs vs $ARCHS.
+   (v2.9) First green was CI run #316, so the job-level
+   continue-on-error mask is removed and must not come back:
+   the gate forbids a job-level (4-space) continue-on-error in
+   ci.yml. The two diagnostics steps keep step-level
+   continue-on-error by design (context only; build/nm decide).
+   Simulator-verified only — device/signing/App Store are not
+   claimed anywhere.
 6. `scripts/build-ios-ffi.sh` — same target rule as (5); its
    usage header and error messages use the `bash scripts/...`
    form too.
@@ -315,6 +322,21 @@ def main(argv):
              "spec-repo clone every run")):
         if needle not in ci:
             problems.append(f"ci.yml missing {needle!r}: {why} (v2.8)")
+    # v2.9: first green CI run #316 removed the job-level mask.
+    # Job-level keys sit at 4-space indent; step-level at 8.
+    if re.search(r"^    continue-on-error:", ci_code, re.M):
+        problems.append("ci.yml has a job-level continue-on-error; "
+                        "removed in v2.9 after first green CI run "
+                        "#316 — the ios job must gate the workflow "
+                        "(only diagnostics steps stay non-fatal)")
+    if ci_code.count("        continue-on-error: true") != 2:
+        problems.append("ci.yml step-level continue-on-error must "
+                        "be exactly the 2 diagnostics steps "
+                        "(toolchain + build settings) (v2.9)")
+    if "CI run #316" not in ci:
+        problems.append("ci.yml must record the first green "
+                        "(CI run #316) that justified removing "
+                        "continue-on-error (v2.9)")
     if "pod install --repo-update" in ci_code:
         problems.append("ci.yml must not pod install --repo-update "
                         "(slow spec-repo clone; v2.8)")

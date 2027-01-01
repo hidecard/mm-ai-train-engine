@@ -1,14 +1,14 @@
 # Welcome to Mm AI Train Engine discussions (post-ready — post and pin)
 
 > Maintainer note: this file is the *post-ready source* for the
-> pinned welcome post (refreshed for v2.7.0, docs 26 chapters).
+> pinned welcome post (refreshed for v2.8.0, docs 27 chapters).
 > GitHub does not post it automatically — **nothing in this repo
 > change posts anything**; the owner pastes the text below into
 > **Announcements** and pins it (Discussions + categories first if
 > not already enabled: Settings → General → Features). Full owner
 > checklist + seed posts + good-first-issue drafts:
 > [good-first-issues.md](good-first-issues.md). Post only after
-> v2.7.0 is pushed/released so every version/count below is true.
+> v2.8.0 is pushed/released so every version/count below is true.
 > Update the iOS / crates.io status lines only when evidence
 > changes.
 
@@ -22,8 +22,8 @@
 written from scratch in pure Rust (std only, zero crates), plus a
 Flutter app and a browser WASM demo. Train small models on your own
 data, on your own machine — no framework, no API key, no account,
-nothing uploaded. Current release: **v2.7.0** (app 1.24.0),
-docs in English and မြန်မာ (26 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
+nothing uploaded. Current release: **v2.8.0** (app 1.25.0),
+docs in English and မြန်မာ (27 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
 
 Honest scale, up front: these are **tiny** models (tabular MLP, tiny
 GPT/llama, small CNN, audio classifier, forecast model) that learn
@@ -36,7 +36,7 @@ GitHub Release downloads. The docs state every limit plainly, in both
 languages.
 
 ### Where to post
-- **Q&A** — how do I…? (checked the docs first? 26 chapters, EN + မြန်မာ,
+- **Q&A** — how do I…? (checked the docs first? 27 chapters, EN + မြန်မာ,
   and `mm-ai-train <command> --help` is the exact flag reference)
 - **Ideas** — features you wish existed. Project rules apply:
   std-only core, offline, no API key, honest limits.

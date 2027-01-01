@@ -5,7 +5,7 @@ body:
     attributes:
       value: |
         Ask in English or Myanmar (မြန်မာ). Checked the docs first?
-        docs/ has 28 chapters in both languages, and
+        docs/ has 29 chapters in both languages, and
         `mm-ai-train <command> --help` is the exact flag reference.
         Never paste tokens, keystores, or private training data.
   - type: textarea
@@ -19,7 +19,7 @@ body:
     id: versions
     attributes:
       label: Versions and OS
-      placeholder: "engine 2.9.0 / app 1.26.0, Windows 11 x64"
+      placeholder: "engine 3.0.0 / app 1.27.0, Windows 11 x64"
   - type: textarea
     id: tried
     attributes:

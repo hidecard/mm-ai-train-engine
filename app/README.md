@@ -17,7 +17,7 @@ dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
-App version 1.26.0+28 (engine 2.9.0). The app bar also opens:
+App version 1.27.0+29 (engine 3.0.0). The app bar also opens:
 
 - **Model library** — models saved on this device (name, MLP/Text Q&A,
   format, size, date) with rename, delete and **Use in Bot**. "Save to
@@ -40,5 +40,7 @@ Rust engine static-links via the Runner "Stage Rust engine (iOS)"
 script phase + `-force_load`, and Dart looks symbols up in the
 process image (`DynamicLibrary.process()`); without a staged
 library a stub links instead and the pure-Dart fallback runs.
-Unverified on a Mac/device yet — see
-`docs/en/23-ios-ci-community-crates.md`.
+iOS simulator-verified in CI (first green run #316, required
+since v2.9); physical device still unverified. macOS: Podfile
+committed in v3.0 with a debug CI job masked until its first
+green — see `docs/en/29-apple-podfile-release-audit.md`.

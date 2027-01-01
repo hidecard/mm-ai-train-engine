@@ -57,6 +57,24 @@ only on a Mac:
 6. `scripts/build-ios-ffi.sh` — same target rule as (5); its
    usage header and error messages use the `bash scripts/...`
    form too.
+7. (v3.0) macOS twin + release Apple gaps: `app/macos/Podfile`
+   committed (platform 10.15 = MACOSX_DEPLOYMENT_TARGET in all
+   3 project configs, file_picker pod, deployment floor in
+   post_install), Pods xcconfig includes in
+   Flutter-Debug/Release.xcconfig, a `macos` CI job mirroring
+   the ios job (explicit pods with Podfile.lock handling,
+   staged Rust cdylib, debug build, nm check on the bundled
+   dylib) that carries the ONLY job-level continue-on-error
+   until its first green (iOS rule until CI #316), and
+   `release.yml` pinning macos-26 instead of floating
+   macos-latest (CLI only — no Apple app ships yet).
+   Podfile.lock handling prep for BOTH platforms: locks are
+   not gitignored (explicit negation), CI generates/prints/
+   uploads a missing lock and uses --deployment once one is
+   committed, and any committed lock must be a real CocoaPods
+   lock (PODS/DEPENDENCIES/SPEC CHECKSUMS/PODFILE CHECKSUM/
+   COCOAPODS sections, file_picker present) — never a
+   placeholder written without a Mac.
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -322,13 +340,29 @@ def main(argv):
              "spec-repo clone every run")):
         if needle not in ci:
             problems.append(f"ci.yml missing {needle!r}: {why} (v2.8)")
-    # v2.9: first green CI run #316 removed the job-level mask.
-    # Job-level keys sit at 4-space indent; step-level at 8.
-    if re.search(r"^    continue-on-error:", ci_code, re.M):
-        problems.append("ci.yml has a job-level continue-on-error; "
-                        "removed in v2.9 after first green CI run "
-                        "#316 — the ios job must gate the workflow "
-                        "(only diagnostics steps stay non-fatal)")
+    # v2.9: first green CI run #316 removed the ios job-level
+    # mask. v3.0: the new macos job carries the ONLY job-level
+    # mask until its first green (same rule); ios must never
+    # regain one. Job-level keys sit at 4-space indent.
+    job_sections = {}
+    current_job = None
+    for line in ci_code.splitlines():
+        m = re.match(r"^  ([a-z][a-z0-9_-]*):$", line)
+        if m:
+            current_job = m.group(1)
+            job_sections[current_job] = []
+        if current_job:
+            job_sections[current_job].append(line)
+    masked_jobs = [name for name, lines in job_sections.items()
+                   if any(re.match(r"^    continue-on-error:", ln)
+                          for ln in lines)]
+    if masked_jobs != ["macos"]:
+        problems.append(
+            "ci.yml job-level continue-on-error must be exactly "
+            f"the macos job until its first green, got {masked_jobs} "
+            "(ios mask removed in v2.9 after CI run #316; remove "
+            "the macos mask + update this gate after its first "
+            "green, recording the run number) (v3.0)")
     if ci_code.count("        continue-on-error: true") != 2:
         problems.append("ci.yml step-level continue-on-error must "
                         "be exactly the 2 diagnostics steps "
@@ -358,6 +392,150 @@ def main(argv):
         problems.append("pubspec.yaml must pin CocoaPods "
                         "(enable-swift-package-manager: false)")
 
+    # v3.0: macOS Podfile + xcconfig + deployment target.
+    mac_podfile_path = ROOT / "app/macos/Podfile"
+    if not mac_podfile_path.is_file():
+        problems.append("app/macos/Podfile missing (committed in "
+                        "v3.0; do not rely on the Flutter tool "
+                        "generating it on first macOS build)")
+    else:
+        mac_podfile = mac_podfile_path.read_text(encoding="utf-8")
+        for needle in ("platform :osx, '10.15'",
+                       "flutter_macos_podfile_setup",
+                       "flutter_install_all_macos_pods",
+                       "flutter_additional_macos_build_settings",
+                       "target 'Runner' do",
+                       "target 'RunnerTests' do",
+                       "config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '10.15'"):
+            if needle not in mac_podfile:
+                problems.append(f"app/macos/Podfile missing {needle!r}")
+    mac_pbx = read("app/macos/Runner.xcodeproj/project.pbxproj")
+    mac_deploy = mac_pbx.count("MACOSX_DEPLOYMENT_TARGET = 10.15;")
+    if mac_deploy != 3:
+        problems.append(
+            f"MACOSX_DEPLOYMENT_TARGET = 10.15 appears "
+            f"{mac_deploy}x in macos project.pbxproj, expected 3 "
+            "(project Debug/Release/Profile, matching the "
+            "Podfile platform) (v3.0)")
+    if "native/macos/libmm_ai_train_engine.dylib" not in mac_pbx:
+        problems.append("macos project.pbxproj missing the Rust "
+                        "cdylib bundle script phase "
+                        "(app/native/macos staging) (v3.0)")
+    for name, kind in (("Debug", "debug"), ("Release", "release")):
+        xc = read(f"app/macos/Flutter/Flutter-{name}.xcconfig")
+        if f"Pods-Runner.{kind}.xcconfig" not in xc:
+            problems.append(
+                f"macos Flutter-{name}.xcconfig missing Pods "
+                "include (the Flutter tool injects it when a "
+                "Podfile exists; commit it so builds do not "
+                "mutate the tree) (v3.0)")
+        if "ephemeral/Flutter-Generated.xcconfig" not in xc:
+            problems.append(
+                f"macos Flutter-{name}.xcconfig missing "
+                "Flutter-Generated include (v3.0)")
+    # v3.0: macos CI job mirrors ios (pods/lock/build/nm).
+    for needle, why in (
+            ("macOS app + Rust FFI (debug)",
+             "macos CI job must exist (v3.0)"),
+            ("CocoaPods install macOS (explicit, verbose, Podfile.lock handled)",
+             "macOS pod install must be its own named step"),
+            ("app/macos/Podfile.lock",
+             "generated macOS Podfile.lock must be uploaded so "
+             "it can be committed"),
+            ("Cache CocoaPods (macOS Pods + spec repo, keyed on Podfile/lock)",
+             "macOS pod cache keyed on Podfile/lock"),
+            ("Build macOS app (debug, verbose)",
+             "macOS build step must stay named + verbose; "
+             "debug only until universal/fat dylib is proven"),
+            ("Check Rust dylib bundled + all mmte_* symbols (nm)",
+             "bundled-dylib nm step must stay named"),
+            ("Print macOS failure summary (error lines + log tails)",
+             "next red macOS run must name its stage + cause"),
+            ("flutter build macos --debug",
+             "macOS CI builds debug (ONLY_ACTIVE_ARCH arm64); "
+             "release/universal is unproven with a single-arch "
+             "staged dylib")):
+        if needle not in ci:
+            problems.append(f"ci.yml missing {needle!r}: {why} (v3.0)")
+    if "flutter build macos --release" in ci_code:
+        problems.append("ci.yml must not build macOS --release yet "
+                        "(universal app vs single-arch staged Rust "
+                        "dylib; prove debug first, docs ch. 29) (v3.0)")
+    mac_order = [ci.find(x) for x in (
+        "Flutter pub get (generates Flutter-Generated",
+        "CocoaPods install macOS (explicit",
+        "Build macOS app (debug",
+        "Check Rust dylib bundled")]
+    if mac_order != sorted(mac_order) or -1 in mac_order:
+        problems.append("ci.yml macos steps out of order: pub get "
+                        "-> pods -> build -> nm required (v3.0)")
+    # v3.0: release Apple gap — pinned runner, CLI-only honesty.
+    release = read(".github/workflows/release.yml")
+    release_code = "\n".join(
+        line for line in release.splitlines()
+        if not line.lstrip().startswith("#"))
+    if "macos-latest" in release_code:
+        problems.append("release.yml must pin the macOS runner "
+                        "(macos-26), not float on macos-latest (v3.0)")
+    if "os: macos-26" not in release_code:
+        problems.append("release.yml macOS CLI entry must run on "
+                        "macos-26 (v3.0)")
+    if "mm-ai-train-macos-arm64.tar.gz" not in release:
+        problems.append("release.yml must keep the macOS arm64 "
+                        "CLI archive name (README/docs promise it)")
+    if "lipo -archs" not in mac_pbx or "missing $arch" not in mac_pbx:
+        problems.append("macos Embed Rust Engine phase must verify "
+                        "staged dylib archs cover $ARCHS via lipo "
+                        "and fail loudly on mismatch (universal "
+                        "app + single-arch dylib must not silently "
+                        "degrade) (v3.0)")
+    build_ffi = read("scripts/build-ffi.sh")
+    if "app/native/macos" not in build_ffi:
+        problems.append("scripts/build-ffi.sh desktop must stage "
+                        "the macOS dylib to app/native/macos/ "
+                        "(where the Embed phase reads it), not "
+                        "only app/build/ffi/ (v3.0)")
+    if "macos-latest" in ci_code:
+        problems.append("ci.yml must not float on macos-latest "
+                        "anywhere (rust matrix pinned macos-26 "
+                        "in v3.0)")
+    if "timeout-minutes: 60" not in release or \
+            "macOS CLI binary is not arm64" not in release:
+        problems.append("release.yml must time out its builds "
+                        "and assert the macOS CLI binary is "
+                        "arm64 as its archive name promises (v3.0)")
+    # v3.0: Podfile.lock handling prep, both platforms. A lock
+    # may be absent (needs a Mac/CI to generate) but must never
+    # be gitignored or faked.
+    for platform in ("ios", "macos"):
+        gitignore = read(f"app/{platform}/.gitignore")
+        if "!Podfile.lock" not in gitignore:
+            problems.append(
+                f"app/{platform}/.gitignore must explicitly "
+                "un-ignore Podfile.lock (!Podfile.lock) so the "
+                "CI-generated lock can be committed (v3.0)")
+        lock_path = ROOT / f"app/{platform}/Podfile.lock"
+        if lock_path.is_file():
+            lock = lock_path.read_text(encoding="utf-8")
+            for section in ("PODS:", "DEPENDENCIES:",
+                            "SPEC CHECKSUMS:", "PODFILE CHECKSUM:",
+                            "COCOAPODS:"):
+                if section not in lock:
+                    problems.append(
+                        f"app/{platform}/Podfile.lock missing "
+                        f"{section} — not a real CocoaPods lock; "
+                        "never hand-write/placeholder a lock, "
+                        "commit the CI-generated one (v3.0)")
+            if "file_picker" not in lock:
+                problems.append(
+                    f"app/{platform}/Podfile.lock does not "
+                    "resolve file_picker, the only native plugin "
+                    "(v3.0)")
+            if not re.search(r"PODFILE CHECKSUM: [0-9a-f]{40}", lock):
+                problems.append(
+                    f"app/{platform}/Podfile.lock PODFILE "
+                    "CHECKSUM is not a 40-hex SHA-1 (v3.0)")
+
     if problems:
         for problem in problems:
             print("FAIL:", problem)
@@ -366,7 +544,8 @@ def main(argv):
           f"dlsym in 3 configs, {len(dart_lookups)} Dart lookups all "
           f"resolve (unused by Dart: "
           f"{', '.join(sorted(exports - dart_lookups)) or 'none'}), "
-          "Podfile + stage phase + CI symbol check wired")
+          "iOS+macOS Podfiles + stage/bundle phases + CI "
+          "symbol checks wired")
     return 0
 
 

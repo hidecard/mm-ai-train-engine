@@ -38,6 +38,15 @@ only on a Mac:
    executable bit surviving checkout. The gate forbids both
    forms in workflow code and requires the exact
    `bash scripts/build-ios-ffi.sh` (+ `verify`) run lines.
+   (v2.8) The job ran ~4m25 then exit 1 — deep in pod
+   install/xcodebuild/link. Gate now also requires:
+   EXCLUDED_ARCHS[sdk=iphonesimulator*]=x86_64 + deployment
+   target 13.0 in all 9 pbxproj configs and every pod target
+   (Podfile post_install), an explicit verbose CocoaPods step
+   before the Flutter build with Podfile.lock handling
+   (--deployment when a lock exists, generate + upload it
+   when not), split named steps, and a failure-summary step.
+   The stage script must verify staged archs vs $ARCHS.
 6. `scripts/build-ios-ffi.sh` — same target rule as (5); its
    usage header and error messages use the `bash scripts/...`
    form too.
@@ -113,6 +122,21 @@ def main(argv):
         problems.append(
             f"-force_load flag count is wrong in "
             "project.pbxproj, expected 3 (Debug/Release/Profile)")
+    # v2.8: arm64-simulator-only must hold in EVERY config
+    # (project + Runner + RunnerTests, Debug/Release/Profile);
+    # one config missing it reintroduces the x86_64 slice that
+    # cannot link the arm64-only Rust archive.
+    excl = pbx.count('"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;')
+    if excl != 9:
+        problems.append(
+            f"EXCLUDED_ARCHS simulator x86_64 appears {excl}x in "
+            "project.pbxproj, expected 9 (project/Runner/"
+            "RunnerTests x Debug/Release/Profile) (v2.8)")
+    deploy = pbx.count("IPHONEOS_DEPLOYMENT_TARGET = 13.0;")
+    if deploy != 9:
+        problems.append(
+            f"IPHONEOS_DEPLOYMENT_TARGET = 13.0 appears {deploy}x "
+            "in project.pbxproj, expected 9 (all configs, v2.8)")
     if '"$(DERIVED_FILE_DIR)/mmte/libmm_ai_train_engine.a"' not in pbx:
         problems.append("Stage script phase outputPaths missing the "
                         "staged archive path")
@@ -138,7 +162,11 @@ def main(argv):
                 ("PLATFORM_NAME", "must branch on SDK"),
                 ("iphonesimulator", "must handle simulator SDK"),
                 ('mmte_version(void) { return ""; }',
-                 "stub version must be empty so Dart falls back")):
+                 "stub version must be empty so Dart falls back"),
+                ("lipo -archs",
+                 "must verify staged archs vs $ARCHS (v2.8)"),
+                ("EXCLUDED_ARCHS[sdk=iphonesimulator*]=x86_64",
+                 "arch-mismatch error must name the fix (v2.8)")):
             if needle not in stage:
                 problems.append(f"stage-rust-engine.sh missing "
                                 f"{needle!r}: {why}")
@@ -178,7 +206,8 @@ def main(argv):
                        "flutter_install_all_ios_pods",
                        "flutter_additional_ios_build_settings",
                        "target 'Runner' do",
-                       "target 'RunnerTests' do"):
+                       "target 'RunnerTests' do",
+                       "config.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = 'i386 x86_64'"):
             if needle not in podfile:
                 problems.append(f"app/ios/Podfile missing {needle!r}")
 
@@ -258,6 +287,45 @@ def main(argv):
         problems.append("ci.yml toolchain diagnostics must stay "
                         "non-fatal (continue-on-error + || guards); "
                         "diagnostics never gate the build (v2.5)")
+    # v2.8: split named steps, explicit pods before build.
+    for needle, why in (
+            ("CocoaPods install (explicit, verbose, Podfile.lock handled)",
+             "pod install must be its own named step, not implicit "
+             "inside flutter build"),
+            ("pod install --deployment --verbose",
+             "committed Podfile.lock must pin resolution"),
+            ("pod install --verbose",
+             "missing Podfile.lock must be generated, verbose"),
+            ("app/ios/Podfile.lock",
+             "generated Podfile.lock must be uploaded as artifact "
+             "so it can be committed"),
+            ("Flutter pub get (generates Generated.xcconfig for pods)",
+             "pub get must precede pods (Podfile needs "
+             "Generated.xcconfig)"),
+            ("Show resolved iOS build settings (non-fatal)",
+             "resolved ARCHS/EXCLUDED_ARCHS must be visible"),
+            ("Print iOS failure summary (error lines + log tails)",
+             "next red run must name its stage + cause"),
+            ("Build iOS simulator app (no codesign, verbose)",
+             "build step must stay named + verbose"),
+            ("Check all mmte_* symbols linked into Runner (nm)",
+             "nm step must stay named"),
+            ("Cache CocoaPods (Pods + spec repo, keyed on Podfile/lock)",
+             "pod cache keyed on Podfile/lock avoids a fresh "
+             "spec-repo clone every run")):
+        if needle not in ci:
+            problems.append(f"ci.yml missing {needle!r}: {why} (v2.8)")
+    if "pod install --repo-update" in ci_code:
+        problems.append("ci.yml must not pod install --repo-update "
+                        "(slow spec-repo clone; v2.8)")
+    order = [ci.find(x) for x in (
+        "Flutter pub get (generates",
+        "CocoaPods install (explicit",
+        "Build iOS simulator app (no codesign",
+        "Check all mmte_* symbols")]
+    if order != sorted(order) or -1 in order:
+        problems.append("ci.yml ios steps out of order: pub get -> "
+                        "pods -> build -> nm required (v2.8)")
     for name, kind in (("Debug", "debug"), ("Release", "release")):
         xc = read(f"app/ios/Flutter/{name}.xcconfig")
         if f"Pods-Runner.{kind}.xcconfig" not in xc:

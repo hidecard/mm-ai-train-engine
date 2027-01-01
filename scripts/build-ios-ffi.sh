@@ -53,6 +53,8 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 
 check_toolchain() {
     echo "host: $(uname -s) $(uname -m), deployment target $IPHONEOS_DEPLOYMENT_TARGET"
+    cargo --version || true
+    rustc --version || true
     [ "$(uname -s)" = "Darwin" ] || fail \
         "iOS builds need macOS with Xcode (this host is $(uname -s))."
     command -v xcrun >/dev/null 2>&1 || fail \

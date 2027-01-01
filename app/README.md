@@ -1,7 +1,8 @@
 # Mm AI Train Engine — Flutter app
 
 Two pages, one codebase (Android / Windows / macOS / Linux; iOS
-scaffold with Rust static-link wiring, device-unverified). Pub
+simulator build verified in CI, first green run #316;
+physical device still unverified). Pub
 dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 
 - **Train page** — paste CSV (or load the bundled sample), pick label
@@ -16,7 +17,7 @@ dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
-App version 1.25.0+27 (engine 2.8.0). The app bar also opens:
+App version 1.26.0+28 (engine 2.9.0). The app bar also opens:
 
 - **Model library** — models saved on this device (name, MLP/Text Q&A,
   format, size, date) with rename, delete and **Use in Bot**. "Save to

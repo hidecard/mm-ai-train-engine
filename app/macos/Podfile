@@ -1,0 +1,61 @@
+# Mm AI Train Engine — macOS CocoaPods setup (Flutter 3.35.7
+# template, committed in v3.0 so CI and local Mac builds resolve
+# the same pods instead of depending on the Flutter tool
+# generating this file on first `flutter build macos`).
+# The only native plugin is file_picker; the Rust engine is NOT a
+# pod — its cdylib is bundled by the Runner script phase from
+# app/native/macos/ when staged (see docs/en/29-apple-podfile-
+# release-audit.md). Platform 10.15 matches
+# MACOSX_DEPLOYMENT_TARGET in Runner.xcodeproj (all project
+# configs) and the Flutter 3.35.7 template.
+platform :osx, '10.15'
+
+# CocoaPods analytics sends network stats synchronously affecting flutter build latency.
+ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+
+project 'Runner', {
+  'Debug' => :debug,
+  'Profile' => :release,
+  'Release' => :release,
+}
+
+def flutter_root
+  generated_xcode_build_settings_path = File.expand_path(File.join('..', 'Flutter', 'ephemeral', 'Flutter-Generated.xcconfig'), __FILE__)
+  unless File.exist?(generated_xcode_build_settings_path)
+    raise "#{generated_xcode_build_settings_path} must exist. If you're running pod install manually, make sure \"flutter pub get\" is executed first"
+  end
+
+  File.foreach(generated_xcode_build_settings_path) do |line|
+    matches = line.match(/FLUTTER_ROOT\=(.*)/)
+    return matches[1].strip if matches
+  end
+  raise "FLUTTER_ROOT not found in #{generated_xcode_build_settings_path}. Try deleting Flutter-Generated.xcconfig, then run \"flutter pub get\""
+end
+
+require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+
+flutter_macos_podfile_setup
+
+target 'Runner' do
+  use_frameworks!
+
+  flutter_install_all_macos_pods File.dirname(File.realpath(__FILE__))
+  target 'RunnerTests' do
+    inherit! :search_paths
+  end
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    flutter_additional_macos_build_settings(target)
+    target.build_configurations.each do |config|
+      # Keep every pod at or above the app's 10.15 floor
+      # (file_picker's macOS podspec declares 10.13): a pod
+      # built for an older deployment target than the app is
+      # the macOS twin of the iOS 13.0 floor in app/ios/Podfile.
+      if config.build_settings['MACOSX_DEPLOYMENT_TARGET'].to_f < 10.15
+        config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '10.15'
+      end
+    end
+  end
+end

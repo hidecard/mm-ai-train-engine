@@ -98,6 +98,13 @@ mutation-test လုပ်ထားတယ်)။ Job က first green မရမ�
 တင်တဲ့ change မှာပဲ အဲဒီ flag ကို ဖြုတ်ရပါမယ်။ Simulator
 green ရတာကလည်း device/App Store verification မဟုတ်သေးပါ။
 
+**Update (v2.9): ပြီးပါပြီ။** ပထမဆုံး green က CI run #316 ဖြစ်တယ်
+(macOS runner ပေါ်မှာ arm64 simulator build + nm symbol check) —
+v2.9 မှာ job-level `continue-on-error` ကို ဖြုတ်လိုက်လို့ iOS job က
+CI ကို gate လုပ်ပြီ။ Simulator သာ verified ဖြစ်ပြီး
+device/signing/App Store က unverified ဖြစ်ဆဲ။ Chapter 28 ကို
+ကြည့်ပါ။
+
 ## Community launch ပြင်ဆင်မှု
 
 `docs/community/good-first-issues.md` က တင်ဖို့ အဆင်သင့် pack

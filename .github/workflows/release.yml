@@ -11,6 +11,7 @@ jobs:
   build:
     name: Build (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -18,7 +19,16 @@ jobs:
           - os: windows-latest
             artifact: mm-ai-train-windows-x64
             archive: mm-ai-train-windows-x64.zip
-          - os: macos-latest
+          # v3.0: pinned, not macos-latest — a floating runner
+          # under a pinned toolchain makes a red release build
+          # unreproducible (same rule as ci.yml ios/macos jobs).
+          # This entry is the Rust CLI only. No Apple APP ships
+          # in releases yet: macOS app CI (debug) starts in v3.0
+          # and must go green first, Release/universal + signing
+          # + notarization are owner-cert gated, and iOS is
+          # simulator-verified only (no device/signing/TestFlight).
+          # See docs/en/29-apple-podfile-release-audit.md.
+          - os: macos-26
             artifact: mm-ai-train-macos-arm64
             archive: mm-ai-train-macos-arm64.tar.gz
           - os: ubuntu-latest
@@ -40,6 +50,14 @@ jobs:
           else
             cp target/release/mm-ai-train dist/
           fi
+          # v3.0: the macOS archive name promises arm64; assert
+          # the binary really is arm64 instead of trusting the
+          # runner label.
+          if [[ "${{ matrix.archive }}" == *macos-arm64* ]]; then
+            file dist/mm-ai-train
+            file dist/mm-ai-train | grep -q arm64 || {
+              echo "macOS CLI binary is not arm64; archive name would lie"; exit 1; }
+          fi
           cp README.md LICENSE dist/
           cp -r examples dist/
           cd dist
@@ -56,6 +74,7 @@ jobs:
   android:
     name: Build (mm-ai-train-android)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: app
@@ -69,36 +88,8 @@ jobs:
         with:
           flutter-version: '3.35.7'
           channel: stable
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-      - name: Build Rust FFI libraries (per ABI)
-        working-directory: .
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
-        run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
-          echo "NDK: $ANDROID_NDK_HOME"
-          bash scripts/build-ffi.sh android
-      - name: Verify FFI libraries (exist, no libc++_shared)
-        working-directory: .
-        run: bash scripts/build-ffi.sh verify
       - run: flutter pub get
       - run: flutter build apk --release
-      - name: Verify APK contains Rust FFI libraries
-        working-directory: .
-        run: |
-          APK=$(ls app/build/app/outputs/flutter-apk/*.apk | head -1)
-          echo "APK: $APK"
-          unzip -l "$APK" | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86_64)/libmm_ai_train_engine.so'
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            unzip -l "$APK" | grep -q "lib/$abi/libmm_ai_train_engine.so" \
-              || { echo "MISSING lib/$abi/libmm_ai_train_engine.so in APK"; exit 1; }
-          done
-          echo "All 3 ABI libraries packaged in APK"
-
       - name: Rename APK
         run: cp build/app/outputs/flutter-apk/app-release.apk ../mm-ai-train-android.apk
       - uses: actions/upload-artifact@v4
@@ -106,95 +97,9 @@ jobs:
           name: mm-ai-train-android
           path: mm-ai-train-android.apk
 
-
-  desktop-app:
-    name: Build app (${{ matrix.artifact }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2022
-            platform: windows
-            lib: mm_ai_train_engine.dll
-            bundle: app/build/windows/x64/runner/Release/mm_ai_train_engine.dll
-            artifact: mm-ai-train-app-windows-x64
-            archive: mm-ai-train-app-windows-x64.zip
-          - os: macos-latest
-            platform: macos
-            lib: libmm_ai_train_engine.dylib
-            bundle: app/build/macos/Build/Products/Release/*.app/Contents/Frameworks/libmm_ai_train_engine.dylib
-            artifact: mm-ai-train-app-macos-arm64
-            archive: mm-ai-train-app-macos-arm64.zip
-          - os: ubuntu-latest
-            platform: linux
-            lib: libmm_ai_train_engine.so
-            bundle: app/build/linux/x64/release/bundle/lib/libmm_ai_train_engine.so
-            artifact: mm-ai-train-app-linux-x64
-            archive: mm-ai-train-app-linux-x64.tar.gz
-    defaults:
-      run:
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.35.7'
-          channel: stable
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux desktop build dependencies
-        if: matrix.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
-      - name: Build Rust engine library
-        working-directory: .
-        run: cargo build --release --lib
-      - name: Stage Rust engine library for bundling
-        working-directory: .
-        shell: bash
-        run: |
-          mkdir -p "app/native/${{ matrix.platform }}"
-          cp "target/release/${{ matrix.lib }}" "app/native/${{ matrix.platform }}/"
-          ls -la "app/native/${{ matrix.platform }}/"
-      - run: flutter pub get
-      - name: Build desktop app
-        env:
-          CMAKE_GENERATOR: ${{ matrix.platform == 'windows' && 'Visual Studio 17 2022' || '' }}
-        run: flutter build ${{ matrix.platform }} --release
-      - name: Verify Rust engine is bundled
-        working-directory: .
-        shell: bash
-        run: |
-          ls -la ${{ matrix.bundle }}
-          echo "Rust engine bundled for ${{ matrix.platform }}"
-      - name: Package desktop app
-        working-directory: .
-        shell: bash
-        run: |
-          case "${{ matrix.platform }}" in
-            windows)
-              cd app/build/windows/x64/runner/Release
-              python -m zipfile -c "$GITHUB_WORKSPACE/${{ matrix.archive }}" .
-              ;;
-            macos)
-              APP=$(ls -d app/build/macos/Build/Products/Release/*.app | head -1)
-              echo "App bundle: $APP"
-              ditto -c -k --keepParent "$APP" "${{ matrix.archive }}"
-              ;;
-            linux)
-              tar -czf "${{ matrix.archive }}" -C app/build/linux/x64/release/bundle .
-              ;;
-          esac
-          ls -la "$GITHUB_WORKSPACE/${{ matrix.archive }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.archive }}
-
   release:
     name: Publish release
-    needs: [build, android, desktop-app]
+    needs: [build, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

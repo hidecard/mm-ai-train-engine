@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # v3.0: macOS pinned (macos-26), not floating latest.
+        os: [ubuntu-latest, windows-latest, macos-26]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -308,4 +309,177 @@ jobs:
             /tmp/flutter-ios-build.log
             /tmp/runner-symbols.txt
             app/ios/Podfile.lock
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS app + Rust FFI (debug)
+    # v3.0: macOS had no committed Podfile (first local
+    # `flutter build macos` auto-generated one, unreviewed) and
+    # no CI job at all, so the macOS app + file_picker pod +
+    # bundled Rust dylib were never built on a Mac in CI. The
+    # Podfile is now committed (Flutter 3.35.7 template,
+    # platform 10.15 = MACOSX_DEPLOYMENT_TARGET) with the Pods
+    # xcconfig includes the Flutter tool would inject, and this
+    # job mirrors the ios job: explicit verbose pod install with
+    # Podfile.lock handling (--deployment when a lock is
+    # committed, generate + print + upload it when not), staged
+    # Rust cdylib, verbose build, nm symbol check on the bundled
+    # dylib. Debug only: ONLY_ACTIVE_ARCH keeps it arm64 on this
+    # runner; a Release build is universal while the staged Rust
+    # dylib is single-arch, so Release/universal stays unproven
+    # (docs ch. 29) until a fat dylib is staged.
+    # continue-on-error UNTIL FIRST GREEN, same rule iOS had
+    # until CI run #316 (v2.9 removed its mask): this wiring was
+    # written without a Mac. Remove the mask in the release
+    # after the first green run and record that run number here;
+    # check-ffi-symbols.py gate allows a job-level mask ONLY in
+    # this job and forbids it in the ios job.
+    # Pinned (not macos-latest) for the same Flutter/Xcode drift
+    # reason as the ios job; bump deliberately with Flutter.
+    runs-on: macos-26
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      COCOAPODS_DISABLE_STATS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain diagnostics (non-fatal, default Xcode)
+        run: |
+          sw_vers || true
+          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-<unset: runner default Xcode>}"
+          xcode-select -p || echo "xcode-select -p failed (non-fatal; using runner default)"
+          xcodebuild -version || echo "xcodebuild -version failed (non-fatal; build step decides)"
+          pod --version || echo "CocoaPods not on PATH yet (flutter build installs pods)"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: FFI symbol parity (fail fast, no Mac build needed)
+        run: python3 scripts/check-ffi-symbols.py
+      - name: Build + stage macOS Rust cdylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --lib
+          mkdir -p app/native/macos
+          cp -f target/release/libmm_ai_train_engine.dylib \
+            app/native/macos/libmm_ai_train_engine.dylib
+          file app/native/macos/libmm_ai_train_engine.dylib
+          xcrun lipo -archs app/native/macos/libmm_ai_train_engine.dylib
+      - name: Set up Flutter 3.35.7
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - name: Flutter pub get (generates Flutter-Generated.xcconfig for pods)
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter pub get
+          test -f macos/Flutter/ephemeral/Flutter-Generated.xcconfig || {
+            echo "MISSING macos/Flutter/ephemeral/Flutter-Generated.xcconfig after pub get;"
+            echo "Podfile flutter_root would raise. ls macos/Flutter/ephemeral:"
+            ls -la macos/Flutter/ephemeral || true; exit 1; }
+          grep -E 'FLUTTER_ROOT|FLUTTER_BUILD' \
+            macos/Flutter/ephemeral/Flutter-Generated.xcconfig || true
+      - name: Cache CocoaPods (macOS Pods + spec repo, keyed on Podfile/lock)
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/macos/Pods
+            ~/.cocoapods
+          key: ${{ runner.os }}-macos-pods-${{ hashFiles('app/macos/Podfile', 'app/macos/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-pods-
+      - name: CocoaPods install macOS (explicit, verbose, Podfile.lock handled)
+        working-directory: app/macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "pod: $(command -v pod || echo MISSING)"
+          pod --version
+          # No macOS Podfile.lock is committed yet (needs a Mac
+          # to generate; v3.0). First run that reaches here
+          # generates it via plain `pod install`; it is printed
+          # below and uploaded as an artifact so it can be
+          # committed, after which --deployment pins resolution
+          # and fails loudly if the lock drifts from the Podfile.
+          # Same handling as the ios job's lock (docs ch. 29).
+          if [ -f Podfile.lock ]; then
+            echo "Podfile.lock present: pod install --deployment"
+            pod install --deployment --verbose 2>&1 \
+              | tee /tmp/pod-install-macos.log
+          else
+            echo "No Podfile.lock yet: pod install (generates it)"
+            pod install --verbose 2>&1 | tee /tmp/pod-install-macos.log
+          fi
+          test -f Podfile.lock || {
+            echo "pod install produced no Podfile.lock"; ls -la; exit 1; }
+          test -d Pods || {
+            echo "pod install produced no Pods/ directory"; ls -la; exit 1; }
+          echo "== Podfile.lock (commit this from the artifact) =="
+          cat Podfile.lock
+          shasum -a 256 Podfile.lock
+      - name: Show resolved macOS build settings (non-fatal)
+        working-directory: app
+        shell: bash
+        run: |
+          xcodebuild -workspace macos/Runner.xcworkspace \
+            -scheme Runner -configuration Debug \
+            -showBuildSettings 2>/dev/null \
+            | grep -E ' (ARCHS|EXCLUDED_ARCHS|ONLY_ACTIVE_ARCH|MACOSX_DEPLOYMENT_TARGET|PLATFORM_NAME|SDKROOT) =' \
+            || echo "showBuildSettings unavailable (non-fatal; build decides)"
+      - name: Build macOS app (debug, verbose)
+        working-directory: app
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build macos --debug -v 2>&1 \
+            | tee /tmp/flutter-macos-build.log
+      - name: Check Rust dylib bundled + all mmte_* symbols (nm)
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find app/build/macos -maxdepth 6 -name '*.app' -type d | head -1)
+          test -n "$APP" || { echo "MISSING macOS app bundle"; \
+            find app/build/macos -maxdepth 6 | head -50; exit 1; }
+          echo "app bundle: $APP"
+          ls -la "$APP/Contents/Frameworks" || true
+          DYLIB="$APP/Contents/Frameworks/libmm_ai_train_engine.dylib"
+          test -f "$DYLIB" || {
+            echo "MISSING bundled Rust dylib: $DYLIB"
+            echo "Staged app/native/macos/ was not bundled by the"
+            echo "Runner script phase, or the build used the Dart"
+            echo "fallback. ls app/native/macos:"; ls -la app/native/macos; exit 1; }
+          file "$DYLIB"
+          xcrun lipo -archs "$DYLIB"
+          xcrun nm -gU "$DYLIB" > /tmp/macos-symbols.txt
+          wc -l /tmp/macos-symbols.txt
+          grep -c ' _mmte_' /tmp/macos-symbols.txt || true
+          python3 scripts/check-ffi-symbols.py \
+            --nm-file /tmp/macos-symbols.txt
+      - name: Print macOS failure summary (error lines + log tails)
+        if: failure()
+        shell: bash
+        run: |
+          for log in /tmp/pod-install-macos.log /tmp/flutter-macos-build.log; do
+            if [ -f "$log" ]; then
+              echo "===== $log : error lines ====="
+              grep -nE 'error:|Error|ERROR|BUILD FAILED|failed' "$log" \
+                | head -50 || true
+              echo "===== $log : last 100 lines ====="
+              tail -100 "$log"
+            else
+              echo "===== $log : not created (earlier step failed) ====="
+            fi
+          done
+      - name: Upload macOS logs + generated Podfile.lock (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-build-log
+          path: |
+            /tmp/pod-install-macos.log
+            /tmp/flutter-macos-build.log
+            /tmp/macos-symbols.txt
+            app/macos/Podfile.lock
           if-no-files-found: ignore

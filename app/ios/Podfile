@@ -56,6 +56,16 @@ post_install do |installer|
       if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 13.0
         config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '13.0'
       end
+      # v2.8: arm64 simulator only. The Rust engine stages an
+      # aarch64-apple-ios-sim slice and there is no x86_64
+      # simulator slice (v2.6); if Xcode/CocoaPods also builds an
+      # x86_64 simulator slice, -force_load of the arm64-only
+      # archive fails at link time, minutes into the build.
+      # Exclude x86_64 (and long-dead i386, which Flutter's own
+      # helper excludes) for every pod target; Runner/RunnerTests
+      # carry the same setting in project.pbxproj (all 9 configs,
+      # gate-checked by scripts/check-ffi-symbols.py).
+      config.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = 'i386 x86_64'
     end
   end
 end

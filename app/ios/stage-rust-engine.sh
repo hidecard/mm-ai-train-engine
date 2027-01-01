@@ -42,7 +42,25 @@ mkdir -p "$DEST_DIR"
 DEST="$DEST_DIR/libmm_ai_train_engine.a"
 rm -f "$DEST"
 
+echo "Stage Rust engine: PLATFORM_NAME=$PLATFORM_NAME ARCHS=$ARCHS DEPLOY_TARGET=$DEPLOY_TARGET SRC=$SRC DEST=$DEST"
 if [ -s "$SRC" ]; then
+  # v2.8: verify the staged archive actually contains every arch
+  # Xcode is about to link. The simulator slice is arm64-only
+  # (aarch64-apple-ios-sim, no x86_64 slice since v2.6); if an
+  # x86_64 simulator slice sneaks back in (missing
+  # EXCLUDED_ARCHS), fail HERE with the cause named instead of
+  # dying minutes later in ld with missing mmte_* symbols.
+  LIB_ARCHS="$(xcrun lipo -archs "$SRC" 2>/dev/null || echo unknown)"
+  echo "Staged Rust engine archs: $LIB_ARCHS (linking ARCHS=$ARCHS)"
+  for ARCH in $ARCHS; do
+    case " $LIB_ARCHS " in
+      *" $ARCH "*) ;;
+      *)
+        echo "error: Stage Rust engine: staged $SRC has archs [$LIB_ARCHS] but Xcode is linking ARCHS=[$ARCHS] for $PLATFORM_NAME; missing $ARCH. Simulator builds are arm64-only: check EXCLUDED_ARCHS[sdk=iphonesimulator*]=x86_64 in project.pbxproj + Podfile post_install." >&2
+        exit 1
+        ;;
+    esac
+  done
   cp -f "$SRC" "$DEST"
   echo "Linking Rust engine: $SRC ($(wc -c < "$DEST" | tr -d ' ') bytes, PLATFORM_NAME=$PLATFORM_NAME ARCHS=$ARCHS)"
 else

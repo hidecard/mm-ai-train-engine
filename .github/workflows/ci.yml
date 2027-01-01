@@ -124,6 +124,29 @@ jobs:
     # `bash scripts/...` needs neither. The gate
     # (check-ffi-symbols.py) forbids dot-slash scripts and bare
     # `scripts/*.sh` invocations in every workflow.
+    # v2.8: the job now runs ~4m25 before exit 1, so it gets
+    # deep into pod install / xcodebuild / link. Static audit
+    # found the likely late failures and hardened each:
+    # (1) NO EXCLUDED_ARCHS anywhere — an x86_64 simulator slice
+    #     would link against the arm64-only Rust archive and die
+    #     in ld minutes in. Now EXCLUDED_ARCHS[sdk=iphonesimulator*]
+    #     =x86_64 in all 9 pbxproj configs + Podfile post_install
+    #     (every pod target), deployment target 13.0 explicit in
+    #     all 9 configs, and the stage script verifies staged
+    #     archs vs $ARCHS and names the cause if they differ.
+    # (2) pod install was implicit inside `flutter build` with
+    #     no committed Podfile.lock — a fresh resolve whose
+    #     failure hid inside the Flutter log. Now an explicit,
+    #     named, verbose CocoaPods step BEFORE the build:
+    #     --deployment when a lock exists, plain install (which
+    #     generates Podfile.lock) when it does not; the generated
+    #     lock is printed and uploaded as an artifact every run
+    #     so it can be committed from the first run that makes
+    #     one, after which --deployment pins it.
+    # (3) Every stage is its own named step (pub get / pods /
+    #     build settings / build / nm), verbose, with a failure
+    #     step printing the error lines + log tails, so the next
+    #     red run says WHICH stage and WHY without log archaeology.
     # Remove continue-on-error once this job passes, and update
     # docs/en/23 + docs/my/23 in the same change. The job's own
     # steps still fail loudly; only the workflow conclusion is
@@ -134,6 +157,8 @@ jobs:
     # unreproducible. Bump deliberately with the Flutter version.
     runs-on: macos-26
     timeout-minutes: 60
+    env:
+      COCOAPODS_DISABLE_STATS: 'true'
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain diagnostics (non-fatal, default Xcode)
@@ -153,23 +178,78 @@ jobs:
         run: bash scripts/build-ios-ffi.sh
       - name: Verify staged iOS libraries (archs + all mmte_* symbols)
         run: bash scripts/build-ios-ffi.sh verify
-      - uses: subosito/flutter-action@v2
+      - name: Set up Flutter 3.35.7
+        uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.35.7'
           channel: stable
-      - name: Flutter diagnostics
+      - name: Flutter pub get (generates Generated.xcconfig for pods)
         working-directory: app
+        shell: bash
         run: |
-          flutter --version || true
+          set -euo pipefail
+          flutter --version
           flutter pub get
-      - name: Build iOS simulator app (no codesign)
+          test -f ios/Flutter/Generated.xcconfig || {
+            echo "MISSING ios/Flutter/Generated.xcconfig after pub get;"
+            echo "Podfile flutter_root would raise. ls ios/Flutter:"
+            ls -la ios/Flutter; exit 1; }
+          grep -E 'FLUTTER_ROOT|FLUTTER_BUILD' ios/Flutter/Generated.xcconfig || true
+      - name: Cache CocoaPods (Pods + spec repo, keyed on Podfile/lock)
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/ios/Pods
+            ~/.cocoapods
+          key: ${{ runner.os }}-pods-${{ hashFiles('app/ios/Podfile', 'app/ios/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+      - name: CocoaPods install (explicit, verbose, Podfile.lock handled)
+        working-directory: app/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "pod: $(command -v pod || echo MISSING)"
+          pod --version
+          # No Podfile.lock is committed yet (needs a Mac to
+          # generate; v2.4-v2.7). First run that reaches here
+          # generates it via plain `pod install`; it is printed
+          # below and uploaded as an artifact so it can be
+          # committed, after which --deployment pins resolution
+          # and fails loudly if the lock drifts from the Podfile.
+          if [ -f Podfile.lock ]; then
+            echo "Podfile.lock present: pod install --deployment"
+            pod install --deployment --verbose 2>&1 \
+              | tee /tmp/pod-install.log
+          else
+            echo "No Podfile.lock yet: pod install (generates it)"
+            pod install --verbose 2>&1 | tee /tmp/pod-install.log
+          fi
+          test -f Podfile.lock || {
+            echo "pod install produced no Podfile.lock"; ls -la; exit 1; }
+          test -d Pods || {
+            echo "pod install produced no Pods/ directory"; ls -la; exit 1; }
+          echo "== Podfile.lock (commit this from the artifact) =="
+          cat Podfile.lock
+          shasum -a 256 Podfile.lock
+      - name: Show resolved iOS build settings (non-fatal)
+        continue-on-error: true
+        working-directory: app
+        shell: bash
+        run: |
+          xcodebuild -workspace ios/Runner.xcworkspace \
+            -scheme Runner -sdk iphonesimulator \
+            -configuration Debug -showBuildSettings 2>/dev/null \
+            | grep -E ' (ARCHS|EXCLUDED_ARCHS|ONLY_ACTIVE_ARCH|IPHONEOS_DEPLOYMENT_TARGET|PLATFORM_NAME|SDKROOT) =' \
+            || echo "showBuildSettings unavailable (non-fatal; build decides)"
+      - name: Build iOS simulator app (no codesign, verbose)
         working-directory: app
         shell: bash
         run: |
           set -o pipefail
           flutter build ios --simulator --debug --no-codesign -v 2>&1 \
             | tee /tmp/flutter-ios-build.log
-      - name: Check all mmte_* symbols linked into Runner
+      - name: Check all mmte_* symbols linked into Runner (nm)
         shell: bash
         run: |
           set -euo pipefail
@@ -188,18 +268,37 @@ jobs:
             if [ -f "$bin" ]; then
               echo "== nm $bin"
               file "$bin"
+              xcrun lipo -archs "$bin" || true
               xcrun nm -gU "$bin" >> /tmp/runner-symbols.txt
             fi
           done
           wc -l /tmp/runner-symbols.txt
+          grep -c ' _mmte_' /tmp/runner-symbols.txt || true
           python3 scripts/check-ffi-symbols.py \
             --nm-file /tmp/runner-symbols.txt
-      - name: Upload iOS build log on failure
+      - name: Print iOS failure summary (error lines + log tails)
         if: failure()
+        shell: bash
+        run: |
+          for log in /tmp/pod-install.log /tmp/flutter-ios-build.log; do
+            if [ -f "$log" ]; then
+              echo "===== $log : error lines ====="
+              grep -nE 'error:|Error|ERROR|BUILD FAILED|failed' "$log" \
+                | head -50 || true
+              echo "===== $log : last 100 lines ====="
+              tail -100 "$log"
+            else
+              echo "===== $log : not created (earlier step failed) ====="
+            fi
+          done
+      - name: Upload iOS logs + generated Podfile.lock (always)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ios-build-log
           path: |
+            /tmp/pod-install.log
             /tmp/flutter-ios-build.log
             /tmp/runner-symbols.txt
+            app/ios/Podfile.lock
           if-no-files-found: ignore

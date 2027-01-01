@@ -97,7 +97,9 @@ jobs:
 
   ios:
     name: iOS app + Rust FFI (simulator)
-    # continue-on-error until first green on a real macOS runner:
+    # Was continue-on-error until first green on a real macOS
+    # runner; that first green was CI run #316 (v2.9 removes the
+    # job-level mask below, so this job now gates the workflow).
     # the Xcode wiring (stage script phase + -force_load) was
     # written without a Mac, and the v2.3 run of this job failed.
     # v2.4 hardens every known failure mode (committed Podfile,
@@ -147,11 +149,16 @@ jobs:
     #     build settings / build / nm), verbose, with a failure
     #     step printing the error lines + log tails, so the next
     #     red run says WHICH stage and WHY without log archaeology.
-    # Remove continue-on-error once this job passes, and update
-    # docs/en/23 + docs/my/23 in the same change. The job's own
-    # steps still fail loudly; only the workflow conclusion is
-    # masked until then.
-    continue-on-error: true
+    # v2.9: first green was CI run #316 — the v2.8 hardening
+    # (EXCLUDED_ARCHS + explicit pod install + named steps) got
+    # the arm64 simulator build + nm symbol check through on a
+    # real macOS runner. Job-level continue-on-error is REMOVED:
+    # an iOS failure now fails the workflow. Only the two
+    # diagnostics steps below stay step-level non-fatal (they
+    # print context; the real build/nm steps decide). Honest
+    # scope: simulator-verified only — no physical-device,
+    # signing, or App Store verification yet. Recorded in
+    # docs/en/28 + docs/my/28 (and noted in ch. 23 EN+MY).
     # Pinned (not macos-latest): Flutter 3.35.7 + Xcode drift is a
     # real failure class, and a moving runner makes a red job
     # unreproducible. Bump deliberately with the Flutter version.

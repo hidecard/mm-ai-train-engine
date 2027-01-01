@@ -40,14 +40,15 @@ Train small models on your own data, on your own machine:
   horizon), optional future exogenous inputs (`--future-exog`, MLP + GRU),
   split-conformal prediction intervals (`--interval 80|90|95`), honest
   naive-baseline metrics (`train-forecast` / `predict-forecast`)
-- **Flutter app** (Android / Windows / macOS / Linux; iOS scaffold with
-  Rust static-link wiring, device-unverified) with a Train page and a Bot
-  page; models move freely between app and CLI
+- **Flutter app** (Android / Windows / macOS / Linux; iOS simulator
+  build verified in CI — first green run #316, v2.9 — with Rust
+  static-link wiring; physical device still unverified) with a Train
+  page and a Bot page; models move freely between app and CLI
 - **Browser WASM demo** (`web/`) — train a tiny MLP / GPT / forecast model
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v2.8.0** · App **1.25.0** · MIT license
+Engine **v2.9.0** · App **1.26.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -207,6 +208,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 25. [iOS arm64-simulator target fix, missing-labels prep, version sweep](docs/en/25-ios-arm64-simulator-labels.md) · [iOS arm64-simulator, labels](docs/my/25-ios-arm64-simulator-labels.md)
 26. [iOS CI script invocation fix, version sweep](docs/en/26-ios-ci-script-invocation.md) · [iOS CI script invocation](docs/my/26-ios-ci-script-invocation.md)
 27. [iOS CI late-failure hardening, version sweep](docs/en/27-ios-ci-late-failure-hardening.md) · [iOS CI late-failure hardening](docs/my/27-ios-ci-late-failure-hardening.md)
+28. [iOS CI first green, continue-on-error removed, version sweep](docs/en/28-ios-ci-first-green.md) · [iOS CI first green](docs/my/28-ios-ci-first-green.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

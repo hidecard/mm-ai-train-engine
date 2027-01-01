@@ -4,6 +4,41 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v2.9.0 — 2027-01-01
+
+iOS CI first green + full version sweep.
+Engine 2.9.0, app 1.26.0.
+
+- iOS CI: **first green was CI run #316** — the v2.8 hardening
+  got the whole `ios` job through on the pinned `macos-26`
+  runner (Rust device+simulator static libraries staged and
+  arch-verified, explicit verbose `pod install`,
+  `flutter build ios --simulator --debug --no-codesign`, nm
+  check confirming every `mmte_*` export linked into Runner).
+  The job-level `continue-on-error` mask is **removed**: an iOS
+  failure now fails the workflow. Only the two diagnostics
+  steps (toolchain, resolved build settings) stay step-level
+  non-fatal by design. `check-ffi-symbols.py` gate forbids the
+  job-level flag coming back, requires exactly those two
+  step-level ones and the CI #316 record (negative-tested).
+  Chapter 23 EN+MY carries the v2.9 update note. Honest scope:
+  **simulator-verified only** — physical device, signing,
+  TestFlight and App Store are still unverified and not
+  claimed; README/app README say so. No committed
+  `Podfile.lock` yet (still generated/uploaded as artifact;
+  `--deployment` takes over once committed).
+- Community pack refreshed to v2.9.0/28 chapters (welcome,
+  seed announcement, owner checklist) — files only, nothing
+  posted/created.
+- Version sweep: engine 2.9.0 / app 1.26.0+28 / docs 28
+  chapters across Cargo, pubspec, About, README + docs index,
+  app README, SUPPORT, bug/Q&A templates, labels list,
+  community pack. Historical chapters/changelog keep their
+  own versions.
+- App 1.26.0+28: About Docs row says 28 chapters; widget-tested
+  phone/desktop x light/dark (`app/test/v29_about_docs_test.dart`).
+- Docs EN+MY 28-ios-ci-first-green.
+
 ## v2.8.0 — 2027-01-01
 
 iOS CI late-failure hardening + full version sweep.

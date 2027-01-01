@@ -6,7 +6,7 @@ you help fastest. English and Myanmar are both welcome.
 
 | Need | Where |
 |---|---|
-| Learn how something works | [docs/](docs/README.md) — 27 chapters, English + မြန်မာ; also `mm-ai-train <command> --help` |
+| Learn how something works | [docs/](docs/README.md) — 28 chapters, English + မြန်မာ; also `mm-ai-train <command> --help` |
 | Usage question | GitHub Discussions → **Q&A** |
 | Idea or feature request | Discussions → **Ideas**, or the feature-request template |
 | Bug | Issues → **Bug report** template (include version, OS, exact command, small reproduction) |

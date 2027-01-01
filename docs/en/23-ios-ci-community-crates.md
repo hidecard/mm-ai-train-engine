@@ -81,6 +81,12 @@ branches with a fake `xcrun`, stub compiled with host `cc` and
 same change that records the green run here. A simulator green is
 still not a device/App Store verification.
 
+**Update (v2.9): done.** The first green was CI run #316 (arm64
+simulator build + nm symbol check on a macOS runner); v2.9 removes
+the job-level `continue-on-error`, so the iOS job now gates CI.
+Simulator-verified only — device/signing/App Store still
+unverified. See chapter 28.
+
 ## Community launch prep
 
 `docs/community/good-first-issues.md` is the ready-to-post pack:

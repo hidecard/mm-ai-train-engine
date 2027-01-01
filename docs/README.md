@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v2.8.0 · App 1.25.0**
+**Engine v2.9.0 · App 1.26.0**
 
 ## English
 
@@ -35,6 +35,7 @@ account, no network needed for training or prediction.
 25. [iOS arm64-simulator target fix, missing-labels prep, version sweep](en/25-ios-arm64-simulator-labels.md) — rust-std `aarch64-apple-ios` + `aarch64-apple-ios-sim` only (no x86_64 simulator slice), canonical labels list + label-sweep gate (files only, nothing created), app About 25 chapters
 26. [iOS CI script invocation fix, version sweep](en/26-ios-ci-script-invocation.md) — `bash scripts/build-ios-ffi.sh` everywhere (CI/release/docs), gate forbids `./scripts` + bare `scripts/*.sh` in workflows, app About 26 chapters
 27. [iOS CI late-failure hardening, version sweep](en/27-ios-ci-late-failure-hardening.md) — EXCLUDED_ARCHS x86_64 simulator excluded everywhere, explicit verbose pod install + Podfile.lock handling, split named steps + failure summary, app About 27 chapters
+28. [iOS CI first green, continue-on-error removed, version sweep](en/28-ios-ci-first-green.md) — first green CI run #316 (arm64 simulator build + nm check), job-level continue-on-error removed so iOS now gates CI, simulator-verified only (device not), app About 28 chapters
 
 ## မြန်မာ
 
@@ -65,10 +66,11 @@ account, no network needed for training or prediction.
 25. [iOS arm64-simulator target ပြင်ဆင်မှု၊ missing-labels ပြင်ဆင်မှုနှင့် version sweep](my/25-ios-arm64-simulator-labels.md) — rust-std `aarch64-apple-ios` + `aarch64-apple-ios-sim` သာ (x86_64 simulator slice မရှိ), canonical labels စာရင်း + label-sweep gate (file များသာ, ဘာမှ မဆောက်ရသေး), app About 25 chapters
 26. [iOS CI script invocation ပြင်ဆင်မှုနှင့် version sweep](my/26-ios-ci-script-invocation.md) — နေရာတိုင်းမှာ `bash scripts/build-ios-ffi.sh` (CI/release/docs), workflow များထဲမှာ `./scripts` နဲ့ bare `scripts/*.sh` ကို gate က တားတယ်, app About 26 chapters
 27. [iOS CI late-failure hardening နှင့် version sweep](my/27-ios-ci-late-failure-hardening.md) — EXCLUDED_ARCHS ဖြင့် x86_64 simulator slice ကို နေရာတိုင်း ဖယ်ထားတယ်, explicit verbose pod install + Podfile.lock handling, split named step များနှင့် failure summary, app About 27 chapters
+28. [iOS CI first green, continue-on-error ဖြုတ်ပြီး version sweep](my/28-ios-ci-first-green.md) — ပထမဆုံး green CI run #316 (arm64 simulator build + nm check), job-level continue-on-error ဖြုတ်လိုက်လို့ iOS က CI ကို gate လုပ်ပြီ, simulator သာ verified (device မဟုတ်), app About 28 chapters
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.8.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v2.9.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

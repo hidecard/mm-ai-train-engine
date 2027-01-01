@@ -1,12 +1,12 @@
-# Community launch pack — good-first-issues + Discussions (v2.8, post-ready)
+# Community launch pack — good-first-issues + Discussions (v2.9, post-ready)
 
-Post-ready drafts refreshed in v2.8.0 (engine 2.8.0, app 1.25.0,
-docs 27 chapters). **Nothing here is posted automatically, and
-this v2.8 change posts/creates nothing — files only**: the owner
+Post-ready drafts refreshed in v2.9.0 (engine 2.9.0, app 1.26.0,
+docs 28 chapters). **Nothing here is posted automatically, and
+this v2.9 change posts/creates nothing — files only**: the owner
 creates any missing labels (canonical list: `.github/labels.yml`
 + [labels.md](labels.md), gated by `scripts/check-labels.py`)
 and categories and posts these from the GitHub web UI, in the
-checklist order below, after pushing/releasing v2.8.0
+checklist order below, after pushing/releasing v2.9.0
 so every link and count is true. Keep the honest status lines
 (iOS unverified until the CI `ios` job is green on a Mac runner,
 crates.io not published) until evidence changes.
@@ -358,11 +358,11 @@ the repo point at them and silently do nothing until enabled:
 
 ### 2.2 Owner checklist (in order)
 
-- [ ] Push/release v2.8.0 (incl. docs ch. 27) first, so every
+- [ ] Push/release v2.9.0 (incl. docs ch. 28) first, so every
       link/count below is true when the posts go up. Counts were
-      swept in the v2.8 change itself (27 chapters in
+      swept in the v2.9 change itself (28 chapters in
       `.github/DISCUSSION_TEMPLATE/q-a.yml`, `SUPPORT.md`, welcome
-      §2.3; placeholders engine 2.8.0 / app 1.25.0) — re-check them
+      §2.3; placeholders engine 2.9.0 / app 1.26.0) — re-check them
       if the version moves again before posting.
 - [ ] Repo **Settings → General → Features → Discussions** ✔ enable.
       (Optionally set the welcome category/title GitHub offers; the
@@ -397,8 +397,8 @@ the repo point at them and silently do nothing until enabled:
 - [ ] Post §2.3 welcome in **Announcements**, then pin it
       (post `···` menu → Pin discussion). Verify it shows pinned on the
       Discussions index, logged-out view included.
-- [ ] Post seed posts §2.4 (Announcements v2.8.0, Show and tell, Ideas);
-      optionally pin the v2.8.0 announcement too (GitHub allows a few
+- [ ] Post seed posts §2.4 (Announcements v2.9.0, Show and tell, Ideas);
+      optionally pin the v2.9.0 announcement too (GitHub allows a few
       pins — welcome + latest release is a good pair; unpin old release
       posts as new ones land).
 - [ ] Create the Part 1 issues (labels now exist), each with
@@ -420,8 +420,8 @@ the repo point at them and silently do nothing until enabled:
 > written from scratch in pure Rust (std only, zero crates), plus a
 > Flutter app and a browser WASM demo. Train small models on your own
 > data, on your own machine — no framework, no API key, no account,
-> nothing uploaded. Current release: **v2.8.0** (app 1.25.0),
-> docs in English and မြန်မာ (27 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
+> nothing uploaded. Current release: **v2.9.0** (app 1.26.0),
+> docs in English and မြန်မာ (28 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
 >
 > Honest scale, up front: these are **tiny** models (tabular MLP, tiny
 > GPT/llama, small CNN, audio classifier, forecast model) that learn
@@ -434,7 +434,7 @@ the repo point at them and silently do nothing until enabled:
 > languages.
 >
 > ### Where to post
-> - **Q&A** — how do I…? (checked the docs first? 27 chapters, EN + မြန်မာ,
+> - **Q&A** — how do I…? (checked the docs first? 28 chapters, EN + မြန်မာ,
 >   and `mm-ai-train <command> --help` is the exact flag reference)
 > - **Ideas** — features you wish existed. Project rules apply:
 >   std-only core, offline, no API key, honest limits.
@@ -478,25 +478,22 @@ the repo point at them and silently do nothing until enabled:
 ### 2.4 Seed discussion posts (paste-ready)
 
 **Seed 1 — Announcements (post first, pin alongside welcome)**
-Title: `Mm AI Train Engine v2.8.0 released`
+Title: `Mm AI Train Engine v2.9.0 released`
 
-> **v2.8.0 is out.**
-> - iOS CI late-failure hardening: the job ran ~4m25 before
->   failing, deep in pod install / xcodebuild / link. Now
->   EXCLUDED_ARCHS excludes the x86_64 simulator slice in all
->   Xcode configs + every pod target (the Rust archive is
->   arm64-simulator only), pod install is an explicit verbose
->   step with Podfile.lock handling (generated lock uploaded
->   as an artifact to commit, then --deployment pins it), and
->   every stage is a named step with a failure summary. Still
->   unverified until the iOS job is green on a Mac runner;
->   see docs chapter 27.
-> - Community pack refreshed to v2.8.0/27 chapters (welcome,
+> **v2.9.0 is out.**
+> - iOS CI first green: CI run #316 passed the iOS job on a
+>   real macOS runner (arm64 simulator build + nm check that
+>   every mmte_* symbol is linked into Runner), so the
+>   job-level continue-on-error mask is removed — an iOS
+>   failure now fails CI. Simulator-verified only; physical
+>   device / signing / App Store still unverified. See docs
+>   chapter 28.
+> - Community pack refreshed to v2.9.0/28 chapters (welcome,
 >   seed posts, 8 good-first-issue drafts).
-> - Version sweep: engine 2.8.0 / app 1.25.0 everywhere (README,
+> - Version sweep: engine 2.9.0 / app 1.26.0 everywhere (README,
 >   docs index, About page, templates, SUPPORT).
-> - App 1.25.0: About Docs row now says 27 chapters (EN+MY).
-> Details: docs/en/27-ios-ci-late-failure-hardening.md
+> - App 1.26.0: About Docs row now says 28 chapters (EN+MY).
+> Details: docs/en/28-ios-ci-first-green.md
 > (+ docs/my/ twin).
 >
 > Downloads (Windows/macOS/Linux CLI, Android APK, `SHA256SUMS`) are on
@@ -505,9 +502,10 @@ Title: `Mm AI Train Engine v2.8.0 released`
 > install and uploads nothing.
 >
 > Honest status, unchanged unless noted above: iOS is wired but
-> **unverified on Apple hardware** [UPDATE ONLY WITH CI/DEVICE EVIDENCE];
+> **simulator-verified in CI (first green run #316), physical
+> device still unverified** [UPDATE ONLY WITH DEVICE EVIDENCE];
 > the crate is **not published on crates.io yet**; models are tiny and
-> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 27.
+> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 28.
 >
 > Questions → Q&A. Bugs → issue template (version + OS + exact command).
 > မြန်မာလိုလည်း မေးလို့ရပါတယ်။

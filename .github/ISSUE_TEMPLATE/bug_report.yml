@@ -30,7 +30,7 @@ body:
     attributes:
       label: Versions
       description: Engine version (mm-ai-train --version) and/or app version, or the commit you built from
-      placeholder: "engine 2.7.0, app 1.24.0"
+      placeholder: "engine 2.8.0, app 1.25.0"
     validations:
       required: true
   - type: input

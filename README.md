@@ -48,7 +48,7 @@ Train small models on your own data, on your own machine:
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v2.9.0** · App **1.26.0** · MIT license
+Engine **v3.0.0** · App **1.27.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -209,6 +209,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 26. [iOS CI script invocation fix, version sweep](docs/en/26-ios-ci-script-invocation.md) · [iOS CI script invocation](docs/my/26-ios-ci-script-invocation.md)
 27. [iOS CI late-failure hardening, version sweep](docs/en/27-ios-ci-late-failure-hardening.md) · [iOS CI late-failure hardening](docs/my/27-ios-ci-late-failure-hardening.md)
 28. [iOS CI first green, continue-on-error removed, version sweep](docs/en/28-ios-ci-first-green.md) · [iOS CI first green](docs/my/28-ios-ci-first-green.md)
+29. [Apple Podfile + release audit, macOS CI, version sweep](docs/en/29-apple-podfile-release-audit.md) · [Apple Podfile + release audit](docs/my/29-apple-podfile-release-audit.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 
@@ -252,7 +253,7 @@ examples/       sample.csv / sample.jsonl / sample.txt / qa.jsonl
 app/            Flutter app (Train page + Bot page, model library)
 scripts/        build-ffi.sh — native library for the Flutter app
 tests/          gradient checks, training, formats, CLI end-to-end
-.github/        CI (Rust matrix + Flutter + Android + WASM + iOS), releases,
+.github/        CI (Rust matrix + Flutter + Android + WASM + iOS + macOS), releases,
                 issue/PR/discussion templates
 ```
 

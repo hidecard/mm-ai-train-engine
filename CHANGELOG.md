@@ -4,6 +4,59 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v3.0.0 — 2027-01-01
+
+Apple Podfile + release audit, macOS CI, full version sweep.
+Engine 3.0.0, app 1.27.0.
+
+- macOS Podfile gap closed (files): `app/macos/Podfile`
+  committed from the Flutter 3.35.7 template (platform 10.15 =
+  `MACOSX_DEPLOYMENT_TARGET` in all 3 project configs,
+  `flutter_macos_podfile_setup` /
+  `flutter_install_all_macos_pods`, post_install 10.15 floor for
+  pods), Pods xcconfig includes pre-committed in
+  `Flutter-Debug/Release.xcconfig` so a first Mac build does not
+  mutate the tree. New `macos` CI job (pinned `macos-26`, debug
+  only) mirrors iOS: explicit verbose `pod install` with
+  Podfile.lock handling, staged Rust cdylib, verbose
+  `flutter build macos --debug`, nm check on the bundled dylib,
+  failure summary + log/lock artifact. Job-level
+  `continue-on-error` until its first green (same rule iOS had
+  until CI run #316; iOS itself is required + green, CI #330).
+  Release/universal macOS stays unproven (single-arch staged
+  dylib); the Embed phase now verifies staged archs cover
+  `$ARCHS` via `lipo` and fails loudly instead of silently
+  degrading, and `build-ffi.sh desktop` stages to
+  `app/native/macos/` where the Embed phase reads it.
+- Podfile.lock handling prep (iOS + macOS): no lock committed
+  or faked yet (checksums need a Mac). Both `.gitignore`s
+  explicitly un-ignore `!Podfile.lock`; both CI jobs generate/
+  print/upload a missing lock and switch to
+  `pod install --deployment` once one is committed from the
+  artifact; the gate validates any committed lock is a real
+  CocoaPods lock and fails on a placeholder (negative-tested).
+- Release Apple gap audit: `release.yml` macOS CLI pinned to
+  `macos-26` (was floating `macos-latest`; CI rust matrix
+  pinned too), binary asserted arm64 as the archive name
+  promises, build jobs time out at 60m. No Apple app ships in
+  releases yet, honestly: macOS debug CI green first, then
+  universal/fat dylib, then owner signing/notarization; iOS
+  device/TestFlight/App Store likewise owner-gated. Gate
+  forbids floating macOS runners and CI macOS `--release`
+  until then.
+- Community pack refreshed to v3.0.0/29 chapters (welcome,
+  seed announcement, owner checklist; stale iOS status lines
+  corrected to simulator-verified) — files only, nothing
+  posted/created.
+- Version sweep: engine 3.0.0 / app 1.27.0+29 / docs 29
+  chapters across Cargo, pubspec, About, README + docs index,
+  app README, SUPPORT, bug/Q&A templates, labels list,
+  community pack. Historical chapters/changelog keep their
+  own versions.
+- App 1.27.0+29: About Docs row says 29 chapters; widget-tested
+  phone/desktop x light/dark (`app/test/v30_about_docs_test.dart`).
+- Docs EN+MY 29-apple-podfile-release-audit.
+
 ## v2.9.0 — 2027-01-01
 
 iOS CI first green + full version sweep.

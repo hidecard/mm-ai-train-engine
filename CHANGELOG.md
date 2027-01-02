@@ -4,6 +4,40 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v3.1.1 — 2027-01-02
+
+Release listing SIGPIPE fix, full version sweep.
+Engine 3.1.1, app 1.28.1.
+
+- `release.yml` desktop bundle listings no longer pipe into
+  `head`. The Linux step ran `tar -tzf ... | head -20` and
+  the Windows step `python -m zipfile -l ... | head -20`,
+  both under `set -euo pipefail`: once a bundle listing
+  outgrows the pipe buffer, `head` exits after 20 lines and
+  the producer dies — tar with SIGPIPE (exit 141), zipfile
+  with `BrokenPipeError` (exit 1) — so pipefail fails the
+  release job even though the archive itself is fine
+  (reproduced locally with a 5,000-entry archive: old form
+  exits 141 / 1, new form exits 0). Both listings now
+  redirect to a temp file first
+  (`/tmp/linux-bundle-listing.txt`,
+  `/tmp/windows-bundle-listing.txt`), then `head -20` reads
+  the file — same preview in the log, no pipe to break.
+  `scripts/check-ffi-symbols.py` gate-checks it: the
+  listing|head form is forbidden in `release.yml` and both
+  redirect forms are required (negative-tested). No asset
+  names, jobs, or publish gate changed — still the exact
+  7 assets + `SHA256SUMS` from v3.1 (chapter 30).
+- Version sweep: engine 3.1.1 / app 1.28.1+31 / docs 31
+  chapters across Cargo, pubspec, About, README + docs
+  index, app README, SUPPORT, bug/Q&A templates, labels
+  list, community pack. Historical chapters/changelog
+  entries keep their own versions.
+- App 1.28.1+31: About Docs row says 31 chapters;
+  widget-tested phone/desktop x light/dark
+  (`app/test/v311_about_docs_test.dart`).
+- Docs EN+MY 31-release-sigpipe-fix.
+
 ## v3.1.0 — 2027-01-02
 
 Desktop release bundles, macOS CI first green, full version sweep.

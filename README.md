@@ -48,7 +48,7 @@ Train small models on your own data, on your own machine:
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v3.1.0** · App **1.28.0** · MIT license
+Engine **v3.1.1** · App **1.28.1** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -218,6 +218,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 28. [iOS CI first green, continue-on-error removed, version sweep](docs/en/28-ios-ci-first-green.md) · [iOS CI first green](docs/my/28-ios-ci-first-green.md)
 29. [Apple Podfile + release audit, macOS CI, version sweep](docs/en/29-apple-podfile-release-audit.md) · [Apple Podfile + release audit](docs/my/29-apple-podfile-release-audit.md)
 30. [Desktop release bundles, macOS CI first green, version sweep](docs/en/30-desktop-release-bundles.md) · [Desktop release bundle များ](docs/my/30-desktop-release-bundles.md)
+31. [Release listing SIGPIPE fix, version sweep](docs/en/31-release-sigpipe-fix.md) · [Release listing SIGPIPE ပြင်ဆင်မှု](docs/my/31-release-sigpipe-fix.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

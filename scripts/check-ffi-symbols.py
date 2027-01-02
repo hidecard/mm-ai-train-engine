@@ -106,6 +106,17 @@ only on a Mac:
    entry (and ci.yml) may stay on windows-latest, since no
    Visual Studio/CMake is involved there.
 
+11. (v3.2) Podfile.lock freshness: a committed lock must not
+   merely look like a lock — its PODFILE CHECKSUM must equal
+   the SHA-1 of the committed Podfile beside it (that is how
+   CocoaPods computes it), every SPEC CHECKSUMS value must be
+   a 40-hex SHA-1, and COCOAPODS must name a version. A stale
+   lock (Podfile edited after the lock was generated) or a
+   hand-written one fails here on Linux, before a Mac CI run
+   dies in `pod install --deployment`. Locks are still only
+   generated on a Mac / in CI and committed from the CI
+   artifact (docs ch. 33) — never written by hand.
+
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
 
@@ -113,6 +124,7 @@ Exits non-zero with a clear message on any drift. CI runs this in
 the `wasm` job (plain Ubuntu, no Mac needed) and the `ios` job.
 """
 
+import hashlib
 import pathlib
 import re
 import sys
@@ -695,10 +707,41 @@ def main(argv):
                     f"app/{platform}/Podfile.lock does not "
                     "resolve file_picker, the only native plugin "
                     "(v3.0)")
-            if not re.search(r"PODFILE CHECKSUM: [0-9a-f]{40}", lock):
+            checksum = re.search(
+                r"PODFILE CHECKSUM: ([0-9a-f]{40})", lock)
+            if not checksum:
                 problems.append(
                     f"app/{platform}/Podfile.lock PODFILE "
                     "CHECKSUM is not a 40-hex SHA-1 (v3.0)")
+            else:
+                # v3.2: CocoaPods sets PODFILE CHECKSUM to the
+                # SHA-1 of the Podfile contents. A mismatch
+                # means the lock is stale (Podfile changed
+                # after generation) or hand-written; either
+                # way --deployment would fail on the Mac.
+                podfile_sha1 = hashlib.sha1(
+                    (ROOT / f"app/{platform}/Podfile")
+                    .read_bytes()).hexdigest()
+                if checksum.group(1) != podfile_sha1:
+                    problems.append(
+                        f"app/{platform}/Podfile.lock PODFILE "
+                        "CHECKSUM does not match the SHA-1 of "
+                        f"app/{platform}/Podfile — stale or "
+                        "hand-written lock; regenerate on a "
+                        "Mac / commit the CI artifact (v3.2)")
+            spec_section = re.search(
+                r"SPEC CHECKSUMS:\n((?:  \S.*\n?)+)", lock)
+            if spec_section:
+                for line in spec_section.group(1).splitlines():
+                    if not re.search(r": [0-9a-f]{40}$", line):
+                        problems.append(
+                            f"app/{platform}/Podfile.lock SPEC "
+                            f"CHECKSUMS entry not 40-hex: "
+                            f"{line.strip()!r} (v3.2)")
+            if not re.search(r"COCOAPODS: \d+\.\d+\.\d+", lock):
+                problems.append(
+                    f"app/{platform}/Podfile.lock COCOAPODS "
+                    "does not name a version (v3.2)")
 
     if problems:
         for problem in problems:

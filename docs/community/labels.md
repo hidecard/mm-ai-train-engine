@@ -1,7 +1,7 @@
 # GitHub labels — missing-labels prep / owner checklist
 
-> Maintainer note: refreshed for **v3.1.0** (app 1.28.0+30, docs
-> 30 chapters). **This is files-only prep: nothing in this repo
+> Maintainer note: refreshed for **v3.1.1** (app 1.28.1+31, docs
+> 31 chapters). **This is files-only prep: nothing in this repo
 > change creates any label on GitHub.** GitHub does not create or
 > sync labels from repo files — `.github/labels.yml` is only the
 > canonical record of what should exist. The owner creates each
@@ -176,7 +176,7 @@ of forcing an overwrite blindly.
   `.github/labels.yml` (and this page) reintroduces exactly the
   silent-drop problem this checklist exists to prevent.
 - Refresh note: this page and `.github/labels.yml` were refreshed
-  for v3.1.0 / docs 30 chapters. If a later release changes the
+  for v3.1.1 / docs 31 chapters. If a later release changes the
   templates or the draft set, update the "Where it is used"
   column and re-run the checker; the creation steps themselves do
   not change between versions.

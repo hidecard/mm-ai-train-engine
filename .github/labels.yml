@@ -20,7 +20,7 @@
 # duplicated, if a color is not exactly 6 hex digits (no '#'), or
 # if a description is empty.
 #
-# Refreshed for v3.1.1 (app 1.28.1+31, docs 31 chapters). The label
+# Refreshed for v3.1.2 (app 1.28.2+32, docs 32 chapters). The label
 # set itself is version-independent; re-check this file whenever an
 # issue template or a community draft starts using a new label.
 #

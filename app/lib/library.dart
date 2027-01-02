@@ -35,9 +35,9 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.27.0+29`); a widget test asserts this string.
-const String appVersion = '1.27.0';
-const String appBuildNumber = '29';
+/// (`version: 1.28.0+30`); a widget test asserts this string.
+const String appVersion = '1.28.0';
+const String appBuildNumber = '30';
 
 enum SavedModelKind { mlp, text, image, audio, forecast, ensemble }
 
@@ -1004,9 +1004,19 @@ class _SettingsPageState extends State<SettingsPage> {
                   leading: Icon(Icons.menu_book_outlined),
                   title: Text('Docs · လမ်းညွှန်'),
                   subtitle: Text(
-                    'English + မြန်မာ guide (29 chapters) in the '
+                    'English + မြန်မာ guide (30 chapters) in the '
                     'project repo under docs/. Questions and ideas: '
                     'GitHub Discussions; bugs: issue templates.',
+                  ),
+                ),
+                const Divider(height: 1),
+                const ListTile(
+                  leading: Icon(Icons.download_outlined),
+                  title: Text('Downloads · ဒေါင်းလုဒ်'),
+                  subtitle: Text(
+                    'GitHub Releases: desktop app bundles for '
+                    'Linux, Windows and macOS (universal), CLI '
+                    'archives, Android APK, SHA256SUMS.',
                   ),
                 ),
                 if (widget.storagePath != null) ...[

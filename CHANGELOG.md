@@ -4,6 +4,12 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v3.3.0 — 2027-01-02
+
+- App 1.30.0: Model library **Duplicate** — independent copy of a
+  saved model (companion JSON included), "<name> copy" numbering.
+- Docs chapter 34 (EN+MY). No model format or CLI change.
+
 ## v3.2.0 — 2027-01-02
 
 Library search/filter/sort, Podfile.lock freshness gate,

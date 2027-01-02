@@ -48,7 +48,7 @@ Train small models on your own data, on your own machine:
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v3.2.0** · App **1.29.0** · MIT license
+Engine **v3.3.0** · App **1.30.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 

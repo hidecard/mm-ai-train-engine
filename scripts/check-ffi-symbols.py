@@ -86,6 +86,16 @@ only on a Mac:
    publish job on the exact 7-asset set, and write SHA256SUMS
    covering every asset. v3.0 shipped CLI+APK only; this gate
    is why that cannot recur silently.
+9. (v3.1.1) Release listing SIGPIPE: `release.yml` must not
+   pipe an archive listing into `head` (`tar -tzf ... | head`,
+   `python -m zipfile -l ... | head`). The desktop bundle
+   steps run under `set -euo pipefail`; once a bundle listing
+   outgrows the pipe buffer, `head` exits after its lines and
+   the producer dies with SIGPIPE (tar, exit 141) or
+   BrokenPipeError (zipfile, exit 1), failing a release job
+   whose archive is actually fine. Listings redirect to a
+   temp file first, then `head` reads the file; this gate
+   forbids the pipe form and requires both redirect forms.
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -597,6 +607,32 @@ def main(argv):
             "release.yml must not mask any job/step with "
             "continue-on-error; a failed bundle must fail the "
             "release (v3.1)")
+    # v3.1.1: no archive listing piped into head (SIGPIPE /
+    # BrokenPipe under pipefail once the listing outgrows the
+    # pipe buffer). Redirect to a temp file, then head it.
+    if re.search(r"(?:tar\s+-[a-zA-Z]*t|zipfile\s+-l)[^\n]*"
+                 r"\|\s*head\b", release_code):
+        problems.append(
+            "release.yml pipes an archive listing into head "
+            "(tar -tzf / zipfile -l | head): SIGPIPE/"
+            "BrokenPipe under pipefail can false-fail the "
+            "release job; redirect to a temp file, then head "
+            "the file (v3.1.1)")
+    for needle, why in (
+            ("tar -tzf mm-ai-train-app-linux-x64.tar.gz "
+             "> /tmp/linux-bundle-listing.txt",
+             "Linux bundle listing must redirect to a temp file"),
+            ("head -20 /tmp/linux-bundle-listing.txt",
+             "Linux bundle listing preview reads the temp file"),
+            ("python -m zipfile -l "
+             "mm-ai-train-app-windows-x64.zip "
+             "> /tmp/windows-bundle-listing.txt",
+             "Windows bundle listing must redirect to a temp file"),
+            ("head -20 /tmp/windows-bundle-listing.txt",
+             "Windows bundle listing preview reads the temp file")):
+        if needle not in release_code:
+            problems.append(
+                f"release.yml missing {needle!r}: {why} (v3.1.1)")
     gate_order = [release.find(x) for x in (
         "Gate — exact release asset set",
         "Checksums (SHA256SUMS covers every asset)",

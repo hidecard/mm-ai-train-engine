@@ -64,10 +64,10 @@ only on a Mac:
    Flutter-Debug/Release.xcconfig, a `macos` CI job mirroring
    the ios job (explicit pods with Podfile.lock handling,
    staged Rust cdylib, debug build, nm check on the bundled
-   dylib) that carries the ONLY job-level continue-on-error
-   until its first green (iOS rule until CI #316), and
-   `release.yml` pinning macos-26 instead of floating
-   macos-latest (CLI only — no Apple app ships yet).
+   dylib) that carried the ONLY job-level continue-on-error
+   until its first green (CI run #348; mask removed in v3.1,
+   see (8)), and `release.yml` pinning macos-26 instead of
+   floating macos-latest.
    Podfile.lock handling prep for BOTH platforms: locks are
    not gitignored (explicit negation), CI generates/prints/
    uploads a missing lock and uses --deployment once one is
@@ -75,6 +75,17 @@ only on a Mac:
    lock (PODS/DEPENDENCIES/SPEC CHECKSUMS/PODFILE CHECKSUM/
    COCOAPODS sections, file_picker present) — never a
    placeholder written without a Mac.
+8. (v3.1) Desktop release bundles + macOS mask removal: the
+   macos CI job's first green was CI run #348, so NO job in
+   ci.yml may carry a job-level continue-on-error any more.
+   `release.yml` must build the Flutter desktop app bundles
+   (Linux tar.gz, Windows zip, macOS universal zip with a fat
+   arm64+x86_64 Rust dylib) beside the 3 CLI archives + APK,
+   stage the Rust engine into each bundle (a bundle without
+   it silently degrades to the Dart fallback), gate the
+   publish job on the exact 7-asset set, and write SHA256SUMS
+   covering every asset. v3.0 shipped CLI+APK only; this gate
+   is why that cannot recur silently.
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -341,9 +352,10 @@ def main(argv):
         if needle not in ci:
             problems.append(f"ci.yml missing {needle!r}: {why} (v2.8)")
     # v2.9: first green CI run #316 removed the ios job-level
-    # mask. v3.0: the new macos job carries the ONLY job-level
-    # mask until its first green (same rule); ios must never
-    # regain one. Job-level keys sit at 4-space indent.
+    # mask. v3.0: the macos job carried the ONLY job-level mask
+    # until its first green; that first green was CI run #348,
+    # so v3.1 removes it too — NO job may carry one now.
+    # Job-level keys sit at 4-space indent.
     job_sections = {}
     current_job = None
     for line in ci_code.splitlines():
@@ -356,13 +368,16 @@ def main(argv):
     masked_jobs = [name for name, lines in job_sections.items()
                    if any(re.match(r"^    continue-on-error:", ln)
                           for ln in lines)]
-    if masked_jobs != ["macos"]:
+    if masked_jobs != []:
         problems.append(
-            "ci.yml job-level continue-on-error must be exactly "
-            f"the macos job until its first green, got {masked_jobs} "
-            "(ios mask removed in v2.9 after CI run #316; remove "
-            "the macos mask + update this gate after its first "
-            "green, recording the run number) (v3.0)")
+            "ci.yml must have NO job-level continue-on-error, "
+            f"got {masked_jobs} (ios mask removed in v2.9 after "
+            "CI run #316; macos mask removed in v3.1 after its "
+            "first green, CI run #348) (v3.1)")
+    if "CI run #348" not in ci:
+        problems.append("ci.yml must record the macOS first "
+                        "green (CI run #348) that justified "
+                        "removing its continue-on-error (v3.1)")
     if ci_code.count("        continue-on-error: true") != 2:
         problems.append("ci.yml step-level continue-on-error must "
                         "be exactly the 2 diagnostics steps "
@@ -504,6 +519,92 @@ def main(argv):
         problems.append("release.yml must time out its builds "
                         "and assert the macOS CLI binary is "
                         "arm64 as its archive name promises (v3.0)")
+    # v3.1: desktop app bundles in every release. v3.0 (and
+    # v2.9, audited — bundles were never there, not dropped)
+    # shipped only CLI archives + APK. Each desktop job must
+    # stage the Rust engine, build --release, verify the
+    # bundled library, and upload with if-no-files-found:
+    # error; publish needs all of them and gates on the exact
+    # asset set before SHA256SUMS covers every asset.
+    for needle, why in (
+            ("desktop-linux:", "Linux desktop release job"),
+            ("desktop-windows:", "Windows desktop release job"),
+            ("desktop-macos:", "macOS desktop release job"),
+            ("mm-ai-train-app-linux-x64.tar.gz",
+             "Linux app bundle asset name (README/docs promise it)"),
+            ("mm-ai-train-app-windows-x64.zip",
+             "Windows app bundle asset name"),
+            ("mm-ai-train-app-macos-universal.zip",
+             "macOS universal app bundle asset name"),
+            ("flutter build linux --release",
+             "Linux bundle must be a release build"),
+            ("flutter build windows --release",
+             "Windows bundle must be a release build"),
+            ("flutter build macos --release",
+             "macOS bundle must be a release (universal) build"),
+            ("app/native/linux", "Linux Rust engine staging"),
+            ("app/native/windows", "Windows Rust engine staging"),
+            ("app/native/macos", "macOS Rust engine staging"),
+            ("libgtk-3-dev",
+             "Linux bundle needs GTK3 dev packages on the runner"),
+            ("aarch64-apple-darwin,x86_64-apple-darwin",
+             "macOS fat dylib needs both darwin rust targets"),
+            ("lipo -create",
+             "macOS staged dylib must be fat (arm64 + x86_64) "
+             "or the Embed phase fails the universal build"),
+            ("ditto -c -k --keepParent",
+             "macOS .app must be zipped with ditto (bundle-safe)"),
+            ("needs: [build, android, desktop-linux, "
+             "desktop-windows, desktop-macos]",
+             "publish must need every build job, desktop included"),
+            ("Gate — exact release asset set",
+             "publish must gate on the exact asset set"),
+            ("release asset set mismatch",
+             "asset gate must fail loudly on missing/extra"),
+            ("SHA256SUMS covers every asset",
+             "checksums step must name its coverage"),
+            ("fail_on_unmatched_files: true",
+             "release upload must fail on unmatched files")):
+        if needle not in release:
+            problems.append(
+                f"release.yml missing {needle!r}: {why} (v3.1)")
+    expected_assets = (
+        "mm-ai-train-android.apk",
+        "mm-ai-train-app-linux-x64.tar.gz",
+        "mm-ai-train-app-macos-universal.zip",
+        "mm-ai-train-app-windows-x64.zip",
+        "mm-ai-train-linux-x64.tar.gz",
+        "mm-ai-train-macos-arm64.tar.gz",
+        "mm-ai-train-windows-x64.zip")
+    for asset in expected_assets:
+        # Once in its build job, once in the asset gate, once
+        # in the SHA256SUMS command: dropping any one place
+        # reopens the v3.0 silent-missing-asset hole.
+        if release.count(asset) < 3:
+            problems.append(
+                f"release.yml names {asset} "
+                f"{release.count(asset)}x, expected >=3 (build "
+                "job + asset gate + SHA256SUMS) (v3.1)")
+    # 5 upload steps: CLI matrix (3 artifacts), APK, and the
+    # 3 desktop bundles.
+    if release.count("if-no-files-found: error") < 5:
+        problems.append(
+            "release.yml every upload-artifact must set "
+            "if-no-files-found: error (5 upload steps: CLI "
+            "matrix + APK + 3 desktop) (v3.1)")
+    if "continue-on-error" in release_code:
+        problems.append(
+            "release.yml must not mask any job/step with "
+            "continue-on-error; a failed bundle must fail the "
+            "release (v3.1)")
+    gate_order = [release.find(x) for x in (
+        "Gate — exact release asset set",
+        "Checksums (SHA256SUMS covers every asset)",
+        "softprops/action-gh-release")]
+    if gate_order != sorted(gate_order) or -1 in gate_order:
+        problems.append(
+            "release.yml publish order must be asset gate -> "
+            "SHA256SUMS -> upload (v3.1)")
     # v3.0: Podfile.lock handling prep, both platforms. A lock
     # may be absent (needs a Mac/CI to generate) but must never
     # be gitignored or faked.

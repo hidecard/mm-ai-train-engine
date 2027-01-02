@@ -7,10 +7,11 @@
 #                                  #  cargo install cargo-ndk,
 #                                  #  ANDROID_NDK_HOME set)
 #   scripts/build-ffi.sh desktop   # host .so/.dylib/.dll into
-#                                  # app/build/ffi/; on macOS also
-#                                  # staged to app/native/macos/,
-#                                  # where the Runner Embed phase
-#                                  # bundles it (v3.0)
+#                                  # app/build/ffi/ and staged to
+#                                  # app/native/<linux|windows|macos>/,
+#                                  # where the desktop bundle build
+#                                  # picks it up (macOS v3.0,
+#                                  # Linux/Windows v3.1)
 #   scripts/build-ffi.sh verify    # check jniLibs .so files exist and
 #                                  # need no libc++_shared.so
 #
@@ -63,22 +64,44 @@ case "${1:-}" in
                 echo "OK: app/build/ffi/$(basename "$f")"
             fi
         done
-        # macOS: the Runner "Embed Rust Engine" phase reads
-        # app/native/macos/, not app/build/ffi/ — stage there
-        # too or a local macOS build silently uses the Dart
-        # fallback. Single host arch only; a universal Release
-        # build needs a fat dylib and the Embed phase now fails
-        # loudly on arch mismatch instead of degrading (v3.0).
-        if [ "$(uname -s)" = "Darwin" ] && \
-           [ -f target/release/libmm_ai_train_engine.dylib ]; then
-            mkdir -p app/native/macos
-            cp target/release/libmm_ai_train_engine.dylib \
-                app/native/macos/
-            echo "OK: app/native/macos/libmm_ai_train_engine.dylib"
-            if command -v lipo >/dev/null 2>&1; then
-                echo "  archs: $(lipo -archs app/native/macos/libmm_ai_train_engine.dylib)"
-            fi
-        fi
+        # Desktop bundles read app/native/<platform>/, not
+        # app/build/ffi/ — stage there too or a local desktop
+        # build silently uses the Dart fallback (Linux:
+        # linux/CMakeLists.txt bundle/lib/, Windows:
+        # windows/CMakeLists.txt next to the exe, macOS: the
+        # Runner "Embed Rust Engine" phase). macOS single host
+        # arch only here; a universal Release build needs a fat
+        # dylib (release.yml builds one, v3.1) and the Embed
+        # phase fails loudly on arch mismatch (v3.0).
+        case "$(uname -s)" in
+            Linux)
+                if [ -f target/release/libmm_ai_train_engine.so ]; then
+                    mkdir -p app/native/linux
+                    cp target/release/libmm_ai_train_engine.so \
+                        app/native/linux/
+                    echo "OK: app/native/linux/libmm_ai_train_engine.so"
+                fi
+                ;;
+            Darwin)
+                if [ -f target/release/libmm_ai_train_engine.dylib ]; then
+                    mkdir -p app/native/macos
+                    cp target/release/libmm_ai_train_engine.dylib \
+                        app/native/macos/
+                    echo "OK: app/native/macos/libmm_ai_train_engine.dylib"
+                    if command -v lipo >/dev/null 2>&1; then
+                        echo "  archs: $(lipo -archs app/native/macos/libmm_ai_train_engine.dylib)"
+                    fi
+                fi
+                ;;
+            MINGW*|MSYS*|CYGWIN*)
+                if [ -f target/release/mm_ai_train_engine.dll ]; then
+                    mkdir -p app/native/windows
+                    cp target/release/mm_ai_train_engine.dll \
+                        app/native/windows/
+                    echo "OK: app/native/windows/mm_ai_train_engine.dll"
+                fi
+                ;;
+        esac
         ;;
     verify)
         status=0

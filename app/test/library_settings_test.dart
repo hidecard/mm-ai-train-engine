@@ -218,7 +218,15 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rename'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'Renamed Q&A');
+    // v3.2: the library search field is also a TextField, so
+    // scope to the rename dialog.
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'Renamed Q&A',
+    );
     await tester.tap(find.widgetWithText(FilledButton, 'Rename'));
     await tester.pumpAndSettle();
     expect(find.text('Renamed Q&A'), findsOneWidget);
@@ -259,7 +267,7 @@ void main() {
     await pumpPhone(tester, store, brightness: Brightness.dark);
     await openSettings(tester);
     expect(find.textContaining('Settings'), findsWidgets);
-    expect(find.text('1.28.2 (build 32)'), findsOneWidget);
+    expect(find.text('1.29.0 (build 33)'), findsOneWidget);
     expect(find.text('Rust engine 9.9.9-test'), findsOneWidget);
     expect(find.textContaining(store.root.path), findsOneWidget);
 

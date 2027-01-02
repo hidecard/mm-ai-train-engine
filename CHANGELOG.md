@@ -4,6 +4,11 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## Unreleased
+
+- Added CSV loader tests for quoted commas, CRLF line endings, trailing
+  blank rows, whitespace and header-only input.
+
 ## v3.3.0 — 2027-01-02
 
 - App 1.30.0: Model library **Duplicate** — independent copy of a

@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v3.1.1 · App 1.28.1**
+**Engine v3.1.2 · App 1.28.2**
 
 ## English
 
@@ -39,6 +39,7 @@ account, no network needed for training or prediction.
 29. [Apple Podfile + release audit, macOS CI, version sweep](en/29-apple-podfile-release-audit.md) — committed macOS Podfile (10.15) + Pods xcconfig includes, Podfile.lock handling prep for iOS+macOS (generate/upload, then --deployment), macOS debug CI job (masked until first green), release macOS runner pinned macos-26 (CLI only, no Apple app yet), app About 29 chapters
 30. [Desktop release bundles, macOS CI first green, version sweep](en/30-desktop-release-bundles.md) — Linux/Windows/macOS-universal app bundles in every release (fat Rust dylib, exact 7-asset gate, SHA256SUMS over all), macOS CI mask removed after first green CI run #348, app About 30 chapters
 31. [Release listing SIGPIPE fix, version sweep](en/31-release-sigpipe-fix.md) — tar/zip bundle listings redirect to a temp file before head (no SIGPIPE/BrokenPipe false failure under pipefail), gate forbids listing|head, app About 31 chapters
+32. [Windows desktop runner pin, version sweep](en/32-windows-runner-pin.md) — desktop-windows pinned to windows-2022 (windows-latest Visual Studio broke the pinned Flutter build), gate requires the pin in that job, app About 32 chapters
 
 ## မြန်မာ
 
@@ -73,10 +74,11 @@ account, no network needed for training or prediction.
 29. [Apple Podfile + release audit, macOS CI, version sweep](my/29-apple-podfile-release-audit.md) — macOS Podfile (10.15) commit + Pods xcconfig include များ, iOS+macOS အတွက် Podfile.lock handling prep (generate/upload, ပြီးရင် --deployment), macOS debug CI job (ပထမဆုံး green မရမချင်း masked), release macOS runner ကို macos-26 pin (CLI သာ, Apple app မပါသေး), app About 29 chapters
 30. [Desktop release bundle များ, macOS CI first green, version sweep](my/30-desktop-release-bundles.md) — release တိုင်းမှာ Linux/Windows/macOS-universal app bundle များ (fat Rust dylib, exact 7-asset gate, SHA256SUMS အကုန်ပါ), macOS CI first green run #348 ပြီးနောက် mask ဖြုတ်, app About 30 chapters
 31. [Release listing SIGPIPE ပြင်ဆင်မှုနှင့် version sweep](my/31-release-sigpipe-fix.md) — tar/zip bundle listing များကို head မလုပ်ခင် temp file သို့ redirect (pipefail အောက်မှာ SIGPIPE/BrokenPipe false failure မရှိ), gate က listing|head ကို တား, app About 31 chapters
+32. [Windows desktop runner pin နှင့် version sweep](my/32-windows-runner-pin.md) — desktop-windows ကို windows-2022 သို့ pin (windows-latest ရဲ့ Visual Studio က pinned Flutter build ကို ဖျက်ခဲ့တယ်), gate က အဲဒီ job ထဲမှာ pin ကို လိုအပ်, app About 32 chapters
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v3.1.1
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v3.1.2
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

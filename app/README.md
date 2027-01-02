@@ -17,7 +17,7 @@ dependencies: `file_picker` and `ffi` (pinned in `pubspec.yaml`).
 Exported JSON is the same format as the Rust CLI (`mm-ai-train`), so models
 move freely between app and CLI. Flow: Train → Export → Bot.
 
-App version 1.28.0+30 (engine 3.1.0). The app bar also opens:
+App version 1.28.1+31 (engine 3.1.1). The app bar also opens:
 
 - **Model library** — models saved on this device (name, MLP/Text Q&A,
   format, size, date) with rename, delete and **Use in Bot**. "Save to
@@ -46,4 +46,5 @@ committed in v3.0, debug CI job first green on CI run #348
 (mask removed in v3.1, now required). Desktop app bundles
 (Linux / Windows / macOS universal, Rust engine inside) ship
 in every GitHub Release since v3.1 — see
-`docs/en/30-desktop-release-bundles.md`.
+`docs/en/30-desktop-release-bundles.md` (v3.1.1 release
+listing SIGPIPE fix: `docs/en/31-release-sigpipe-fix.md`).

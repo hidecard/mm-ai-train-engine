@@ -35,9 +35,9 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.28.2+32`); a widget test asserts this string.
-const String appVersion = '1.28.2';
-const String appBuildNumber = '32';
+/// (`version: 1.29.0+33`); a widget test asserts this string.
+const String appVersion = '1.29.0';
+const String appBuildNumber = '33';
 
 enum SavedModelKind { mlp, text, image, audio, forecast, ensemble }
 
@@ -140,6 +140,58 @@ class SavedModel {
     companionFileName: json['companion_file_name']?.toString(),
     contentHash: json['content_hash']?.toString(),
   );
+}
+
+/// Library list ordering (v3.2). `newest` is the store's own
+/// order; the others are view-only and never rewrite the index.
+enum LibrarySort { newest, name, largest }
+
+extension LibrarySortLabel on LibrarySort {
+  String get label => switch (this) {
+    LibrarySort.newest => 'Newest first',
+    LibrarySort.name => 'Name A–Z',
+    LibrarySort.largest => 'Largest first',
+  };
+}
+
+/// Search + kind-filter + sort for the library list (v3.2).
+/// Pure and view-only: [models] is not mutated, and an empty
+/// query with no kind returns every model. The query matches
+/// the name, kind label and format, case-insensitively, so
+/// "forecast", "GGUF" and a Myanmar/English name fragment all
+/// work. Ties break by name then id so the order is stable
+/// across rebuilds.
+List<SavedModel> filterSavedModels(
+  List<SavedModel> models, {
+  String query = '',
+  SavedModelKind? kind,
+  LibrarySort sort = LibrarySort.newest,
+}) {
+  final q = query.trim().toLowerCase();
+  final result = models.where((m) {
+    if (kind != null && m.kind != kind) return false;
+    if (q.isEmpty) return true;
+    return m.name.toLowerCase().contains(q) ||
+        m.kind.label.toLowerCase().contains(q) ||
+        m.format.toLowerCase().contains(q);
+  }).toList();
+  int byName(SavedModel a, SavedModel b) {
+    final n = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    return n != 0 ? n : a.id.compareTo(b.id);
+  }
+
+  result.sort(switch (sort) {
+    LibrarySort.newest => (a, b) {
+      final d = b.savedAt.compareTo(a.savedAt);
+      return d != 0 ? d : byName(a, b);
+    },
+    LibrarySort.name => byName,
+    LibrarySort.largest => (a, b) {
+      final d = b.sizeBytes.compareTo(a.sizeBytes);
+      return d != 0 ? d : byName(a, b);
+    },
+  });
+  return result;
 }
 
 /// FNV-1a 64-bit, hex. Dedup only — not a security hash.
@@ -604,6 +656,25 @@ class _LibraryPageState extends State<LibraryPage> {
   List<SavedModel> _models = const [];
   String? _error;
   bool _loading = true;
+  final TextEditingController _searchController = TextEditingController();
+  String _query = '';
+  SavedModelKind? _kindFilter;
+  LibrarySort _sort = LibrarySort.newest;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _clearFilters() {
+    setState(() {
+      _searchController.clear();
+      _query = '';
+      _kindFilter = null;
+      _sort = LibrarySort.newest;
+    });
+  }
 
   @override
   void initState() {
@@ -837,72 +908,177 @@ class _LibraryPageState extends State<LibraryPage> {
                 ),
               ),
             )
-          : ListView.builder(
-              padding: const EdgeInsets.all(12),
-              itemCount: _models.length,
-              itemBuilder: (context, i) {
-                final model = _models[i];
-                return Card(
-                  child: ListTile(
-                    leading: Icon(switch (model.kind) {
-                      SavedModelKind.text => Icons.forum,
-                      SavedModelKind.image => Icons.image,
-                      SavedModelKind.audio => Icons.graphic_eq,
-                      SavedModelKind.forecast => Icons.show_chart,
-                      SavedModelKind.ensemble => Icons.hub,
-                      SavedModelKind.mlp => Icons.account_tree,
-                    }),
-                    title: Text(
-                      model.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+          : _buildList(context),
+    );
+  }
+
+  Widget _buildList(BuildContext context) {
+    final visible = filterSavedModels(
+      _models,
+      query: _query,
+      kind: _kindFilter,
+      sort: _sort,
+    );
+    final kindsPresent = SavedModelKind.values
+        .where((k) => _models.any((m) => m.kind == k))
+        .toList();
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          child: TextField(
+            controller: _searchController,
+            onChanged: (value) => setState(() => _query = value),
+            decoration: InputDecoration(
+              prefixIcon: const Icon(Icons.search),
+              hintText: 'Search name, kind or format · ရှာပါ',
+              border: const OutlineInputBorder(),
+              isDense: true,
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Clear search',
+                      icon: const Icon(Icons.clear),
+                      onPressed: () => setState(() {
+                        _searchController.clear();
+                        _query = '';
+                      }),
                     ),
-                    subtitle: Text(
-                      '${model.kind.label} · ${model.format.toUpperCase()} · '
-                      '${formatBytes(model.sizeBytes)} · '
-                      '${formatSavedDate(model.savedAt)}',
-                    ),
-                    trailing: PopupMenuButton<String>(
-                      tooltip: 'Model actions',
-                      onSelected: (action) {
-                        switch (action) {
-                          case 'use':
-                            _useInBot(model);
-                          case 'rename':
-                            _rename(model);
-                          case 'delete':
-                            _delete(model);
-                        }
-                      },
-                      itemBuilder: (context) => const [
-                        PopupMenuItem(
-                          value: 'use',
-                          child: ListTile(
-                            leading: Icon(Icons.chat_bubble),
-                            title: Text('Use in Bot'),
-                          ),
+            ),
+          ),
+        ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: const Text('All'),
+                selected: _kindFilter == null,
+                onSelected: (_) => setState(() => _kindFilter = null),
+              ),
+              for (final kind in kindsPresent) ...[
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: Text(kind.label),
+                  selected: _kindFilter == kind,
+                  onSelected: (selected) =>
+                      setState(() => _kindFilter = selected ? kind : null),
+                ),
+              ],
+              const SizedBox(width: 8),
+              PopupMenuButton<LibrarySort>(
+                tooltip: 'Sort models',
+                initialValue: _sort,
+                onSelected: (sort) => setState(() => _sort = sort),
+                itemBuilder: (context) => [
+                  for (final sort in LibrarySort.values)
+                    PopupMenuItem(value: sort, child: Text(sort.label)),
+                ],
+                child: Chip(
+                  avatar: const Icon(Icons.sort, size: 18),
+                  label: Text(_sort.label),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text(
+              '${visible.length} of ${_models.length} models',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ),
+        Expanded(
+          child: visible.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.search_off, size: 48),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'ကိုက်ညီတဲ့ model မတွေ့ပါ။\n'
+                          'No models match this search/filter.',
+                          textAlign: TextAlign.center,
                         ),
-                        PopupMenuItem(
-                          value: 'rename',
-                          child: ListTile(
-                            leading: Icon(Icons.edit),
-                            title: Text('Rename'),
-                          ),
-                        ),
-                        PopupMenuItem(
-                          value: 'delete',
-                          child: ListTile(
-                            leading: Icon(Icons.delete),
-                            title: Text('Delete'),
-                          ),
+                        const SizedBox(height: 12),
+                        FilledButton(
+                          onPressed: _clearFilters,
+                          child: const Text('Clear search & filters'),
                         ),
                       ],
                     ),
-                    onTap: () => _useInBot(model),
                   ),
-                );
-              },
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(12),
+                  itemCount: visible.length,
+                  itemBuilder: (context, i) => _modelCard(visible[i]),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _modelCard(SavedModel model) {
+    return Card(
+      child: ListTile(
+        leading: Icon(switch (model.kind) {
+          SavedModelKind.text => Icons.forum,
+          SavedModelKind.image => Icons.image,
+          SavedModelKind.audio => Icons.graphic_eq,
+          SavedModelKind.forecast => Icons.show_chart,
+          SavedModelKind.ensemble => Icons.hub,
+          SavedModelKind.mlp => Icons.account_tree,
+        }),
+        title: Text(model.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+          '${model.kind.label} · ${model.format.toUpperCase()} · '
+          '${formatBytes(model.sizeBytes)} · '
+          '${formatSavedDate(model.savedAt)}',
+        ),
+        trailing: PopupMenuButton<String>(
+          tooltip: 'Model actions',
+          onSelected: (action) {
+            switch (action) {
+              case 'use':
+                _useInBot(model);
+              case 'rename':
+                _rename(model);
+              case 'delete':
+                _delete(model);
+            }
+          },
+          itemBuilder: (context) => const [
+            PopupMenuItem(
+              value: 'use',
+              child: ListTile(
+                leading: Icon(Icons.chat_bubble),
+                title: Text('Use in Bot'),
+              ),
             ),
+            PopupMenuItem(
+              value: 'rename',
+              child: ListTile(leading: Icon(Icons.edit), title: Text('Rename')),
+            ),
+            PopupMenuItem(
+              value: 'delete',
+              child: ListTile(
+                leading: Icon(Icons.delete),
+                title: Text('Delete'),
+              ),
+            ),
+          ],
+        ),
+        onTap: () => _useInBot(model),
+      ),
     );
   }
 }
@@ -1004,7 +1180,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   leading: Icon(Icons.menu_book_outlined),
                   title: Text('Docs · လမ်းညွှန်'),
                   subtitle: Text(
-                    'English + မြန်မာ guide (32 chapters) in the '
+                    'English + မြန်မာ guide (33 chapters) in the '
                     'project repo under docs/. Questions and ideas: '
                     'GitHub Discussions; bugs: issue templates.',
                   ),

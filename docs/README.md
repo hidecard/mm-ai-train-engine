@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v3.0.0 · App 1.27.0**
+**Engine v3.1.0 · App 1.28.0**
 
 ## English
 
@@ -37,6 +37,7 @@ account, no network needed for training or prediction.
 27. [iOS CI late-failure hardening, version sweep](en/27-ios-ci-late-failure-hardening.md) — EXCLUDED_ARCHS x86_64 simulator excluded everywhere, explicit verbose pod install + Podfile.lock handling, split named steps + failure summary, app About 27 chapters
 28. [iOS CI first green, continue-on-error removed, version sweep](en/28-ios-ci-first-green.md) — first green CI run #316 (arm64 simulator build + nm check), job-level continue-on-error removed so iOS now gates CI, simulator-verified only (device not), app About 28 chapters
 29. [Apple Podfile + release audit, macOS CI, version sweep](en/29-apple-podfile-release-audit.md) — committed macOS Podfile (10.15) + Pods xcconfig includes, Podfile.lock handling prep for iOS+macOS (generate/upload, then --deployment), macOS debug CI job (masked until first green), release macOS runner pinned macos-26 (CLI only, no Apple app yet), app About 29 chapters
+30. [Desktop release bundles, macOS CI first green, version sweep](en/30-desktop-release-bundles.md) — Linux/Windows/macOS-universal app bundles in every release (fat Rust dylib, exact 7-asset gate, SHA256SUMS over all), macOS CI mask removed after first green CI run #348, app About 30 chapters
 
 ## မြန်မာ
 
@@ -69,10 +70,11 @@ account, no network needed for training or prediction.
 27. [iOS CI late-failure hardening နှင့် version sweep](my/27-ios-ci-late-failure-hardening.md) — EXCLUDED_ARCHS ဖြင့် x86_64 simulator slice ကို နေရာတိုင်း ဖယ်ထားတယ်, explicit verbose pod install + Podfile.lock handling, split named step များနှင့် failure summary, app About 27 chapters
 28. [iOS CI first green, continue-on-error ဖြုတ်ပြီး version sweep](my/28-ios-ci-first-green.md) — ပထမဆုံး green CI run #316 (arm64 simulator build + nm check), job-level continue-on-error ဖြုတ်လိုက်လို့ iOS က CI ကို gate လုပ်ပြီ, simulator သာ verified (device မဟုတ်), app About 28 chapters
 29. [Apple Podfile + release audit, macOS CI, version sweep](my/29-apple-podfile-release-audit.md) — macOS Podfile (10.15) commit + Pods xcconfig include များ, iOS+macOS အတွက် Podfile.lock handling prep (generate/upload, ပြီးရင် --deployment), macOS debug CI job (ပထမဆုံး green မရမချင်း masked), release macOS runner ကို macos-26 pin (CLI သာ, Apple app မပါသေး), app About 29 chapters
+30. [Desktop release bundle များ, macOS CI first green, version sweep](my/30-desktop-release-bundles.md) — release တိုင်းမှာ Linux/Windows/macOS-universal app bundle များ (fat Rust dylib, exact 7-asset gate, SHA256SUMS အကုန်ပါ), macOS CI first green run #348 ပြီးနောက် mask ဖြုတ်, app About 30 chapters
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v3.0.0
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v3.1.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

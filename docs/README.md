@@ -4,7 +4,7 @@ Free, offline AI training engine written from scratch in pure Rust
 (std only, zero external crates), plus a Flutter app. No API key, no
 account, no network needed for training or prediction.
 
-**Engine v3.1.2 · App 1.28.2**
+**Engine v3.2.0 · App 1.29.0**
 
 ## English
 
@@ -40,6 +40,7 @@ account, no network needed for training or prediction.
 30. [Desktop release bundles, macOS CI first green, version sweep](en/30-desktop-release-bundles.md) — Linux/Windows/macOS-universal app bundles in every release (fat Rust dylib, exact 7-asset gate, SHA256SUMS over all), macOS CI mask removed after first green CI run #348, app About 30 chapters
 31. [Release listing SIGPIPE fix, version sweep](en/31-release-sigpipe-fix.md) — tar/zip bundle listings redirect to a temp file before head (no SIGPIPE/BrokenPipe false failure under pipefail), gate forbids listing|head, app About 31 chapters
 32. [Windows desktop runner pin, version sweep](en/32-windows-runner-pin.md) — desktop-windows pinned to windows-2022 (windows-latest Visual Studio broke the pinned Flutter build), gate requires the pin in that job, app About 32 chapters
+33. [Library search/filter/sort, Podfile.lock freshness gate, version sweep](en/33-library-search-podfile-lock.md) — library search (name/kind/format) + kind chips + sort (newest/name/largest), committed Podfile.lock must match its Podfile SHA-1 (stale/hand-written lock fails on Linux; real locks still come from the CI artifact), app About 33 chapters
 
 ## မြန်မာ
 
@@ -75,10 +76,11 @@ account, no network needed for training or prediction.
 30. [Desktop release bundle များ, macOS CI first green, version sweep](my/30-desktop-release-bundles.md) — release တိုင်းမှာ Linux/Windows/macOS-universal app bundle များ (fat Rust dylib, exact 7-asset gate, SHA256SUMS အကုန်ပါ), macOS CI first green run #348 ပြီးနောက် mask ဖြုတ်, app About 30 chapters
 31. [Release listing SIGPIPE ပြင်ဆင်မှုနှင့် version sweep](my/31-release-sigpipe-fix.md) — tar/zip bundle listing များကို head မလုပ်ခင် temp file သို့ redirect (pipefail အောက်မှာ SIGPIPE/BrokenPipe false failure မရှိ), gate က listing|head ကို တား, app About 31 chapters
 32. [Windows desktop runner pin နှင့် version sweep](my/32-windows-runner-pin.md) — desktop-windows ကို windows-2022 သို့ pin (windows-latest ရဲ့ Visual Studio က pinned Flutter build ကို ဖျက်ခဲ့တယ်), gate က အဲဒီ job ထဲမှာ pin ကို လိုအပ်, app About 32 chapters
+33. [Library search/filter/sort, Podfile.lock freshness gate နှင့် version sweep](my/33-library-search-podfile-lock.md) — library search (နာမည်/kind/format) + kind chips + sort (newest/name/largest), committed Podfile.lock က Podfile SHA-1 နဲ့ ကိုက်ရမယ် (stale/လက်ရေး lock က Linux မှာတင် fail; တကယ့် lock က CI artifact ကပဲ လာရမယ်), app About 33 chapters
 
 ## Other
 
 - [README](../README.md) — overview and quickstart
-- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v3.1.2
+- [CHANGELOG](../CHANGELOG.md) — release history v0.1.0 → v3.2.0
 - `mm-ai-train --help` and `mm-ai-train <command> --help` — the CLI's own
   help (English + Myanmar) is always the most exact flag reference.

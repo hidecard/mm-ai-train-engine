@@ -1,12 +1,12 @@
-# Community launch pack — good-first-issues + Discussions (v3.1.1, post-ready)
+# Community launch pack — good-first-issues + Discussions (v3.1.2, post-ready)
 
-Post-ready drafts refreshed in v3.1.1 (engine 3.1.1, app 1.28.1,
-docs 31 chapters). **Nothing here is posted automatically, and
-this v3.1.1 change posts/creates nothing — files only**: the owner
+Post-ready drafts refreshed in v3.1.2 (engine 3.1.2, app 1.28.2,
+docs 32 chapters). **Nothing here is posted automatically, and
+this v3.1.2 change posts/creates nothing — files only**: the owner
 creates any missing labels (canonical list: `.github/labels.yml`
 + [labels.md](labels.md), gated by `scripts/check-labels.py`)
 and categories and posts these from the GitHub web UI, in the
-checklist order below, after pushing/releasing v3.1.1
+checklist order below, after pushing/releasing v3.1.2
 so every link and count is true. Keep the honest status lines
 (iOS unverified until the CI `ios` job is green on a Mac runner,
 crates.io not published) until evidence changes.
@@ -358,11 +358,11 @@ the repo point at them and silently do nothing until enabled:
 
 ### 2.2 Owner checklist (in order)
 
-- [ ] Push/release v3.1.1 (incl. docs ch. 31) first, so every
+- [ ] Push/release v3.1.2 (incl. docs ch. 32) first, so every
       link/count below is true when the posts go up. Counts were
-      swept in the v3.1.1 change itself (31 chapters in
+      swept in the v3.1.2 change itself (32 chapters in
       `.github/DISCUSSION_TEMPLATE/q-a.yml`, `SUPPORT.md`, welcome
-      §2.3; placeholders engine 3.1.1 / app 1.28.1) — re-check them
+      §2.3; placeholders engine 3.1.2 / app 1.28.2) — re-check them
       if the version moves again before posting.
 - [ ] Repo **Settings → General → Features → Discussions** ✔ enable.
       (Optionally set the welcome category/title GitHub offers; the
@@ -397,8 +397,8 @@ the repo point at them and silently do nothing until enabled:
 - [ ] Post §2.3 welcome in **Announcements**, then pin it
       (post `···` menu → Pin discussion). Verify it shows pinned on the
       Discussions index, logged-out view included.
-- [ ] Post seed posts §2.4 (Announcements v3.1.1, Show and tell, Ideas);
-      optionally pin the v3.1.1 announcement too (GitHub allows a few
+- [ ] Post seed posts §2.4 (Announcements v3.1.2, Show and tell, Ideas);
+      optionally pin the v3.1.2 announcement too (GitHub allows a few
       pins — welcome + latest release is a good pair; unpin old release
       posts as new ones land).
 - [ ] Create the Part 1 issues (labels now exist), each with
@@ -420,8 +420,8 @@ the repo point at them and silently do nothing until enabled:
 > written from scratch in pure Rust (std only, zero crates), plus a
 > Flutter app and a browser WASM demo. Train small models on your own
 > data, on your own machine — no framework, no API key, no account,
-> nothing uploaded. Current release: **v3.1.1** (app 1.28.1),
-> docs in English and မြန်မာ (31 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
+> nothing uploaded. Current release: **v3.1.2** (app 1.28.2),
+> docs in English and မြန်မာ (32 chapters): https://github.com/hidecard/mm-ai-train-engine/blob/main/docs/README.md.
 >
 > Honest scale, up front: these are **tiny** models (tabular MLP, tiny
 > GPT/llama, small CNN, audio classifier, forecast model) that learn
@@ -434,7 +434,7 @@ the repo point at them and silently do nothing until enabled:
 > languages.
 >
 > ### Where to post
-> - **Q&A** — how do I…? (checked the docs first? 31 chapters, EN + မြန်မာ,
+> - **Q&A** — how do I…? (checked the docs first? 32 chapters, EN + မြန်မာ,
 >   and `mm-ai-train <command> --help` is the exact flag reference)
 > - **Ideas** — features you wish existed. Project rules apply:
 >   std-only core, offline, no API key, honest limits.
@@ -463,7 +463,7 @@ the repo point at them and silently do nothing until enabled:
 > ပါ။ Framework မသုံး၊ API key မလို၊ account မလို၊ data ဘယ်ကိုမှ
 > upload မလုပ်ပါဘူး။ ကိုယ့်ဒေတာနဲ့ ကိုယ့်စက်ပေါ်မှာပဲ model အသေး
 > (tabular MLP, tiny GPT, CNN, audio, forecast) တွေ train လို့ရပါတယ် —
-> LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၃၁ ခန်းရှိပြီး
+> LLM အကြီးစားတော့ မဟုတ်ပါ။ Docs က English + မြန်မာ ၃၂ ခန်းရှိပြီး
 > ကန့်သတ်ချက်တွေကို ရိုးရိုးသားသား ရေးထားပါတယ်။ iOS app က wiring
 > လုပ်ထားပေမယ့် Apple device ပေါ်မှာ အတည်မပြုရသေးပါ၊ crates.io
 > ပေါ်မှာလည်း မတင်ရသေးပါ။
@@ -478,9 +478,9 @@ the repo point at them and silently do nothing until enabled:
 ### 2.4 Seed discussion posts (paste-ready)
 
 **Seed 1 — Announcements (post first, pin alongside welcome)**
-Title: `Mm AI Train Engine v3.1.1 released`
+Title: `Mm AI Train Engine v3.1.2 released`
 
-> **v3.1.1 is out.**
+> **v3.1.2 is out.**
 > - Desktop app bundles in every release: Linux
 >   (`mm-ai-train-app-linux-x64.tar.gz`), Windows
 >   (`mm-ai-train-app-windows-x64.zip`) and macOS universal
@@ -494,19 +494,24 @@ Title: `Mm AI Train Engine v3.1.1 released`
 > - macOS CI first green was run #348, so its
 >   continue-on-error mask is removed — macOS now gates CI
 >   like iOS (first green #316). See docs chapter 30.
+> - v3.1.2: the Windows desktop bundle job is pinned to
+>   the windows-2022 runner (the floating windows-latest
+>   image's Visual Studio broke the pinned Flutter build);
+>   gate-checked so it cannot float again. Docs chapter 32.
 > - v3.1.1: release bundle listings no longer pipe into
 >   `head` (SIGPIPE/BrokenPipe under pipefail could
 >   false-fail a good archive); they redirect to a temp
 >   file first, and the gate forbids the pipe form.
 >   See docs chapter 31.
-> - Community pack refreshed to v3.1.1/31 chapters (welcome,
+> - Community pack refreshed to v3.1.2/32 chapters (welcome,
 >   seed posts, 8 good-first-issue drafts).
-> - Version sweep: engine 3.1.1 / app 1.28.1 everywhere (README,
+> - Version sweep: engine 3.1.2 / app 1.28.2 everywhere (README,
 >   docs index, About page, templates, SUPPORT).
-> - App 1.28.1: About Docs row now says 31 chapters (EN+MY),
+> - App 1.28.2: About Docs row now says 32 chapters (EN+MY),
 >   plus a Downloads row naming the desktop bundles.
-> Details: docs/en/30-desktop-release-bundles.md and
-> docs/en/31-release-sigpipe-fix.md (+ docs/my/ twins).
+> Details: docs/en/30-desktop-release-bundles.md,
+> docs/en/31-release-sigpipe-fix.md and
+> docs/en/32-windows-runner-pin.md (+ docs/my/ twins).
 >
 > Downloads (desktop app bundles for Linux/Windows/macOS, CLI
 > archives, Android APK, `SHA256SUMS`) are on the GitHub Release
@@ -518,7 +523,7 @@ Title: `Mm AI Train Engine v3.1.1 released`
 > **simulator-verified in CI (first green run #316), physical
 > device still unverified** [UPDATE ONLY WITH DEVICE EVIDENCE];
 > the crate is **not published on crates.io yet**; models are tiny and
-> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 31.
+> CPU-only by design. Full details and limits: CHANGELOG + docs ch. 32.
 >
 > Questions → Q&A. Bugs → issue template (version + OS + exact command).
 > မြန်မာလိုလည်း မေးလို့ရပါတယ်။

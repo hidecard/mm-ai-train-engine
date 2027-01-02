@@ -4,6 +4,54 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v3.1.0 — 2027-01-02
+
+Desktop release bundles, macOS CI first green, full version sweep.
+Engine 3.1.0, app 1.28.0.
+
+- Release asset gap fixed: v3.0 shipped only the 3 CLI archives +
+  Android APK — desktop app users had no bundle to download.
+  Audit vs v2.9: the bundles were never in `release.yml`, not
+  dropped. New `desktop-linux` / `desktop-windows` /
+  `desktop-macos` release jobs build the Flutter app bundles
+  (`mm-ai-train-app-linux-x64.tar.gz`,
+  `mm-ai-train-app-windows-x64.zip`,
+  `mm-ai-train-app-macos-universal.zip`) with the Rust engine
+  staged into each (Linux `bundle/lib/*.so`, Windows DLL beside
+  the exe, macOS fat arm64+x86_64 dylib in `Contents/Frameworks/`,
+  nm-verified, `ditto`-zipped; unsigned — Gatekeeper warns,
+  Developer ID signing/notarization stay owner-gated). Each job
+  verifies executable + release AOT + bundled Rust library before
+  packaging, so a bundle cannot silently degrade to the Dart
+  fallback. Publish needs all five build jobs and gates on the
+  exact 7-asset set (missing or extra fails with a diff) before
+  `SHA256SUMS` is written over every asset and verified with
+  `sha256sum -c`; uploads use `if-no-files-found: error`, no
+  `continue-on-error` anywhere in `release.yml`.
+  `scripts/build-ffi.sh desktop` now stages Linux/Windows too.
+  `check-ffi-symbols.py` gate-checks the jobs, asset names in
+  build+gate+checksums, staging, fat dylib, publish order
+  (negative-tested).
+- macOS CI: **first green was CI run #348** (committed Podfile,
+  explicit pod install, staged cdylib, debug build, bundled-dylib
+  nm check on a real macOS runner). Job-level `continue-on-error`
+  removed — macOS now gates CI like iOS (first green #316, v2.9);
+  gate forbids any job-level mask in `ci.yml` (negative-tested).
+  CI macOS stays debug/arm64; universal Release is the release
+  job above.
+- Community pack refreshed to v3.1.0/30 chapters (welcome, seed
+  announcement rewritten for desktop bundles, owner checklist) —
+  files only, nothing posted/created.
+- Version sweep: engine 3.1.0 / app 1.28.0+30 / docs 30 chapters
+  across Cargo, pubspec, About, README (Download now lists all 7
+  assets) + docs index, app README, SUPPORT, bug/Q&A templates,
+  labels list, community pack. Historical chapters/changelog
+  keep their own versions.
+- App 1.28.0+30: About Docs row says 30 chapters, new Downloads
+  row names the desktop bundles; widget-tested phone/desktop x
+  light/dark (`app/test/v31_about_docs_test.dart`).
+- Docs EN+MY 30-desktop-release-bundles.
+
 ## v3.0.0 — 2027-01-01
 
 Apple Podfile + release audit, macOS CI, full version sweep.

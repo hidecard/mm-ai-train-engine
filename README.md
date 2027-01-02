@@ -48,7 +48,7 @@ Train small models on your own data, on your own machine:
   in the browser, forecast prediction intervals (80/90/95%) and an
   in-sample Evaluate block included, own JS glue, nothing uploaded
 
-Engine **v3.0.0** · App **1.27.0** · MIT license
+Engine **v3.1.0** · App **1.28.0** · MIT license
 
 ## မြန်မာ အကျဉ်းချုပ်
 
@@ -96,10 +96,17 @@ engine + CLI tool + Flutter app ပါ။ Framework တစ်ခုမှ မသ
 
 ## Download
 
-From GitHub Releases: `mm-ai-train-windows-x64.zip`,
-`mm-ai-train-macos-arm64.tar.gz`, `mm-ai-train-linux-x64.tar.gz`,
-`mm-ai-train-android.apk`, plus `SHA256SUMS` checksums. Unpack and run
-`mm-ai-train` (`mm-ai-train.exe` on Windows).
+From GitHub Releases (7 assets + `SHA256SUMS` covering all of them):
+
+- **Desktop app bundles** (Flutter app + Rust engine inside):
+  `mm-ai-train-app-linux-x64.tar.gz`,
+  `mm-ai-train-app-windows-x64.zip`,
+  `mm-ai-train-app-macos-universal.zip` (arm64 + Intel; unsigned, so
+  Gatekeeper warns on first open — right-click → Open).
+- **CLI archives**: `mm-ai-train-windows-x64.zip`,
+  `mm-ai-train-macos-arm64.tar.gz`, `mm-ai-train-linux-x64.tar.gz`.
+  Unpack and run `mm-ai-train` (`mm-ai-train.exe` on Windows).
+- **Android**: `mm-ai-train-android.apk`.
 
 Or build from source (Rust 1.70+, same on Windows/macOS/Linux):
 
@@ -210,6 +217,7 @@ Full guide in English and Myanmar: **[docs/](docs/README.md)**
 27. [iOS CI late-failure hardening, version sweep](docs/en/27-ios-ci-late-failure-hardening.md) · [iOS CI late-failure hardening](docs/my/27-ios-ci-late-failure-hardening.md)
 28. [iOS CI first green, continue-on-error removed, version sweep](docs/en/28-ios-ci-first-green.md) · [iOS CI first green](docs/my/28-ios-ci-first-green.md)
 29. [Apple Podfile + release audit, macOS CI, version sweep](docs/en/29-apple-podfile-release-audit.md) · [Apple Podfile + release audit](docs/my/29-apple-podfile-release-audit.md)
+30. [Desktop release bundles, macOS CI first green, version sweep](docs/en/30-desktop-release-bundles.md) · [Desktop release bundle များ](docs/my/30-desktop-release-bundles.md)
 
 Release history: [CHANGELOG.md](CHANGELOG.md)
 

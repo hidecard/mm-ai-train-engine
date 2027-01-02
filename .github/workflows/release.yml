@@ -28,6 +28,18 @@ permissions:
 # archive itself is fine. Both listings now redirect to a
 # temp file first, then `head` reads the file. The gate
 # script forbids the listing|head form (docs ch. 31).
+#
+# v3.1.2: desktop-windows is pinned to windows-2022, NOT
+# windows-latest. The floating image's Visual Studio no
+# longer matches what the pinned Flutter 3.35.7 Windows/CMake
+# build expects (VS16 failure on the v3.1.1 release run), so
+# the bundle job died before packaging. windows-2022 is the
+# known-good image for this toolchain — same pin-don't-float
+# rule as macos-26 (v3.0). Only this job is pinned: the Rust
+# CLI matrix entry and ci.yml stay on windows-latest (no
+# Visual Studio/CMake involved there). The gate script
+# requires the pin inside the desktop-windows job block
+# (docs ch. 32).
 
 jobs:
   build:
@@ -173,7 +185,10 @@ jobs:
 
   desktop-windows:
     name: Build (mm-ai-train-app-windows-x64)
-    runs-on: windows-latest
+    # v3.1.2: pinned windows-2022 (known-good VS for the
+    # pinned Flutter 3.35.7 build); windows-latest floated
+    # to a Visual Studio it cannot use (VS16 failure).
+    runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

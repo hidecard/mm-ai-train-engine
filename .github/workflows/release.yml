@@ -7,6 +7,17 @@ on:
 permissions:
   contents: write
 
+# v3.1: a release is its assets. v3.0 (and v2.9 before it —
+# audited: desktop bundles were never in release.yml, not
+# dropped) shipped only the 3 CLI archives + Android APK, so
+# desktop app users had nothing to download. The desktop-*
+# jobs below build the Flutter app bundles for Linux, Windows
+# and macOS (universal, fat Rust dylib) with the Rust engine
+# staged in, and the publish job gates on the exact expected
+# asset set before checksumming — a missing bundle fails the
+# release instead of silently shipping without it.
+# scripts/check-ffi-symbols.py gate-checks all of this.
+
 jobs:
   build:
     name: Build (${{ matrix.artifact }})
@@ -22,12 +33,10 @@ jobs:
           # v3.0: pinned, not macos-latest — a floating runner
           # under a pinned toolchain makes a red release build
           # unreproducible (same rule as ci.yml ios/macos jobs).
-          # This entry is the Rust CLI only. No Apple APP ships
-          # in releases yet: macOS app CI (debug) starts in v3.0
-          # and must go green first, Release/universal + signing
-          # + notarization are owner-cert gated, and iOS is
-          # simulator-verified only (no device/signing/TestFlight).
-          # See docs/en/29-apple-podfile-release-audit.md.
+          # This entry is the Rust CLI only (arm64); the macOS
+          # APP ships from the desktop-macos job below (v3.1).
+          # iOS stays simulator-verified only (no device /
+          # signing / TestFlight). See docs/en/30-*.md.
           - os: macos-26
             artifact: mm-ai-train-macos-arm64
             archive: mm-ai-train-macos-arm64.tar.gz
@@ -70,6 +79,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.archive }}
+          if-no-files-found: error
 
   android:
     name: Build (mm-ai-train-android)
@@ -96,21 +106,255 @@ jobs:
         with:
           name: mm-ai-train-android
           path: mm-ai-train-android.apk
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Build (mm-ai-train-app-linux-x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build + stage Rust engine (app/native/linux)
+        run: |
+          cargo build --release --lib
+          mkdir -p app/native/linux
+          cp target/release/libmm_ai_train_engine.so app/native/linux/
+          file app/native/linux/libmm_ai_train_engine.so
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - name: Build Linux app bundle (release)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build linux --release
+      - name: Verify bundle carries executable + Rust engine, package
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE=app/build/linux/x64/release/bundle
+          test -x "$BUNDLE/mm_ai_train_engine_app" || {
+            echo "MISSING Linux app executable in $BUNDLE"; find "$BUNDLE" -maxdepth 2 | head -50; exit 1; }
+          test -f "$BUNDLE/lib/libmm_ai_train_engine.so" || {
+            echo "MISSING bundled Rust engine $BUNDLE/lib/libmm_ai_train_engine.so"
+            echo "Staged app/native/linux/ was not bundled (linux/CMakeLists.txt);"
+            echo "shipping it would silently degrade to the Dart fallback."; exit 1; }
+          test -f "$BUNDLE/lib/libapp.so" || {
+            echo "MISSING $BUNDLE/lib/libapp.so (not a release bundle)"; exit 1; }
+          cp README.md LICENSE "$BUNDLE/"
+          mkdir -p dist
+          cp -r "$BUNDLE" dist/mm-ai-train-app-linux-x64
+          tar -czf mm-ai-train-app-linux-x64.tar.gz -C dist mm-ai-train-app-linux-x64
+          tar -tzf mm-ai-train-app-linux-x64.tar.gz | head -20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mm-ai-train-app-linux-x64
+          path: mm-ai-train-app-linux-x64.tar.gz
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Build (mm-ai-train-app-windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build + stage Rust engine (app/native/windows)
+        shell: bash
+        run: |
+          cargo build --release --lib
+          mkdir -p app/native/windows
+          cp target/release/mm_ai_train_engine.dll app/native/windows/
+          ls -la app/native/windows/
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - name: Build Windows app bundle (release)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build windows --release
+      - name: Verify bundle carries executable + Rust engine, package
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE=app/build/windows/x64/runner/Release
+          test -f "$BUNDLE/mm_ai_train_engine_app.exe" || {
+            echo "MISSING Windows app executable in $BUNDLE"; find "$BUNDLE" -maxdepth 2 | head -50; exit 1; }
+          test -f "$BUNDLE/mm_ai_train_engine.dll" || {
+            echo "MISSING bundled Rust engine $BUNDLE/mm_ai_train_engine.dll"
+            echo "Staged app/native/windows/ was not bundled (windows/CMakeLists.txt);"
+            echo "shipping it would silently degrade to the Dart fallback."; exit 1; }
+          test -f "$BUNDLE/data/app.so" || {
+            echo "MISSING $BUNDLE/data/app.so (not a release bundle)"; exit 1; }
+          cp README.md LICENSE "$BUNDLE/"
+          mkdir -p dist
+          cp -r "$BUNDLE" dist/mm-ai-train-app-windows-x64
+          (cd dist && python -m zipfile -c ../mm-ai-train-app-windows-x64.zip mm-ai-train-app-windows-x64)
+          python -m zipfile -l mm-ai-train-app-windows-x64.zip | head -20
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mm-ai-train-app-windows-x64
+          path: mm-ai-train-app-windows-x64.zip
+          if-no-files-found: error
+
+  desktop-macos:
+    name: Build (mm-ai-train-app-macos-universal)
+    # Pinned like every macOS job (v3.0). The macOS debug CI
+    # job went first-green on CI run #348, so its
+    # continue-on-error mask is removed in ci.yml (v3.1) and
+    # this release job builds the app for real: universal
+    # Release with a FAT Rust dylib (arm64 + x86_64), because
+    # the Embed phase fails loudly when staged archs do not
+    # cover $ARCHS (v3.0). Unsigned/ad-hoc: Developer ID
+    # signing + notarization stay owner-cert gated, so
+    # Gatekeeper warns on first open (docs ch. 30).
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      COCOAPODS_DISABLE_STATS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build + stage fat Rust dylib (arm64 + x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --lib --target aarch64-apple-darwin
+          cargo build --release --lib --target x86_64-apple-darwin
+          mkdir -p app/native/macos
+          lipo -create \
+            target/aarch64-apple-darwin/release/libmm_ai_train_engine.dylib \
+            target/x86_64-apple-darwin/release/libmm_ai_train_engine.dylib \
+            -output app/native/macos/libmm_ai_train_engine.dylib
+          file app/native/macos/libmm_ai_train_engine.dylib
+          ARCHS="$(xcrun lipo -archs app/native/macos/libmm_ai_train_engine.dylib)"
+          echo "fat dylib archs: $ARCHS"
+          case " $ARCHS " in *" arm64 "*) ;; *) echo "fat dylib missing arm64 slice"; exit 1;; esac
+          case " $ARCHS " in *" x86_64 "*) ;; *) echo "fat dylib missing x86_64 slice"; exit 1;; esac
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+      - name: Flutter pub get (generates Flutter-Generated.xcconfig for pods)
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter pub get
+          test -f macos/Flutter/ephemeral/Flutter-Generated.xcconfig || {
+            echo "MISSING macos/Flutter/ephemeral/Flutter-Generated.xcconfig after pub get;"
+            ls -la macos/Flutter/ephemeral || true; exit 1; }
+      - name: CocoaPods install macOS (explicit, verbose, Podfile.lock handled)
+        working-directory: app/macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          pod --version
+          if [ -f Podfile.lock ]; then
+            echo "Podfile.lock present: pod install --deployment"
+            pod install --deployment --verbose 2>&1 | tee /tmp/pod-install-macos-release.log
+          else
+            echo "No Podfile.lock yet: pod install (generates it)"
+            pod install --verbose 2>&1 | tee /tmp/pod-install-macos-release.log
+          fi
+          test -d Pods || { echo "pod install produced no Pods/ directory"; ls -la; exit 1; }
+      - name: Build macOS app bundle (release, universal)
+        working-directory: app
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build macos --release -v 2>&1 | tee /tmp/flutter-macos-release.log
+      - name: Verify universal bundle + fat Rust dylib + symbols, package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find app/build/macos -maxdepth 6 -name '*.app' -type d | head -1)
+          test -n "$APP" || { echo "MISSING macOS app bundle"; find app/build/macos -maxdepth 6 | head -50; exit 1; }
+          echo "app bundle: $APP"
+          DYLIB="$APP/Contents/Frameworks/libmm_ai_train_engine.dylib"
+          test -f "$DYLIB" || {
+            echo "MISSING bundled Rust dylib: $DYLIB"
+            echo "Staged fat dylib was not embedded; shipping would"
+            echo "silently degrade to the Dart fallback."; exit 1; }
+          file "$DYLIB"
+          ARCHS="$(xcrun lipo -archs "$DYLIB")"
+          echo "bundled dylib archs: $ARCHS"
+          case " $ARCHS " in *" arm64 "*) ;; *) echo "bundled dylib missing arm64 slice"; exit 1;; esac
+          case " $ARCHS " in *" x86_64 "*) ;; *) echo "bundled dylib missing x86_64 slice"; exit 1;; esac
+          xcrun nm -gU "$DYLIB" > /tmp/macos-release-symbols.txt
+          python3 scripts/check-ffi-symbols.py --nm-file /tmp/macos-release-symbols.txt
+          # ditto preserves the .app bundle (symlinks, exec bits);
+          # a plain zip of a bundle can break it.
+          ditto -c -k --keepParent "$APP" mm-ai-train-app-macos-universal.zip
+          ls -la mm-ai-train-app-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mm-ai-train-app-macos-universal
+          path: mm-ai-train-app-macos-universal.zip
+          if-no-files-found: error
 
   release:
     name: Publish release
-    needs: [build, android]
+    needs: [build, android, desktop-linux, desktop-windows, desktop-macos]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Checksums
+      # v3.1 asset gate: the exact expected set, no more, no
+      # less. v3.0 shipped CLI+APK only and nobody noticed
+      # until after the release; this step makes a missing
+      # desktop bundle (or a stray file) fail the publish
+      # instead. Keep in sync with README Download + docs
+      # ch. 30; scripts/check-ffi-symbols.py enforces it.
+      - name: Gate — exact release asset set
+        shell: bash
         run: |
+          set -euo pipefail
           cd artifacts
-          sha256sum * > SHA256SUMS
+          EXPECTED="mm-ai-train-android.apk
+          mm-ai-train-app-linux-x64.tar.gz
+          mm-ai-train-app-macos-universal.zip
+          mm-ai-train-app-windows-x64.zip
+          mm-ai-train-linux-x64.tar.gz
+          mm-ai-train-macos-arm64.tar.gz
+          mm-ai-train-windows-x64.zip"
+          ACTUAL="$(ls -1 | sort)"
+          echo "== expected =="; echo "$EXPECTED"
+          echo "== actual =="; echo "$ACTUAL"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "FAIL: release asset set mismatch (missing or extra assets); refusing to publish"
+            diff <(echo "$EXPECTED") <(echo "$ACTUAL") || true
+            exit 1
+          fi
+          for f in $EXPECTED; do
+            test -s "$f" || { echo "FAIL: $f is empty"; exit 1; }
+          done
+          echo "OK: all 7 release assets present and non-empty"
+      - name: Checksums (SHA256SUMS covers every asset)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum mm-ai-train-android.apk mm-ai-train-app-linux-x64.tar.gz mm-ai-train-app-macos-universal.zip mm-ai-train-app-windows-x64.zip mm-ai-train-linux-x64.tar.gz mm-ai-train-macos-arm64.tar.gz mm-ai-train-windows-x64.zip > SHA256SUMS
           cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 7 || {
+            echo "FAIL: SHA256SUMS must have exactly 7 lines (one per asset)"; exit 1; }
+          sha256sum -c SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
+          fail_on_unmatched_files: true

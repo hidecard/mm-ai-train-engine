@@ -324,20 +324,20 @@ jobs:
     # Podfile.lock handling (--deployment when a lock is
     # committed, generate + print + upload it when not), staged
     # Rust cdylib, verbose build, nm symbol check on the bundled
-    # dylib. Debug only: ONLY_ACTIVE_ARCH keeps it arm64 on this
-    # runner; a Release build is universal while the staged Rust
-    # dylib is single-arch, so Release/universal stays unproven
-    # (docs ch. 29) until a fat dylib is staged.
-    # continue-on-error UNTIL FIRST GREEN, same rule iOS had
-    # until CI run #316 (v2.9 removed its mask): this wiring was
-    # written without a Mac. Remove the mask in the release
-    # after the first green run and record that run number here;
-    # check-ffi-symbols.py gate allows a job-level mask ONLY in
-    # this job and forbids it in the ios job.
+    # dylib. Debug only in CI: ONLY_ACTIVE_ARCH keeps it arm64
+    # on this runner; the universal Release build with a fat
+    # (arm64 + x86_64) Rust dylib lives in release.yml's
+    # desktop-macos job (v3.1, docs ch. 30).
+    # v3.1: first green was CI run #348 — the v3.0 wiring
+    # (committed Podfile, explicit pod install, staged cdylib,
+    # debug build, nm check) got through on a real macOS
+    # runner, so the job-level continue-on-error mask is
+    # REMOVED: a macOS failure now fails the workflow, same
+    # rule iOS got after CI run #316 (v2.9). The gate forbids
+    # any job-level mask in ci.yml from here on.
     # Pinned (not macos-latest) for the same Flutter/Xcode drift
     # reason as the ios job; bump deliberately with Flutter.
     runs-on: macos-26
-    continue-on-error: true
     timeout-minutes: 60
     env:
       COCOAPODS_DISABLE_STATS: 'true'

@@ -35,9 +35,9 @@ import 'package:flutter/services.dart';
 import 'model.dart';
 
 /// App version shown in About. Keep in sync with pubspec.yaml
-/// (`version: 1.29.0+33`); a widget test asserts this string.
-const String appVersion = '1.29.0';
-const String appBuildNumber = '33';
+/// (`version: 1.30.0+33`); a widget test asserts this string.
+const String appVersion = '1.30.0';
+const String appBuildNumber = '34';
 
 enum SavedModelKind { mlp, text, image, audio, forecast, ensemble }
 
@@ -496,6 +496,65 @@ class ModelLibraryStore {
     return renamed;
   }
 
+  /// Duplicate a saved model (v3.3): copies the file (and its
+  /// companion JSON, if any) under a fresh id, named
+  /// "<name> copy", "<name> copy 2", ... The copy is independent:
+  /// renaming or deleting either entry never touches the other.
+  /// Unlike [add], identical bytes are expected here, so the
+  /// dedup check is bypassed on purpose.
+  SavedModel duplicate(String id, {DateTime? now}) {
+    final models = list();
+    final source = models.firstWhere(
+      (m) => m.id == id,
+      orElse: () => throw StateError('Saved model not found: $id'),
+    );
+    final bytes = readBytes(source);
+    Uint8List? companionBytes;
+    final companion = source.companionFileName;
+    if (companion != null) {
+      final f = File('${_modelsDir.path}/$companion');
+      if (f.existsSync()) companionBytes = f.readAsBytesSync();
+    }
+    final names = models.map((m) => m.name).toSet();
+    var name = '${source.name} copy';
+    var n = 2;
+    while (names.contains(name)) {
+      name = '${source.name} copy ${n++}';
+    }
+    final savedAt = now ?? DateTime.now();
+    final hash = source.contentHash ?? contentHashOf(bytes);
+    var newId = '${savedAt.microsecondsSinceEpoch.toRadixString(36)}-$hash'
+        .substring(0, 24);
+    var suffix = 1;
+    final ids = models.map((m) => m.id).toSet();
+    while (ids.contains(newId)) {
+      newId = '${newId.substring(0, 22)}-${suffix++}';
+    }
+    final fileName = '$newId.${source.format}';
+    _writeAtomic(File('${_modelsDir.path}/$fileName'), bytes);
+    String? companionFileName;
+    if (companionBytes != null) {
+      companionFileName = '$newId.companion.json';
+      _writeAtomic(
+        File('${_modelsDir.path}/$companionFileName'),
+        companionBytes,
+      );
+    }
+    final copy = SavedModel(
+      id: newId,
+      name: name,
+      kind: source.kind,
+      format: source.format,
+      sizeBytes: bytes.length,
+      savedAt: savedAt,
+      fileName: fileName,
+      companionFileName: companionFileName,
+      contentHash: hash,
+    );
+    _writeIndex([...models, copy]);
+    return copy;
+  }
+
   void delete(String id) {
     final models = list();
     final removed = models.where((m) => m.id == id).toList();
@@ -836,6 +895,18 @@ class _LibraryPageState extends State<LibraryPage> {
     }
   }
 
+  void _duplicate(SavedModel model) {
+    try {
+      final copy = _store?.duplicate(model.id);
+      _refresh();
+      if (copy != null) {
+        _showMessage('ပွားပြီးပါပြီ။ Duplicated as "${copy.name}".');
+      }
+    } catch (e) {
+      _showMessage('ပွား မရပါ။ Could not duplicate: $e');
+    }
+  }
+
   Future<void> _delete(SavedModel model) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1052,6 +1123,8 @@ class _LibraryPageState extends State<LibraryPage> {
                 _useInBot(model);
               case 'rename':
                 _rename(model);
+              case 'duplicate':
+                _duplicate(model);
               case 'delete':
                 _delete(model);
             }
@@ -1067,6 +1140,13 @@ class _LibraryPageState extends State<LibraryPage> {
             PopupMenuItem(
               value: 'rename',
               child: ListTile(leading: Icon(Icons.edit), title: Text('Rename')),
+            ),
+            PopupMenuItem(
+              value: 'duplicate',
+              child: ListTile(
+                leading: Icon(Icons.copy),
+                title: Text('Duplicate'),
+              ),
             ),
             PopupMenuItem(
               value: 'delete',
@@ -1180,7 +1260,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   leading: Icon(Icons.menu_book_outlined),
                   title: Text('Docs · လမ်းညွှန်'),
                   subtitle: Text(
-                    'English + မြန်မာ guide (33 chapters) in the '
+                    'English + မြန်မာ guide (34 chapters) in the '
                     'project repo under docs/. Questions and ideas: '
                     'GitHub Discussions; bugs: issue templates.',
                   ),

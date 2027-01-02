@@ -259,7 +259,7 @@ void main() {
     await pumpPhone(tester, store, brightness: Brightness.dark);
     await openSettings(tester);
     expect(find.textContaining('Settings'), findsWidgets);
-    expect(find.text('1.28.1 (build 31)'), findsOneWidget);
+    expect(find.text('1.28.2 (build 32)'), findsOneWidget);
     expect(find.text('Rust engine 9.9.9-test'), findsOneWidget);
     expect(find.textContaining(store.root.path), findsOneWidget);
 

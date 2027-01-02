@@ -17,6 +17,17 @@ permissions:
 # asset set before checksumming — a missing bundle fails the
 # release instead of silently shipping without it.
 # scripts/check-ffi-symbols.py gate-checks all of this.
+#
+# v3.1.1: archive listings must NOT pipe into `head`. Under
+# `set -o pipefail`, `tar -tzf ... | head -20` (Linux) and
+# `python -m zipfile -l ... | head -20` (Windows) fail the
+# step once the listing outgrows the pipe buffer: head exits
+# after 20 lines, the producer dies with SIGPIPE (tar exit
+# 141) / BrokenPipeError (zipfile exit 1), and pipefail
+# turns that into a failed release job even though the
+# archive itself is fine. Both listings now redirect to a
+# temp file first, then `head` reads the file. The gate
+# script forbids the listing|head form (docs ch. 31).
 
 jobs:
   build:
@@ -151,7 +162,9 @@ jobs:
           mkdir -p dist
           cp -r "$BUNDLE" dist/mm-ai-train-app-linux-x64
           tar -czf mm-ai-train-app-linux-x64.tar.gz -C dist mm-ai-train-app-linux-x64
-          tar -tzf mm-ai-train-app-linux-x64.tar.gz | head -20
+          # v3.1.1: redirect, never `| head` (SIGPIPE+pipefail).
+          tar -tzf mm-ai-train-app-linux-x64.tar.gz > /tmp/linux-bundle-listing.txt
+          head -20 /tmp/linux-bundle-listing.txt
       - uses: actions/upload-artifact@v4
         with:
           name: mm-ai-train-app-linux-x64
@@ -198,7 +211,9 @@ jobs:
           mkdir -p dist
           cp -r "$BUNDLE" dist/mm-ai-train-app-windows-x64
           (cd dist && python -m zipfile -c ../mm-ai-train-app-windows-x64.zip mm-ai-train-app-windows-x64)
-          python -m zipfile -l mm-ai-train-app-windows-x64.zip | head -20
+          # v3.1.1: redirect, never `| head` (BrokenPipe+pipefail).
+          python -m zipfile -l mm-ai-train-app-windows-x64.zip > /tmp/windows-bundle-listing.txt
+          head -20 /tmp/windows-bundle-listing.txt
       - uses: actions/upload-artifact@v4
         with:
           name: mm-ai-train-app-windows-x64

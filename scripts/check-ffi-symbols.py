@@ -96,6 +96,15 @@ only on a Mac:
    whose archive is actually fine. Listings redirect to a
    temp file first, then `head` reads the file; this gate
    forbids the pipe form and requires both redirect forms.
+10. (v3.1.2) Windows desktop runner pin: the `desktop-windows`
+   job in `release.yml` must run on `windows-2022`, not float
+   on `windows-latest`. The floating image's Visual Studio no
+   longer matches the pinned Flutter 3.35.7 Windows/CMake
+   build (VS16 failure on the v3.1.1 release run), so the
+   bundle job failed before packaging. The check is scoped
+   to the desktop-windows job block: the Rust CLI matrix
+   entry (and ci.yml) may stay on windows-latest, since no
+   Visual Studio/CMake is involved there.
 
 `--list` prints the sorted export names, one per line (the CI ios
 job uses it to nm-check every symbol in the Runner binary).
@@ -633,6 +642,24 @@ def main(argv):
         if needle not in release_code:
             problems.append(
                 f"release.yml missing {needle!r}: {why} (v3.1.1)")
+    # v3.1.2: desktop-windows pinned to windows-2022. Scope
+    # the check to that job's block (up to desktop-macos) so
+    # the Rust CLI matrix entry may keep windows-latest.
+    win_start = release_code.find("\n  desktop-windows:")
+    win_end = release_code.find("\n  desktop-macos:", win_start)
+    win_job = (release_code[win_start:win_end]
+               if 0 <= win_start < win_end else "")
+    if "runs-on: windows-2022" not in win_job:
+        problems.append(
+            "release.yml desktop-windows must pin "
+            "runs-on: windows-2022 (known-good Visual Studio "
+            "for the pinned Flutter Windows build) (v3.1.2)")
+    if "windows-latest" in win_job:
+        problems.append(
+            "release.yml desktop-windows must not float on "
+            "windows-latest: its Visual Studio broke the "
+            "pinned Flutter Windows/CMake build (VS16 "
+            "failure); pin windows-2022 (v3.1.2)")
     gate_order = [release.find(x) for x in (
         "Gate — exact release asset set",
         "Checksums (SHA256SUMS covers every asset)",

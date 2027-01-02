@@ -4,6 +4,37 @@ All notable changes to Mm AI Train Engine. Engine versions are the CLI /
 Rust library (`mm-ai-train`); the Flutter app has its own version number,
 noted where it changed.
 
+## v3.1.2 — 2027-01-02
+
+Windows desktop runner pin, full version sweep.
+Engine 3.1.2, app 1.28.2.
+
+- `release.yml` `desktop-windows` job pinned to
+  `windows-2022` instead of floating on `windows-latest`.
+  The floating image's Visual Studio no longer matches what
+  the pinned Flutter 3.35.7 Windows/CMake build expects
+  (VS16 failure on the v3.1.1 release run), so the Windows
+  app bundle job failed before packaging. `windows-2022` is
+  the known-good image for this toolchain — the same
+  pin-don't-float rule as `macos-26` (v3.0). Only that job
+  is pinned: the Rust CLI matrix entry and `ci.yml` stay on
+  `windows-latest` (no Visual Studio/CMake there).
+  `scripts/check-ffi-symbols.py` gate-checks it scoped to
+  the `desktop-windows` job block: `runs-on: windows-2022`
+  required, `windows-latest` forbidden in that job
+  (negative-tested). No asset names, jobs, or publish gate
+  changed — still the exact 7 assets + `SHA256SUMS` from
+  v3.1 (chapter 30), with the v3.1.1 listing fix (ch. 31).
+- Version sweep: engine 3.1.2 / app 1.28.2+32 / docs 32
+  chapters across Cargo, pubspec, About, README + docs
+  index, app README, SUPPORT, bug/Q&A templates, labels
+  list, community pack. Historical chapters/changelog
+  entries keep their own versions.
+- App 1.28.2+32: About Docs row says 32 chapters;
+  widget-tested phone/desktop x light/dark
+  (`app/test/v312_about_docs_test.dart`).
+- Docs EN+MY 32-windows-runner-pin.
+
 ## v3.1.1 — 2027-01-02
 
 Release listing SIGPIPE fix, full version sweep.
